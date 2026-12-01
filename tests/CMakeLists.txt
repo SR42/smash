@@ -1022,3 +1022,21 @@ if(SMASH_TEST_FORCE_TRACK_EXTERNAL)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT "SMASH_TRACK_EXTERNAL=1")
   endforeach()
 endif()
+
+# Shutdown protocol: the coordinator must never wait on a helper that exited
+# (stop() racing a dispatch) or was never created (helper pthread_create
+# failure). Built with -DSMASH_TEST_HOOKS, which compiles fault-injection
+# switches into this binary only; libsmash is unaffected. A hang trips the
+# test's 20 s watchdog (and the ctest TIMEOUT as a backstop).
+add_executable(compressor_shutdown_test compressor_shutdown_test.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(compressor_shutdown_test PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_compile_definitions(compressor_shutdown_test PRIVATE SMASH_TEST_HOOKS=1)
+target_link_libraries(compressor_shutdown_test PRIVATE alloc8::headers lz4_static libzstd_static)
+if(APPLE)
+  target_compile_options(compressor_shutdown_test PRIVATE -ftls-model=initial-exec)
+endif()
+foreach(_mode exit-race no-helpers)
+  add_test(NAME test_compressor_shutdown_${_mode} COMMAND compressor_shutdown_test ${_mode})
+  set_tests_properties(test_compressor_shutdown_${_mode} PROPERTIES
+    ENVIRONMENT "SMASH_NO_ATEXIT=1" TIMEOUT 90)
+endforeach()
