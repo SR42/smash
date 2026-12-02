@@ -9686,9 +9686,17 @@ public:
         uint64_t store_header = 0, store_data = 0, store_live = 0, store_regions = 0;
         uint64_t metadata = 0;       // BootstrapAlloc regions + direct maps
         uint64_t other = 0;
+        uint64_t data_external = 0;  // of the data_* parts: external (TRACK_EXTERNAL) pages
+        // Cost of this breakdown: pages examined in the arena and in the
+        // external slots (non-EMPTY only), and wall time of the whole call.
+        uint64_t scan_arena_pages = 0, scan_external_pages = 0, scan_ns = 0;
+        uint64_t arena_ns = 0, external_ns = 0, store_ns = 0, metadata_ns = 0;
     };
+    // Cumulative cost of rssBreakdown() (smash_rss_parts_scan_seconds_total).
+    mutable std::atomic<uint64_t> rss_scan_ns_total_{0}, rss_scans_total_{0};
     __attribute__((noinline, cold)) RssBreakdown rssBreakdown() const {
         RssBreakdown b;
+        const uint64_t t0 = rstats::monoNs();
         b.rss = residentKb() * 1024;
 #if defined(__linux__) || defined(__APPLE__)
         if (states_ && vm_) {
@@ -9709,25 +9717,43 @@ public:
             // (compress_only) contig is 0 and every page is external.
             size_t contig_end = gap_lo < total ? gap_lo : total;
             if (contig_end > gap_hi) contig_end = gap_hi;
-            if (contig_end && kPageSize == rs.pageSize())
+            const uint64_t ta = rstats::monoNs();
+            if (contig_end && kPageSize == rs.pageSize()) {
                 rs.scan(vm_->pageAddress(0), contig_end, bucket);
+                b.scan_arena_pages = contig_end;
+            }
+            const uint64_t te = rstats::monoNs();
+            b.arena_ns = te - ta;
+            const uint64_t before_ext = b.data_live + b.data_shadow + b.data_pending +
+                                        b.data_compressed_resident + b.data_empty;
             // External pages (SMASH_TRACK_EXTERNAL): arbitrary addresses.
             for (size_t i = gap_hi > contig_end ? gap_hi : contig_end; i < total; ++i) {
                 if (states_->get(i) == PageState::EMPTY) continue;
+                ++b.scan_external_pages;
                 void* a = vm_->pageAddress(i);
                 if (a && rs.residentBytes(a, kPageSize)) bucket(i);
             }
+            b.data_external = b.data_live + b.data_shadow + b.data_pending +
+                              b.data_compressed_resident + b.data_empty - before_ext;
+            b.external_ns = rstats::monoNs() - te;
         }
+        const uint64_t ts = rstats::monoNs();
         if (store_) {
             const auto r = store_->resident();
             b.store_header = r.header; b.store_data = r.data;
             b.store_live = r.live; b.store_regions = r.regions;
         }
+        const uint64_t tm = rstats::monoNs();
+        b.store_ns = tm - ts;
         b.metadata = BootstrapAlloc::instance().resident();
+        b.metadata_ns = rstats::monoNs() - tm;
 #endif
         const uint64_t acc = b.data_live + b.data_shadow + b.data_pending + b.data_compressed_resident +
                              b.data_empty + b.store_header + b.store_data + b.metadata;
         b.other = b.rss > acc ? b.rss - acc : 0;
+        b.scan_ns = rstats::monoNs() - t0;
+        rss_scan_ns_total_.fetch_add(b.scan_ns, std::memory_order_relaxed);
+        rss_scans_total_.fetch_add(1, std::memory_order_relaxed);
         return b;
     }
 
@@ -9837,6 +9863,25 @@ public:
             put("smash_store_live_bytes %llu\n", (unsigned long long)rb.store_live);
             metric("smash_store_regions", "gauge", "CompressStore regions mapped.");
             put("smash_store_regions %llu\n", (unsigned long long)rb.store_regions);
+            metric("smash_rss_external_data_bytes", "gauge",
+                   "Of the data_* parts: resident bytes of external (SMASH_TRACK_EXTERNAL) pages.");
+            put("smash_rss_external_data_bytes %llu\n", (unsigned long long)rb.data_external);
+            metric("smash_rss_parts_scan_pages", "gauge",
+                   "Pages examined by the last RSS-by-owner scan (external: non-empty tracked slots).");
+            put("smash_rss_parts_scan_pages{range=\"arena\"} %llu\n", (unsigned long long)rb.scan_arena_pages);
+            put("smash_rss_parts_scan_pages{range=\"external\"} %llu\n", (unsigned long long)rb.scan_external_pages);
+            metric("smash_rss_parts_scan_last_seconds", "gauge", "Wall time of the last RSS-by-owner scan.");
+            put("smash_rss_parts_scan_last_seconds %.6f\n", rb.scan_ns / 1e9);
+            put("smash_rss_parts_scan_last_seconds{component=\"arena\"} %.6f\n", rb.arena_ns / 1e9);
+            put("smash_rss_parts_scan_last_seconds{component=\"external\"} %.6f\n", rb.external_ns / 1e9);
+            put("smash_rss_parts_scan_last_seconds{component=\"store\"} %.6f\n", rb.store_ns / 1e9);
+            put("smash_rss_parts_scan_last_seconds{component=\"metadata\"} %.6f\n", rb.metadata_ns / 1e9);
+            metric("smash_rss_parts_scan_seconds_total", "counter", "Wall time spent in RSS-by-owner scans.");
+            put("smash_rss_parts_scan_seconds_total %.6f\n",
+                rss_scan_ns_total_.load(std::memory_order_relaxed) / 1e9);
+            metric("smash_rss_parts_scans_total", "counter", "RSS-by-owner scans run.");
+            put("smash_rss_parts_scans_total %llu\n",
+                (unsigned long long)rss_scans_total_.load(std::memory_order_relaxed));
         }
 
         metric("smash_compressions_total", "counter", "Pages compressed and kept.");
