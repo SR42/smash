@@ -9689,7 +9689,7 @@ public:
         uint64_t data_external = 0;  // of the data_* parts: external (TRACK_EXTERNAL) pages
         // Cost of this breakdown: pages examined in the arena and in the
         // external slots (non-EMPTY only), and wall time of the whole call.
-        uint64_t scan_arena_pages = 0, scan_external_pages = 0, scan_ns = 0;
+        uint64_t scan_arena_pages = 0, scan_external_pages = 0, scan_external_runs = 0, scan_ns = 0;
         uint64_t arena_ns = 0, external_ns = 0, store_ns = 0, metadata_ns = 0;
     };
     // Cumulative cost of rssBreakdown() (smash_rss_parts_scan_seconds_total).
@@ -9726,12 +9726,32 @@ public:
             b.arena_ns = te - ta;
             const uint64_t before_ext = b.data_live + b.data_shadow + b.data_pending +
                                         b.data_compressed_resident + b.data_empty;
-            // External pages (SMASH_TRACK_EXTERNAL): arbitrary addresses.
-            for (size_t i = gap_hi > contig_end ? gap_hi : contig_end; i < total; ++i) {
-                if (states_->get(i) == PageState::EMPTY) continue;
-                ++b.scan_external_pages;
-                void* a = vm_->pageAddress(i);
-                if (a && rs.residentBytes(a, kPageSize)) bucket(i);
+            // External pages (SMASH_TRACK_EXTERNAL): arbitrary addresses, but
+            // a registered mapping takes consecutive slots, so slots whose
+            // addresses are consecutive form runs that one scan covers (one
+            // pagemap read per 512 pages instead of one per page; measured
+            // on cloudnew redis+jemalloc: see smash_rss_parts_scan_*). Same
+            // pages, same result as a per-page read.
+            size_t i = gap_hi > contig_end ? gap_hi : contig_end;
+            while (i < total) {
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(vm_->pageAddress(i));
+                if (!a0 || states_->get(i) == PageState::EMPTY) { ++i; continue; }
+                size_t j = i + 1;
+                while (j < total && reinterpret_cast<uintptr_t>(vm_->pageAddress(j)) == a0 + (j - i) * kPageSize)
+                    ++j;
+                ++b.scan_external_runs;
+                if (kPageSize == rs.pageSize()) {
+                    rs.scan(reinterpret_cast<void*>(a0), j - i, [&](size_t k) {
+                        if (states_->get(i + k) != PageState::EMPTY) bucket(i + k);
+                    });
+                } else {
+                    for (size_t k = i; k < j; ++k)
+                        if (states_->get(k) != PageState::EMPTY &&
+                            rs.residentBytes(reinterpret_cast<void*>(a0 + (k - i) * kPageSize), kPageSize))
+                            bucket(k);
+                }
+                for (size_t k = i; k < j; ++k) b.scan_external_pages += states_->get(k) != PageState::EMPTY;
+                i = j;
             }
             b.data_external = b.data_live + b.data_shadow + b.data_pending +
                               b.data_compressed_resident + b.data_empty - before_ext;
@@ -9870,6 +9890,9 @@ public:
                    "Pages examined by the last RSS-by-owner scan (external: non-empty tracked slots).");
             put("smash_rss_parts_scan_pages{range=\"arena\"} %llu\n", (unsigned long long)rb.scan_arena_pages);
             put("smash_rss_parts_scan_pages{range=\"external\"} %llu\n", (unsigned long long)rb.scan_external_pages);
+            metric("smash_rss_parts_scan_external_runs", "gauge",
+                   "Address-contiguous runs of external slots read by the last RSS-by-owner scan.");
+            put("smash_rss_parts_scan_external_runs %llu\n", (unsigned long long)rb.scan_external_runs);
             metric("smash_rss_parts_scan_last_seconds", "gauge", "Wall time of the last RSS-by-owner scan.");
             put("smash_rss_parts_scan_last_seconds %.6f\n", rb.scan_ns / 1e9);
             put("smash_rss_parts_scan_last_seconds{component=\"arena\"} %.6f\n", rb.arena_ns / 1e9);
