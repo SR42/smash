@@ -40,6 +40,8 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_COLD_TICKS=N` | 10 | The same threshold in compressor ticks (one per second); used when `SMASH_COLD_TIMEOUT_SEC` is unset. |
 | `SMASH_ROI_THRESHOLD=N` | 1024 | Bytes saved per microsecond of compression CPU a page group must offer to be compressed. |
 | `SMASH_MIN_COMPRESS_RATIO=F` | 0.75 | Keep a compressed page only if it shrinks to less than `F` of its size. |
+| `SMASH_PREFETCH=adaptive\|fixed\|off` | adaptive | What a fault on a compressed page also decompresses. `adaptive`: nothing, unless recent faults form a sequential stream; then pages ahead of the stream (2, 4, then up to `SMASH_PREFETCH_MAX`). `fixed`: `kPrefetchWindow` pages on each side of every fault (the policy before adaptive). `off`: none. |
+| `SMASH_PREFETCH_MAX=N` | 8 | Largest adaptive prefetch window, in pages (1–64). |
 | `SMASH_RECOMPRESS_BACKOFF=0` | on | Disable the back-off for page groups that keep getting decompressed and recompressed (ablation switch). |
 
 ## Tracking and reclaim
@@ -164,7 +166,8 @@ From [`include/smash/config.h`](../include/smash/config.h):
 | `kCompressIntervalMs` | 1000 | Compressor tick interval (ms) |
 | `kColdTicksDefault` | 10 | Default cold threshold in ticks |
 | `kMinCompressRatio` | 0.75 | Keep a compressed page only below this ratio |
-| `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault |
+| `kPrefetchWindow` | 2 | `SMASH_PREFETCH=fixed`: neighbouring pages restored in each direction on a fault (`0` also disables adaptive prefetch) |
+| `kPrefetchMaxWindowDefault` | 8 | Default `SMASH_PREFETCH_MAX` |
 | `kDictTrainSamples` | 0 | Pages sampled before training a dictionary (0 = off) |
 | `kNumClasses` | 52 | Small-object size classes (16 B–16 KB; 8 per doubling above 1 KB) |
 | `kMaxArenas` | 128 | Upper bound on call-site arenas |

@@ -74,6 +74,7 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_DEFER_MADVISE` / `SMASH_DEFER_MADVISE_TICKS` | reclaim | Deferred MADV_DONTNEED sweeper (default on, 50 ticks). Load-bearing for correctness; do not disable in production. |
 | `SMASH_PROMPT_TRIM_MB` | reclaim | Trim the store between ticks once N MB died (off; profile-covered). |
 | `SMASH_LARGE_CACHE_MB` | reclaim | LargeAlloc block-cache cap (0 disables). |
+| `SMASH_PREFETCH` / `SMASH_PREFETCH_MAX` | faults | Fault prefetch policy: `adaptive` (default; stream-detected, forward, window up to `SMASH_PREFETCH_MAX` pages, default 8), `fixed` (the old ±`kPrefetchWindow` on every fault) or `off`. |
 | `SMASH_DEFER_PHASES_MS` | compressor | No compression or protection for the first N ms. |
 | `SMASH_NO_MONITOR` | compressor | `1`: no Phase 3 protection-based tracking. |
 | `SMASH_CPU_PRESSURE_CAP` | compressor | `0`: don't cap workers when the CPU is saturated. |
@@ -114,6 +115,7 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_MADV_FREE`, `SMASH_NO_DECOMMIT` | Reclaim primitive ablations. |
 | `SMASH_MAGAZINE` | Opt-in lock-free magazine transfer cache. |
 | `SMASH_MIGRATE_PAGE_PCT`, `SMASH_MIGRATE_PROBE_PCT`, `SMASH_RESTORE_MARK_TICKS` | `smash_migrate_hint` experiment. |
+| `SMASH_PREFETCH_FAST_RECOMPRESS`, `SMASH_PREFETCH_SPAN_ONLY`, `SMASH_PREFETCH_SPECULATE` | Prefetch ablations: `0` makes prefetched-but-unaccessed pages wait out their bucket's back-off again; `1` stops adaptive streams at span boundaries (and inside large allocations); `0` turns off the per-bucket speculative ±`kPrefetchWindow` window. |
 | `SMASH_NO_ATEXIT`, `SMASH_SHUTDOWN_TRACE` | Shutdown debugging. |
 | `SMASH_NO_COMPRESSOR`, `SMASH_PASSTHROUGH` | Isolate allocator vs compressor vs merely-loaded. |
 | `SMASH_NO_SYSCALL_WRAP`, `SMASH_TRACE_EXEC` | Linux syscall wrapper debugging. |
