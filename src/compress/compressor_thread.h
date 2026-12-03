@@ -912,10 +912,11 @@ private:
         // pages waited extra ticks for an arm and reclaim lagged (73% -> 59%
         // on the paper's SQLite metric). A concurrent restore of page i-1
         // can split the run after all; kVmaSafetyMargin covers that.
+        if (waitPinned(i)) return;  // futex waiter: never PROT_NONE (pinWaitPage)
         size_t& run_end = arm_run_end_[worker_id];
         if (run_end != i && !chargeVmaBudget(2)) return;
         locks_->lock(i);
-        if (states_->transition(i, PageState::ACTIVE, PageState::ACTIVE_MONITORING)) {
+        if (!waitPinned(i) && states_->transition(i, PageState::ACTIVE, PageState::ACTIVE_MONITORING)) {
             vm::protectPages(vm_->pageAddress(i), kPageSize, false, false);  // PROT_NONE
             notePageProtNone(i);
             read_armed_[i] = 1;
@@ -2514,6 +2515,8 @@ private:
             }
             if (st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING)
                 return;
+            // A futex waiter is blocked on this page (pinWaitPage).
+            if (waitPinned(i)) return;
 
             // P3: persisted profile fast-path skip. If a prior run marked
             // this (arena, size_class) bucket as ALWAYS_SKIP (mean ratio
@@ -2830,9 +2833,10 @@ private:
         // there is no shadow re-inflate to avoid).
         if (isDeferredReclaimMode()) return;
 #endif
+        if (waitPinned(page_idx)) return;  // futex waiter: never PROT_NONE
         if (!chargeVmaBudget(2)) return;  // VMA budget spent: stay PROT_READ
         locks_->lock(page_idx);
-        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING) {
+        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING && !waitPinned(page_idx)) {
             void* page_addr = vm_->pageAddress(page_idx);
             vm::protectPages(page_addr, kPageSize, false, false);  // PROT_NONE
             notePageProtNone(page_idx);
@@ -2902,6 +2906,11 @@ private:
         for (size_t k = run_start; k < run_end; ++k) {
             locks_->lock(k);
             if (states_->get(k) != PageState::ACTIVE_MONITORING) {
+                locks_->unlock(k);
+                continue;
+            }
+            if (waitPinned(k)) {  // futex waiter (pinWaitPage): leave it RW
+                states_->set(k, PageState::ACTIVE);
                 locks_->unlock(k);
                 continue;
             }
@@ -3002,7 +3011,9 @@ private:
         // with a CAS ACTIVE -> EMPTY, so the transition out of ACTIVE must
         // be atomic for exactly one side to win.
         PageState st = states_->get(page_idx);
-        if (!((st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) &&
+        // A futex waiter pinned the page (see pinWaitPage): never compress it.
+        if (waitPinned(page_idx) ||
+            !((st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) &&
               states_->transition(page_idx, st, PageState::COMPRESSING))) {
             locks_->unlock(page_idx);
             return false;
@@ -3672,6 +3683,14 @@ private:
                     if (!vm::protectPages(page_addr, kPageSize, false, false)) {
                         vm::remapPages(page_addr, kPageSize, false, false);
                     }
+                }
+                // A futex waiter pinned and restored the page between the
+                // check and the mprotect: give it back its access.
+                if (waitPinned(page_idx)) {
+                    locks_->lock(page_idx);
+                    if (states_->get(page_idx) != PageState::COMPRESSED)
+                        makeResidentPageWritable(page_idx, page_addr);
+                    locks_->unlock(page_idx);
                 }
                 if (compressed_fn_ && page_map_) {
                     Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(page_addr));
@@ -4493,6 +4512,15 @@ private:
 
                 if (!locks_->tryLock(i)) continue;
                 if (states_->get(i) != PageState::COMPRESSED_SHADOW) {
+                    locks_->unlock(i);
+                    continue;
+                }
+                // A futex waiter pinned it after the snapshot (pinWaitPage
+                // normally discards the shadow itself): never reclaim.
+                if (waitPinned(i)) {
+                    void* pa = vm_->pageAddress(i);
+                    if (!pa || (uffdPage(i) && !prot_none_[i]) || makeResidentPageWritable(i, pa))
+                        discardShadowLocked(i);
                     locks_->unlock(i);
                     continue;
                 }
@@ -7722,6 +7750,7 @@ public:
         // Always allocate; sweeper short-circuits on the env knob anyway,
         // and unconditional init keeps pointer-null checks out of fault path.
         deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages);
+        wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages);  // futex-wait pins
         ext_wp_ = bootstrapArray<uint8_t>(max_pages);  // demand-zero; external pages only
         if (const char* e = std::getenv("SMASH_EXT_UFFD")) cfg_ext_uffd_ = e[0] != '0';
         deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages);
@@ -10140,6 +10169,95 @@ public:
         return false;
 #endif
     }
+
+    // ── Futex-wait pins ──────────────────────────────────────────────────
+    //
+    // A thread blocked in futex_wait whose wait is interrupted (a handled
+    // signal, a group stop, a ptrace attach/detach) has the wait restarted
+    // by the KERNEL (ERESTARTSYS / restart_syscall), and the restart re-reads
+    // the futex word with get_user() before blocking again. No user-mode
+    // access happens, so the fault handler never runs: on a page smash made
+    // inaccessible (uffd MISSING, where UFFD_FEATURE_SIGBUS and
+    // UFFD_USER_MODE_ONLY turn the kernel-mode fault into VM_FAULT_SIGBUS, or
+    // PROT_NONE in the classic path) the restart fails with EFAULT, which
+    // glibc's futex wrappers treat as fatal ("The futex facility returned an
+    // unexpected error code"). Valkey's idle bio threads died this way.
+    //
+    // The pthread / semaphore wait interposers (linux_syscall_wrappers.cpp)
+    // pin the pages holding the sync object for the duration of the wait.
+    // Pinning takes the page lock, makes the page plain resident memory
+    // (settlePinnedLocked), and every path that makes a page inaccessible
+    // (compressPage, the read-check / deep-monitoring PROT_NONE arms, the
+    // shadow reclaim) checks the pin under that same lock, so once the pin
+    // is set no compression or PROT_NONE arm can start on the page.
+    std::atomic<uint16_t>* wait_pins_ = nullptr;
+    bool waitPinned(size_t i) const {
+        return wait_pins_ && wait_pins_[i].load(std::memory_order_relaxed) != 0;
+    }
+    // App thread, no smash lock held, not in a signal handler. Returns false
+    // if addr is not a smash page (nothing to pin).
+    bool pinWaitPage(uintptr_t addr, size_t& idx_out) {
+        if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
+        const size_t i = vm_->pageIndex(addr);
+        if (i >= vm_->totalPages()) return false;
+        locks_->lock(i);
+        // Saturates rather than wrapping (65535 waiters on one page): the
+        // page stays pinned by the others, this caller holds no pin.
+        uint16_t v = wait_pins_[i].load(std::memory_order_relaxed);
+        do {
+            if (v == UINT16_MAX) { locks_->unlock(i); return false; }
+        } while (!wait_pins_[i].compare_exchange_weak(v, static_cast<uint16_t>(v + 1),
+                                                      std::memory_order_relaxed));
+        settlePinnedLocked(i);
+        locks_->unlock(i);
+        idx_out = i;
+        return true;
+    }
+    void unpinWaitPage(size_t i) {
+        if (!wait_pins_ || i >= vm_->totalPages()) return;
+        uint16_t v = wait_pins_[i].load(std::memory_order_relaxed);
+        while (v && !wait_pins_[i].compare_exchange_weak(v, static_cast<uint16_t>(v - 1),
+                                                         std::memory_order_relaxed)) {}
+    }
+private:
+    // Page lock held, page pinned: leave it plain resident and readable by
+    // the kernel. A restore that fails (VMA cap) leaves the page as it was;
+    // the caller's touch after unlocking then faults it in the usual way.
+    void settlePinnedLocked(size_t i) {
+        void* a = vm_->pageAddress(i);
+        if (!a) return;
+        switch (states_->get(i)) {
+        case PageState::COMPRESSED:
+            (void)restoreCompressedLocked(i, a);
+            break;
+        case PageState::COMPRESSED_SHADOW:
+            // Still mapped and authoritative: drop the blob, keep the page.
+            if (!uffdPage(i) || prot_none_[i]) {
+                if (!makeResidentPageWritable(i, a)) break;
+            }
+            discardShadowLocked(i);
+            break;
+        case PageState::ACTIVE_MONITORING:
+            // Armed PROT_READ / PROT_NONE (or idle-bit, where this is a
+            // same-protection no-op).
+            if (makeResidentPageWritable(i, a)) states_->set(i, PageState::ACTIVE);
+            break;
+        default:
+            break;
+        }
+    }
+    // Page lock held, COMPRESSED_SHADOW and accessible: back to ACTIVE.
+    void discardShadowLocked(size_t i) {
+        if (deferred_pending_) deferred_pending_[i].store(false, std::memory_order_release);
+        releaseBlob(i);
+        compressed_[i] = {};
+        if (shadow_tick_) shadow_tick_[i] = 0;
+        if (page_tier_) page_tier_[i] = kTierNone;
+        cold_count_[i] = 0;
+        pstats::onExit(i, pstats::kShadowDiscard);
+        states_->set(i, PageState::ACTIVE);
+    }
+public:
 
     bool handleFault(uintptr_t addr) {
         // Health accounting for the watchdog / SLO controller / kill-switch

@@ -92,6 +92,15 @@ extern PageLockTable* g_smash_page_locks_for_external;
 using ExternalDetachFn = size_t (*)(uintptr_t start, uintptr_t end, int mode);
 extern std::atomic<ExternalDetachFn> g_smash_external_detach;
 
+// Futex-wait pin hooks into the compressor (CompressorThread::pinWaitPage /
+// unpinWaitPage) for the pthread / semaphore wait interposers
+// (src/wait_pin.h): while a thread waits on a sync object, the pages holding
+// it stay resident and kernel-readable. Published with the globals above.
+using WaitPinFn = bool (*)(uintptr_t addr, size_t* idx);
+using WaitUnpinFn = void (*)(size_t idx);
+extern std::atomic<WaitPinFn> g_smash_wait_pin;
+extern std::atomic<WaitUnpinFn> g_smash_wait_unpin;
+
 // Profile-driven skip flag for external page tracking. Set by the
 // compressor when loading a profile that marks external pages as hot.
 // When true, mmap interposers skip the per-page tracking loop entirely,
@@ -1457,6 +1466,14 @@ public:
                     if (mode == 4) { c.refillExternalRange(start, end); return 0; }  // ext::kRefill
                     return c.detachExternalRange(
                         start, end, static_cast<CompressorThread::ExtDetach>(mode));
+                },
+                std::memory_order_release);
+            g_smash_wait_unpin.store(
+                +[](size_t idx) { s_external_self_->compressor_.unpinWaitPage(idx); },
+                std::memory_order_release);
+            g_smash_wait_pin.store(
+                +[](uintptr_t addr, size_t* idx) -> bool {
+                    return s_external_self_->compressor_.pinWaitPage(addr, *idx);
                 },
                 std::memory_order_release);
 

@@ -118,10 +118,19 @@ set(ALLOC8_DIR "" CACHE PATH "Local alloc8 source dir (empty = fetch from GitHub
 # emitting only @GLIBC_2.2.5 silently bypasses LD_PRELOAD interception).
 # Must be set BEFORE add_subdirectory(alloc8) so alloc8 uses this path.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # pthread_cond_{wait,timedwait} (futex-wait pin wrappers): glibc's default
+  # is GLIBC_2.3.2 on x86-64 (GLIBC_2.2.5 is the pre-NPTL compat ABI, which
+  # must not be interposed) but the base GLIBC_2.17 on aarch64. They are
+  # placed in the matching version node; a .symver alias to the base node
+  # does not work, ld drops it when the plain name is assigned elsewhere.
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.17")
+    set(SMASH_COND_SYMS_BASE "pthread_cond_wait; pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_232 "")
   else()
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.2.5")
+    set(SMASH_COND_SYMS_BASE "")
+    set(SMASH_COND_SYMS_232 "pthread_cond_wait; pthread_cond_timedwait;")
   endif()
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smash_version_script.map.in

@@ -262,6 +262,30 @@ foreach(_lo 0 1)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# A thread blocked in pthread_cond_wait on a compressed page: an interrupted
+# futex wait is restarted by the kernel, whose get_user() of the futex word
+# fails with EFAULT on a reclaimed page (glibc aborts). Both malloc modes.
+add_executable(futex_wait_test futex_wait_test.cpp)
+set_target_properties(futex_wait_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(futex_wait_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+foreach(_lo 0 1)
+  if(_lo STREQUAL "0")
+    set(_name test_futex_wait)
+  else()
+    set(_name test_futex_wait_large_only)
+  endif()
+  if(APPLE)
+    set(_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_preload "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_preload}
+      "SMASH_LARGE_ONLY=${_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:futex_wait_test>)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
+endforeach()
+
 # Realloc / usable-size contract under interposition, both malloc modes. On
 # macOS it replays SQLite mem1.c's pattern (malloc_zone_* on
 # malloc_default_zone() + default_zone->size()) — the large-only bench_sqlite
