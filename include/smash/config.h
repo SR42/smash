@@ -597,11 +597,25 @@ inline bool getProfileFileRW() {
     }
     return v == 1;
 }
+// Fault prefetch. On a fault that decompresses a page, smash may also
+// decompress neighbouring compressed pages of the same span.
+//   SMASH_PREFETCH=adaptive (default): prefetch only along a detected
+//     sequential stream of faults, forward in the stream's direction, with a
+//     window that doubles on each confirmed step (2, 4, ... up to
+//     SMASH_PREFETCH_MAX pages). An isolated (random) fault prefetches nothing.
+//   SMASH_PREFETCH=fixed: the pre-adaptive policy, kPrefetchWindow pages in
+//     each direction on every fault.
+//   SMASH_PREFETCH=off: never prefetch.
+// kPrefetchWindow (compile-time SMASH_PREFETCH_WINDOW) is the fixed-mode
+// window; SMASH_PREFETCH_WINDOW=0 also turns the adaptive mode off.
 #ifndef SMASH_PREFETCH_WINDOW
-inline constexpr int kPrefetchWindow = 2;         // pages each direction on fault
+inline constexpr int kPrefetchWindow = 2;         // pages each direction on fault (fixed mode)
 #else
 inline constexpr int kPrefetchWindow = SMASH_PREFETCH_WINDOW;
 #endif
+inline constexpr int kPrefetchMaxWindowDefault = 8;  // adaptive: SMASH_PREFETCH_MAX default
+inline constexpr int kPrefetchMaxWindowCap = 64;     // adaptive: SMASH_PREFETCH_MAX clamp
+inline constexpr int kPrefetchStreams = 16;          // adaptive: concurrent fault streams tracked
 inline constexpr int kZstdFastLevel = 1;            // fast tier (replaces LZ4)
 inline constexpr int kZstdNormalLevel = 3;
 inline constexpr int kZstdDeepLevel = 9;

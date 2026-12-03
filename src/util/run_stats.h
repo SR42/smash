@@ -71,6 +71,13 @@ struct Counters {
     std::atomic<uint64_t> comp_in_bytes{0};      // page bytes compressed
     std::atomic<uint64_t> comp_out_bytes{0};     // blob bytes produced
     std::atomic<uint64_t> ratio_rejects{0};      // compressed too poorly to keep
+    // Fault prefetch (compressor_thread.h prefetchAfterFault).
+    std::atomic<uint64_t> pf_faults{0};          // decompress faults that prefetched >= 1 page
+    std::atomic<uint64_t> pf_pages{0};           // pages decompressed by prefetch
+    std::atomic<uint64_t> pf_stream_hits{0};     // adaptive: faults that extended a stream
+    std::atomic<uint64_t> pf_touched{0};         // prefetched pages seen accessed afterwards
+    std::atomic<uint64_t> pf_wasted{0};          // prefetched pages recompressed, never seen accessed
+    std::atomic<uint64_t> pf_speculative{0};     // adaptive: non-stream faults given the fixed window
     std::atomic<uint64_t> thread_cpu_ns[kMaxCpuSlots]{};
     std::atomic<uint64_t> rss_peak_kb{0};        // highest tick sample
     std::atomic<uint64_t> rss_drop_kb{0};        // sample at the deepest drop

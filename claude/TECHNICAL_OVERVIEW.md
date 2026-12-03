@@ -291,7 +291,7 @@ Decompression requires a `ZSTD_DCtx`. Multiple threads can fault simultaneously,
 
 ### 4.3 Prefetching
 
-After decompressing a faulted page, `prefetchAdjacent()` proactively decompresses up to `kPrefetchWindow` (2) pages in each direction, but only within the same span (same size class, likely related data). This exploits spatial locality: if the application is scanning through an array, adjacent pages are likely to be accessed soon.
+After decompressing a faulted page, `prefetchAfterFault()` may decompress compressed neighbours. The default adaptive policy (`SMASH_PREFETCH=adaptive`) keeps a small table of fault streams (page ranges of recent faults) and prefetches only when a fault lands within reach of a stream: forward along the stream's direction, with a window that doubles per step up to `SMASH_PREFETCH_MAX` (8), plus still-compressed holes behind the fault (allocators lay objects out locally permuted). Isolated, random faults prefetch nothing, so random-access workloads no longer pay for neighbours they never touch. `SMASH_PREFETCH=fixed` restores the earlier policy: `kPrefetchWindow` (2) pages each way within the same span.
 
 Prefetch uses `tryLock()` on adjacent pages to avoid deadlock with the compressor thread.
 

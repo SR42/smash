@@ -189,6 +189,9 @@ smash_add_bench(bench_algo_compare bench_algo_compare.cpp)
 # mirrors real application use and avoids compiling a second static copy of
 # the allocator into the benchmark.
 add_executable(bench_rss bench_rss.cpp)
+# Fault-prefetch workload (sequential scan vs random access); run under the
+# preloaded libsmash.
+smash_add_standalone_bench(bench_prefetch_scan bench_prefetch_scan.cpp)
 target_link_libraries(bench_rss PRIVATE ${CMAKE_DL_LIBS})
 
 # Allocation speed — standalone (threadtest, larson, linux-scalability)
