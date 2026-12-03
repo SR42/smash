@@ -1906,6 +1906,107 @@ SMASH_VISIBLE int sem_clockwait_234(sem_t* s, clockid_t k, const struct timespec
     return sem_clockwait(s, k, t);
 }
 
+// ── syscall(): raw futex waits (#147) ──────────────────────────────────────
+// Rust std (Mutex / Condvar / Once / park), libstdc++ and libc++
+// std::atomic::wait, abseil and folly call libc's syscall(SYS_futex, ...) or
+// syscall(SYS_futex_waitv, ...) directly; the pthread wrappers never see
+// those waits. Pin the futex word(s) for the duration of a blocking futex
+// op, as the pthread wrappers do.
+//
+// The wrapper never calls glibc's syscall(): it issues the system call
+// itself with the same contract (6 long arguments, -1 + errno for results
+// in [-4095, -1]). No dlsym, so it is safe from any context, including
+// smash's own syscall() calls inside the fault handler, which now bind here.
+#if defined(__x86_64__) || defined(__aarch64__)
+namespace {
+inline long rawSyscall6(long n, long a, long b, long c, long d, long e, long f) {
+#if defined(__x86_64__)
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+#else
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc 0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+#endif
+}
+inline long syscallResult(long r) {
+    if (static_cast<unsigned long>(r) > static_cast<unsigned long>(-4096L)) {
+        errno = static_cast<int>(-r);
+        return -1;
+    }
+    return r;
+}
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+// futex ops that block (so the kernel may restart them) and their words.
+// FUTEX_WAIT_REQUEUE_PI also sleeps toward the PI futex at uaddr2.
+inline bool futexBlockingOp(int cmd) {
+    switch (cmd) {
+    case 0:   // FUTEX_WAIT
+    case 6:   // FUTEX_LOCK_PI
+    case 9:   // FUTEX_WAIT_BITSET
+    case 11:  // FUTEX_WAIT_REQUEUE_PI
+    case 13:  // FUTEX_LOCK_PI2
+        return true;
+    default:
+        return false;
+    }
+}
+struct FutexWaitv {  // struct futex_waitv (linux/futex.h, 5.16)
+    uint64_t val;
+    uint64_t uaddr;
+    uint32_t flags;
+    uint32_t reserved;
+};
+}  // namespace
+
+SMASH_VISIBLE long syscall(long nr, ...) {
+    va_list ap;
+    va_start(ap, nr);
+    const long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long);
+    const long d = va_arg(ap, long), e = va_arg(ap, long), f = va_arg(ap, long);
+    va_end(ap);
+    if (__builtin_expect(nr == SYS_futex, 0) && smash::g_smash_vm_region) {
+        const int cmd = static_cast<int>(b) & 127;  // FUTEX_CMD_MASK
+        if (futexBlockingOp(cmd)) {
+            smash::waitpin::Guard g(reinterpret_cast<const void*>(a), sizeof(uint32_t),
+                                    cmd == 11 ? reinterpret_cast<const void*>(e) : nullptr,
+                                    sizeof(uint32_t));
+            return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+        }
+    } else if (__builtin_expect(nr == SYS_futex_waitv, 0) && smash::g_smash_vm_region) {
+        // Up to 128 waiters (FUTEX_WAITV_MAX), two pages each at most.
+        auto* v = reinterpret_cast<const FutexWaitv*>(a);
+        const unsigned long nv = static_cast<unsigned long>(b);
+        if (v && nv && nv <= 128) {
+            smash::waitpin::GuardN<256> g;
+            for (unsigned long k = 0; k < nv; ++k)
+                g.add(reinterpret_cast<const void*>(static_cast<uintptr_t>(v[k].uaddr)),
+                      (v[k].flags & 3) == 3 ? 8 : 4);
+            return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+        }
+    }
+    return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+}
+#endif  // x86_64 || aarch64
+
 } // extern "C"
 
 // Create version aliases: epoll_wait_232 -> epoll_wait@GLIBC_2.3.2

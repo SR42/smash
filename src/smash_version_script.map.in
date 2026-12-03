@@ -145,6 +145,8 @@
     # x86-64 (see CMakeLists.txt).
     @SMASH_COND_SYMS_BASE@
     pthread_mutex_lock;
+    # Raw futex waits through libc's syscall() (#147).
+    syscall;
     pthread_mutex_timedlock;
     pthread_rwlock_rdlock;
     pthread_rwlock_wrlock;
