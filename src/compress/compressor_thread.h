@@ -1708,6 +1708,19 @@ private:
     std::atomic<bool> fork_prepared_{false};  // pauseForFork done for this fork
 
 public:
+#ifdef SMASH_TEST_HOOKS
+    // Fault injection for tests/compressor_shutdown_test.cpp. Compiled only
+    // into test binaries that define SMASH_TEST_HOOKS; libsmash never sees it.
+    //   hold_helpers:        helpers never ack a dispatch while running_ is
+    //                        true (models a helper that wakes only after
+    //                        stop() cleared running_, or one never scheduled)
+    //   fail_helper_create:  start()'s helper pthread_create "fails" (EAGAIN)
+    //   dispatch_waits:      dispatches that waited on at least one helper
+    static inline std::atomic<bool> s_test_hold_helpers_{false};
+    static inline std::atomic<bool> s_test_fail_helper_create_{false};
+    static inline std::atomic<uint64_t> s_test_dispatch_waits_{0};
+    static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks
+#endif
     // Pause the coordinator (called from a pthread_atfork prepare handler in
     // the parent before fork()). Wait briefly for any in-flight tick to
     // finish. We cap the wait so a stuck tick can never deadlock fork().
@@ -1872,7 +1885,16 @@ private:
                static_cast<uint64_t>(phase);
     }
     Waker work_waker_;       // helpers park here between dispatches
+    // Last dispatch word each helper finished, or kHelperExited once the
+    // helper has left its loop for good.
     std::atomic<uint64_t> helper_done_gen_[kMaxHelpers]{};
+    // Stored by an exiting helper. It compares >= every dispatch word, so a
+    // dispatch() still waiting on that helper completes instead of spinning
+    // forever. No real word reaches it: the 48-bit sequence would have to
+    // wrap (2^48 dispatches; at 4 per 1 s tick, ~2 million years). The
+    // helper stores it only after its last executePhase() returned, so the
+    // coordinator never proceeds while that helper is still mid-phase.
+    static constexpr uint64_t kHelperExited = UINT64_MAX;
 
     // ── Adaptive worker scaling (Little's Law) ─────────────────────────
     //
@@ -4064,6 +4086,9 @@ private:
             // Coordinator does worker 0's range
             executePhase(phase, 0);
 
+#ifdef SMASH_TEST_HOOKS
+            s_test_dispatch_waits_.fetch_add(1, std::memory_order_relaxed);
+#endif
             // Wait for active helpers only (helpers with id >= nw-1 are parked)
             for (int i = 0; i < nw - 1; ++i) {
                 while (helper_done_gen_[i].load(std::memory_order_acquire) < target) {
@@ -7491,6 +7516,9 @@ private:
             }
             self->runStatsTick();
             self->in_tick_.store(false, std::memory_order_release);
+#ifdef SMASH_TEST_HOOKS
+            s_test_ticks_.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
         return nullptr;
     }
@@ -7555,6 +7583,12 @@ private:
         uint64_t last_gen = 0;
 
         while (self->running_.load(std::memory_order_relaxed)) {
+#ifdef SMASH_TEST_HOOKS
+            if (s_test_hold_helpers_.load(std::memory_order_relaxed)) {
+                while (self->running_.load(std::memory_order_relaxed)) usleep(1000);
+                continue;  // running_ is false: leave the loop without acking
+            }
+#endif
             uint64_t gen = self->work_gen_.load(std::memory_order_acquire);
             if (gen == last_gen) {
                 // Park until dispatch() bumps work_gen_ or stop() clears
@@ -7576,6 +7610,13 @@ private:
             }
             self->helper_done_gen_[helper_id].store(gen, std::memory_order_release);
         }
+        // running_ went false. A dispatch() that read running_ == true just
+        // before stop() cleared it may have published a generation this
+        // helper never ran: it woke, re-checked running_ and fell out of the
+        // loop. Without this store the coordinator spun in dispatch()
+        // forever and stop()'s pthread_join hung the process at exit (once
+        // in ~550 valkey runs; tests/compressor_shutdown_test.cpp).
+        self->helper_done_gen_[helper_id].store(kHelperExited, std::memory_order_release);
         return nullptr;
     }
 
@@ -8290,6 +8331,12 @@ public:
         pthread_attr_setstacksize(&helper_attr, 128 * 1024);
 
         for (int w = 0; w < kMaxCompressorWorkers; ++w) ensureWorkerState(w);
+        // No helper or coordinator is alive here. Clear the dispatch words so
+        // a restarted compressor never inherits kHelperExited acks from a
+        // previous stop() (resetForFork does the same for a fork child).
+        work_gen_.store(0, std::memory_order_relaxed);
+        for (int i = 0; i < kMaxHelpers; ++i)
+            helper_done_gen_[i].store(0, std::memory_order_relaxed);
         int created = 0;
         for (int i = 0; i < kMaxHelpers; ++i) {
             auto* ha = static_cast<HelperArg*>(
@@ -8300,11 +8347,20 @@ public:
             // Record only the helpers that actually exist: helpers_created_
             // drives both the adaptive worker cap and stop()'s joins, and
             // joining a never-created pthread_t{} is undefined behavior.
-            if (pthread_create(&helper_threads_[i], &helper_attr, helperEntry, ha) != 0)
+            bool fail = false;
+#ifdef SMASH_TEST_HOOKS
+            fail = s_test_fail_helper_create_.load(std::memory_order_relaxed);
+#endif
+            if (fail || pthread_create(&helper_threads_[i], &helper_attr, helperEntry, ha) != 0)
                 break;
             ++created;
         }
         helpers_created_ = created;
+        // The first tick dispatches before adaptWorkerCount() clamps the
+        // worker count to the helpers that exist. If a helper pthread_create
+        // failed, an unclamped active_workers_ made that first dispatch(1)
+        // wait forever for an ack from a helper that was never created.
+        if (active_workers_ > created + 1) active_workers_ = created + 1;
 
         // Start coordinator thread (same small stack). Without it nothing
         // ever ticks: roll back running_ so the helpers (which loop on it)
@@ -9891,12 +9947,14 @@ public:
         };
 
         trace_msg("stop() called");
-        if (!running_.load(std::memory_order_relaxed)) {
+        // exchange, not load + store: of two concurrent callers (the
+        // high-priority destructor and atexit run in sequence, but exit()
+        // on two threads would not) only one may join the threads.
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
             trace_msg("not running, returning early");
             return;
         }
-        trace_msg("setting running=false");
-        running_.store(false, std::memory_order_release);
+        trace_msg("set running=false");
         work_waker_.notifyAll();
         trace_msg("joining coord_thread...");
         pthread_join(coord_thread_, nullptr);
