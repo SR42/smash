@@ -1473,6 +1473,18 @@ private:
         }
     }
     static constexpr size_t kBucketTableLen = kNumArenas * kTotalBucketsPerArena;
+    // Per-bucket values the coordinator's budget recompute publishes for all
+    // workers: the bucket's efficiency (bytes saved per µs ×256, persisted as
+    // a warm-start hint) and the budget decision (SizeClassStats::BudgetHint)
+    // phase 2 checks before locking a page. One shared table: copies in each
+    // worker's sc_stats array were written for every bucket with signal, so
+    // the arrays of all kMaxCompressorWorkers workers (created at start, most
+    // of them idle) were resident (2.1 MiB under Redis).
+    struct BucketPub {
+        Relaxed<uint16_t> efficiency_x256;
+        Relaxed<uint8_t> budget_decision_hint;
+    };
+    BucketPub* bucket_pub_ = nullptr;
 
     // Cohort measurement (kMeasureCohorts).  Points to SmashHeap's CohortPage
     // array — opaque here to avoid circular include.  Layout matches
@@ -1722,7 +1734,7 @@ private:
                 : static_cast<uint16_t>(cost_ema_x16[1]);
             out->cost_count_t0 = cost_count[0];
             out->cost_count_t1 = cost_count[1];
-            out->efficiency_x256 = efficiency_x256;
+            out->efficiency_x256 = 0;  // saveProfileFile fills it from bucket_pub_
 
             // v6: thrash rate and tier selection
             uint32_t cc = compress_count.load(std::memory_order_relaxed);
@@ -1759,11 +1771,8 @@ private:
             cost_ema_x16[1] = in.cost_ema_x16_t1;
             cost_count[0] = in.cost_count_t0 / 2;
             cost_count[1] = in.cost_count_t1 / 2;
-            // Carry budget efficiency across runs as a warm-start hint;
-            // recomputeMarginalEfficiency overwrites this once enough fresh
-            // data accumulates. Old v1 files store 0 here → treated as
-            // EXPLORE on first recompute, which matches cold-start.
-            efficiency_x256 = in.efficiency_x256;
+            // (in.efficiency_x256 goes to the shared bucket_pub_ table; see
+            // loadProfileFile.)
             // v6: load stable_cold and best_tier for profile-driven optimization
             profile_stable_cold = in.stable_cold;
             profile_best_tier_p1 = (in.best_tier == 255) ? 0
@@ -1787,9 +1796,6 @@ private:
         // are advisory counters consumed by the periodic recompute.
         std::atomic<uint64_t> bytes_saved_total{0};
         std::atomic<uint64_t> time_cost_total_us{0};
-        // efficiency = bytes_saved / time_cost_us, in fixed-point ×256.
-        // Recomputed once per N ticks by recomputeMarginalEfficiency.
-        uint16_t efficiency_x256 = 0;
         // Runtime budget decision: 0=EXPLORE (force-compress while count<8),
         // 1=COMPRESS, 2=SKIP. Distinct from `persist_hint` (legacy persisted
         // always-skip flag) so the two checks compose without aliasing.
@@ -1798,7 +1804,6 @@ private:
             kBudgetCompress = 1,
             kBudgetSkip     = 2,
         };
-        uint8_t budget_decision_hint = 0;  // == kBudgetExplore
 
         // v6 profile: thrash tracking for profile-driven cold detection
         std::atomic<uint32_t> compress_count{0};   // successful compressions
@@ -3044,7 +3049,7 @@ private:
                         size_t bidx_p = statsIndex(sp_p->arena_id, sc_p);
                         if (bidx_p < kBucketTableLen) {
                             auto& bs = workers_[worker_id].sc_stats[bidx_p];
-                            if (bs.budget_decision_hint == SizeClassStats::kBudgetSkip) {
+                            if (bucket_pub_[bidx_p].budget_decision_hint == SizeClassStats::kBudgetSkip) {
                                 return;
                             }
                             if (bs.persist_hint == 1) {
@@ -6783,10 +6788,15 @@ private:
         // kTotalBucketsPerArena = 128 * 44 = 5632 entries × 32 B = 176 KB
         // — too big for stack. Use a static-thread-local heap-bootstrapped
         // buffer since this only runs on the coordinator thread.
+        // Only buckets with any signal get an entry (n_aggs of them): an
+        // entry per bucket wrote the whole 240 KB table every recompute. A
+        // bucket with no entry has count 0, efficiency 0 and hint EXPLORE —
+        // counts never fall back to 0 — so leaving it out changes nothing.
         static BucketAgg* aggs = nullptr;
         if (!aggs) {
             aggs = bootstrapArray<BucketAgg>(total, "bucket_agg");
         }
+        size_t n_aggs = 0;
 
         for (size_t i = 0; i < total; ++i) {
             uint32_t cnt = 0;
@@ -6797,48 +6807,37 @@ private:
                 bs += s.bytes_saved_total.load(std::memory_order_relaxed);
                 tc += s.time_cost_total_us.load(std::memory_order_relaxed);
             }
+            if (cnt == 0 && bs == 0 && tc == 0) continue;
             uint32_t eff_x256 = 0;
             // Treat zero time_cost as "no signal" — let exploration keep going.
             if (tc > 0) {
                 uint64_t e = (bs * 256ULL) / tc;
                 eff_x256 = (e > 0xFFFFu) ? 0xFFFFu : static_cast<uint32_t>(e);
             }
-            aggs[i] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
+            aggs[n_aggs++] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
         }
 
-        // Publish efficiency_x256 to every worker's view of each bucket so
-        // saveProfileFile can persist a sane warm-start hint.
-        //
-        // Store only on change. sc_stats is lazily backed; an untouched
-        // bucket reads as zeros from the shared zero page and costs no RSS,
-        // but an unconditional store here (and in setHint) every
-        // kBudgetRecomputeEveryTicks made every worker's whole array
-        // resident (~7 MB), undoing the lazy backing. Unused buckets have
-        // efficiency 0 and hint kBudgetExplore (0), so they are never
-        // written.
-        for (size_t i = 0; i < total; ++i) {
-            const auto eff = static_cast<uint16_t>(aggs[i].efficiency_x256);
-            for (int w = 0; w < kMaxCompressorWorkers; ++w) {
-                auto& s = workers_[w].sc_stats[i];
-                if (s.efficiency_x256 != eff) s.efficiency_x256 = eff;
-            }
+        // Publish efficiency (persisted by saveProfileFile as a warm-start
+        // hint) to the shared per-bucket table; store only on change.
+        for (size_t k = 0; k < n_aggs; ++k) {
+            const auto eff = static_cast<uint16_t>(aggs[k].efficiency_x256);
+            auto& p = bucket_pub_[aggs[k].bidx];
+            if (p.efficiency_x256.load() != eff) p.efficiency_x256 = eff;
         }
 
         // Default decision when budget knob is unset: COMPRESS for every
         // bucket past exploration. Keeps behavior unchanged from legacy.
         auto setHint = [&](size_t i, uint8_t hint) {
-            for (int w = 0; w < kMaxCompressorWorkers; ++w) {
-                auto& s = workers_[w].sc_stats[i];
-                if (s.budget_decision_hint != hint) s.budget_decision_hint = hint;
-            }
+            auto& p = bucket_pub_[i];
+            if (p.budget_decision_hint.load() != hint) p.budget_decision_hint = hint;
         };
 
         if (budget_pct < 0 || budget_pct >= 100) {
-            for (size_t i = 0; i < total; ++i) {
-                uint8_t hint = (aggs[i].count < 8)
+            for (size_t k = 0; k < n_aggs; ++k) {
+                uint8_t hint = (aggs[k].count < 8)
                     ? SizeClassStats::kBudgetExplore
                     : SizeClassStats::kBudgetCompress;
-                setHint(i, hint);
+                setHint(aggs[k].bidx, hint);
             }
             return;
         }
@@ -6859,7 +6858,7 @@ private:
         // count >= 8 subset participates, so we expect << 1k entries.
         // Re-purpose `aggs` as the sort buffer by partitioning in-place.
         size_t n_rank = 0;
-        for (size_t i = 0; i < total; ++i) {
+        for (size_t i = 0; i < n_aggs; ++i) {
             if (aggs[i].count >= 8) {
                 if (n_rank != i) std::swap(aggs[n_rank], aggs[i]);
                 ++n_rank;
@@ -6899,7 +6898,7 @@ private:
             for (size_t i = 0; i < total; ++i) {
                 size_t bucket_in_arena = i % kTotalBucketsPerArena;
                 if (bucket_in_arena < kNumClasses) continue;  // slab bucket
-                uint8_t hint = workers_[0].sc_stats[i].budget_decision_hint;
+                uint8_t hint = bucket_pub_[i].budget_decision_hint;
                 if (workers_[0].sc_stats[i].count >= 8) ++n_rank_lg;
                 if (hint == SizeClassStats::kBudgetCompress) ++n_compress_lg;
                 else if (hint == SizeClassStats::kBudgetSkip) ++n_skip_lg;
@@ -8619,6 +8618,7 @@ public:
         bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
         bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
         comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_comp_age");
+        bucket_pub_ = bootstrapArray<BucketPub>(kBucketTableLen, "bucket_pub");
 
         // Chunk bitmap
         num_chunks_ = (max_pages + kChunkSize - 1) / kChunkSize;
@@ -8783,6 +8783,10 @@ public:
                 workers_[w].sc_stats[i].deserialize(rec);
                 workers_[w].sc_stats[i].persist_hint = rec.decision_hint;
             }
+            // Carry budget efficiency across runs as a warm-start hint;
+            // recomputeMarginalEfficiency overwrites it once the bucket has
+            // fresh signal. Old v1 files store 0 here (= cold start).
+            if (bucket_pub_ && i < kBucketTableLen) bucket_pub_[i].efficiency_x256 = rec.efficiency_x256;
         }
 
         // Optional dictionary section. Each record is
@@ -8832,6 +8836,7 @@ public:
                     workers_[best].sc_stats[i].count) best = w;
             }
             workers_[best].sc_stats[i].serialize(&mine[i]);
+            mine[i].efficiency_x256 = bucket_pub_ ? bucket_pub_[i].efficiency_x256.load() : 0;
         }
         uint32_t my_flags = 0;
         if (external_pages_hot_.load(std::memory_order_relaxed))
