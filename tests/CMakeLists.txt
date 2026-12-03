@@ -824,6 +824,22 @@ foreach(lo 0 1)
       ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 90)
 endforeach()
+# Log sinks shared by several processes (fork child + exec'd helper with the
+# same env) and by several sinks: no process's records may be overwritten,
+# and SMASH_PRESSURE_LOG must actually be written under interposition.
+add_executable(log_sinks_test log_sinks_test.cpp)
+set_target_properties(log_sinks_test PROPERTIES CXX_STANDARD 20)
+foreach(lo 0 1)
+  set(_name test_log_sinks)
+  if(lo)
+    set(_name test_log_sinks_large_only)
+  endif()
+  add_test(NAME ${_name}
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_log_sinks.sh
+      $<TARGET_FILE:smash> $<TARGET_FILE:log_sinks_test> ${lo}
+      ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
+endforeach()
 # Same, with the env values overwritten in place after smash initialised
 # (what setproctitle does in redis): the report and metrics file must still
 # land at the configured paths.

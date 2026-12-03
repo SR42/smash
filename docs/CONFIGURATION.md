@@ -77,7 +77,7 @@ At startup smash measures compression speed on this machine to feed its cost mod
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `SMASH_CALIBRATE=always\|never` | auto | Force or skip startup calibration. |
-| `SMASH_CALIBRATION_FILE=path` | unset | Save calibration results and reuse them on later runs (faster startup). |
+| `SMASH_CALIBRATION_FILE=path` | unset | Save calibration results and reuse them on later runs (faster startup). Saved through a temp file and `rename`, so processes calibrating at the same time each replace the file whole (never a torn mix). See [Output files](#output-files-and-multiple-processes). |
 | `SMASH_FAST_COMP_MBS_HI/LO`, `SMASH_FAST_DECOMP_MBS_HI/LO` | calibrated | Override the measured compression/decompression speed (MB/s) for highly and poorly compressible pages. |
 
 ## Safety: kill switch, watchdog, refault budget
@@ -104,13 +104,39 @@ C API (`include/smash/smash.h`): `smash_disable()`, `smash_enable()`, `smash_saf
 |----------|---------|--------|
 | `SMASH_BANNER=1` | unset | Print a line when smash loads, to confirm the preload took effect (useful for multi-process programs). |
 | `SMASH_STATS=1` | unset | Print a stats line at normal process exit. Inherited across `fork()`, so each child prints its own. |
-| `SMASH_REPORT=1\|path` | unset | Print a human-readable summary at normal exit: peak RSS and the deepest drop below it, bytes managed and compressed, compression ratio, decompression-fault count and service-time p50/p99, compressor CPU, and a hint when nothing was compressed. `1` writes to stderr; a path is appended to, with `%p` replaced by the pid (each forked child reports for itself). |
-| `SMASH_METRICS_FILE=path` | unset | Write metrics in the Prometheus text format to `path` (`%p` becomes the pid), replacing it atomically through a temp file and `rename`. Point node_exporter's textfile collector at the directory (the file name must end in `.prom`). No network listener. Metrics: `smash_info`, `smash_config_*`, RSS, managed/compressed/store bytes, compressions, ratio-gate rejects, tracking faults, compressor CPU seconds and the `smash_fault_service_seconds` histogram. The file is not removed at exit. With `SMASH_METRICS_RSS_PARTS=1` also `smash_rss_part_bytes{part=...}`, the RSS split by owner (data pages by state, compressed store, metadata, other; see agents/estimator.md). |
+| `SMASH_REPORT=1\|path` | unset | Print a human-readable summary at normal exit: peak RSS and the deepest drop below it, bytes managed and compressed, compression ratio, decompression-fault count and service-time p50/p99, compressor CPU, and a hint when nothing was compressed. `1` writes to stderr; a path is appended to (`O_APPEND`, one write per report, each headed `[smash report] pid=N`), with `%p` replaced by the pid; every process sharing the path (fork children, exec'd helpers) adds its own report. See [Output files](#output-files-and-multiple-processes). |
+| `SMASH_METRICS_FILE=path` | unset | Write metrics in the Prometheus text format to `path` (`%p` becomes the pid), replacing it atomically through a temp file and `rename`. Without `%p` the path belongs to the first process that writes it; any other process with the same setting (a fork child, a preloaded helper such as `sh` or `redis-cli`) writes `path.<pid>` instead of replacing the owner's file (see [Output files](#output-files-and-multiple-processes)). Point node_exporter's textfile collector at the directory (the file name must end in `.prom`). No network listener. Metrics: `smash_info`, `smash_config_*`, RSS, managed/compressed/store bytes, compressions, ratio-gate rejects, tracking faults, compressor CPU seconds and the `smash_fault_service_seconds` histogram. The file is not removed at exit. With `SMASH_METRICS_RSS_PARTS=1` also `smash_rss_part_bytes{part=...}`, the RSS split by owner (data pages by state, compressed store, metadata, other; see agents/estimator.md). |
 | `SMASH_METRICS_INTERVAL_SEC=N` | 10 | How often the metrics file is rewritten (minimum 1). |
 | `SMASH_STATS_SIGNAL=1` | unset | Install a SIGUSR2 handler that prints a stats line. Off by default because some programs use SIGUSR2 themselves (MariaDB's shutdown hangs if it is taken). |
 | `SMASH_DEBUG=1` | unset | Print a stats line periodically while running. |
-| `SMASH_PRESSURE_LOG=path` | unset | Write a per-tick log of compressed pages, compressed bytes, RSS and compressor CPU. |
+| `SMASH_PRESSURE_LOG=path\|stderr` | unset | Write a per-tick log of compressed pages, compressed bytes, RSS, fault counts and compressor CPU (read by `scripts/pressure_report.py`). Appended to (`O_APPEND`), `%p` becomes the pid; every line starts with its kind and `pid=N`, and each process (including a fork child) starts with a `meta` line, so several processes can share one file. A failure to open or set up the log is reported on stderr. See [Output files](#output-files-and-multiple-processes). |
 | `SIGUSR2` | — | With `SMASH_STATS_SIGNAL=1`, sending SIGUSR2 prints a stats line on the process's stderr (`smash stats <pid>` does this). Without it, SIGUSR2 keeps its default action, which terminates the process. |
+
+## Output files and multiple processes
+
+A preloaded smash runs in every process that inherits the environment: fork
+children (Redis/Valkey BGSAVE), and helpers that inherit `LD_PRELOAD` (`sh`,
+`redis-cli`, an exec'd copy of the program). They all read the same
+settings. smash's output files follow one convention so that no process
+overwrites another's data:
+
+| Kind | Variables | Behaviour when several processes share a path |
+|------|-----------|-----------------------------------------------|
+| Append | `SMASH_PRESSURE_LOG`, `SMASH_REPORT=path` | Opened with `O_APPEND`, never truncated. Every record is a single `write` and carries `pid=N`, so records from different processes interleave whole and none is lost. These two may also share one file. A fork child keeps appending to the parent's file unless the path contains `%p`, in which case it switches to its own. |
+| Snapshot | `SMASH_METRICS_FILE`, `SMASH_OBSERVE_REPORT` | The whole file is replaced (temp file + `rename`) on each write. A path without `%p` belongs to the first process that writes it, which holds an `flock` on `<path>.lock` for its lifetime (not inherited across `exec`). Every other process, fork children included, writes `<path>.<pid>`. The `.lock` file is left in place. |
+| Cache | `SMASH_CALIBRATION_FILE`, `SMASH_PROFILE_FILE` | Shared on purpose. Saved through a temp file and `rename` (the profile file also merges under an `flock`), so concurrent savers never produce a torn file. |
+| Stream | stderr: stats lines, `SMASH_REPORT=1`, `SMASH_PRESSURE_LOG=stderr`, `SMASH_ARENA_TRACE`, traces | smash never opens or truncates stderr; it writes one `write` per line (stats, report, pressure-log and arena-trace lines carry the pid). Whether processes share an offset is up to whoever opened stderr. |
+
+`%p` in any of these paths expands to the pid, which gives each process its
+own file. A snapshot or cache file set to the same path as another sink (for
+example `SMASH_METRICS_FILE` and `SMASH_PRESSURE_LOG` both set to `smash.log`)
+is turned off with a warning on stderr, because its `rename` would delete
+the other sink's records. Paths are compared as text after `%p` expansion, so
+two different spellings of the same file (a symlink, `./x` and `x`) are not
+detected.
+
+On macOS, alloc8 removes `DYLD_INSERT_LIBRARIES` from the environment, so
+exec'd children run without smash unless `ALLOC8_NO_STRIP=1` is set.
 
 ## macOS
 
