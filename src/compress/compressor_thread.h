@@ -1496,13 +1496,32 @@ private:
     // ── Fault handler slots ───────────────────────────────────────────────
     // Each slot has its own buffer and ZSTD DCtx to eliminate data races
     // between concurrent faulting threads and prefetch decompression.
+    //
+    // The DCtx is built in place on the slot's first use (slotDCtx), not at
+    // init: ZSTD_createDCtx writes fields across the ~95 KB context, which
+    // made every one of the 128 slots resident (measured 4.2 MB of bootstrap
+    // on macOS) although only as many slots as there are concurrent faults
+    // are ever used. dctx_mem is reserved (untouched, so not resident) at
+    // init, and ZSTD_initStaticDCtx neither allocates nor locks, so the lazy
+    // build is safe in the fault handler. The slot owner (acquireFaultSlot)
+    // is the only thread that touches dctx; the next owner sees it through
+    // the used flag's release/acquire.
     struct FaultSlot {
         void* buf = nullptr;
+        void* dctx_mem = nullptr;
         ZSTD_DCtx* dctx = nullptr;
         std::atomic<bool> used{false};
     };
     static constexpr int kFaultSlotCount = 128;  // Enough for many concurrent faults + prefetch
     FaultSlot fault_slots_[kFaultSlotCount]{};
+
+    // DCtx of a slot the caller owns (acquireFaultSlot), built on first use.
+    ZSTD_DCtx* slotDCtx(int slot) {
+        FaultSlot& fs = fault_slots_[slot];
+        if (!fs.dctx && fs.dctx_mem) [[unlikely]]
+            fs.dctx = ZSTD_initStaticDCtx(fs.dctx_mem, ZSTD_estimateDCtxSize());
+        return fs.dctx;
+    }
 
     int acquireFaultSlot() {
         for (int i = 0; i < kFaultSlotCount; ++i) {
@@ -4302,7 +4321,7 @@ private:
         }
 
         size_t decomp_size = engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx,
+            slotDCtx(slot),
             old_data, worker.page_buf,
             old_comp_size, kPageSize,
             old_algo, sc);
@@ -4711,7 +4730,7 @@ private:
             }
 
             if (engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[adj].data, fault_slots_[slot].buf,
                     compressed_[adj].compressedSize(), kPageSize,
                     algo, sc) != kPageSize) [[unlikely]]
@@ -4915,7 +4934,7 @@ private:
         // handleFault and waits for this page's lock.
         CompressAlgo algo = compressed_[i].algorithm();
         uint8_t sc = lookupSizeClass(i);
-        engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
+        engine_->decompressWithDCtx(slotDCtx(slot), compressed_[i].data,
                                     fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                     kPageSize, algo, sc);
         if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
@@ -5000,7 +5019,7 @@ private:
             }
             used = k + 1;
             uffd_move_ok_.fetch_add(1, std::memory_order_relaxed);
-            engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
+            engine_->decompressWithDCtx(slotDCtx(slot), compressed_[i].data,
                                         fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                         kPageSize, compressed_[i].algorithm(), lookupSizeClass(i));
             if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
@@ -5312,7 +5331,7 @@ private:
                 CompressAlgo algo = compressed_[i].algorithm();
                 uint8_t sc = lookupSizeClass(i);
                 engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize,
                     algo, sc);
@@ -6147,7 +6166,7 @@ private:
             if (states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[k].data, fault_slots_[slot].buf,
                 compressed_[k].compressedSize(), kPageSize,
                 compressed_[k].algorithm(), lookupSizeClass(k));
@@ -6225,7 +6244,7 @@ private:
             if (k == page_idx || states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             if (engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[k].data, fault_slots_[slot].buf,
                     compressed_[k].compressedSize(), kPageSize,
                     compressed_[k].algorithm(), lookupSizeClass(k)) != kPageSize) [[unlikely]]
@@ -7551,7 +7570,7 @@ private:
 #endif
         }
         const size_t got = engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx, compressed_[i].data, fault_slots_[slot].buf,
+            slotDCtx(slot), compressed_[i].data, fault_slots_[slot].buf,
             compressed_[i].compressedSize(), kPageSize, algo, sc);
         if (got != kPageSize) h_decomp_fail_.fetch_add(1, std::memory_order_relaxed);
         bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
@@ -8628,9 +8647,8 @@ public:
         // Pre-allocate fault handler slots with per-slot DCtx
         for (int i = 0; i < kFaultSlotCount; ++i) {
             fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "fault_slot_buf");
-            ZSTD_customMem dmem = custom_mem;
-            dmem.opaque = const_cast<char*>("zstd_dctx_fault_slot");
-            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(dmem);
+            fault_slots_[i].dctx_mem = BootstrapAlloc::instance().allocate(
+                ZSTD_estimateDCtxSize(), 64, "zstd_dctx_fault_slot");
         }
 
         // Force-initialize all function-local statics that call getenv()
@@ -9552,7 +9570,7 @@ public:
 #endif
                 }
                 engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize, algo, sc);
                 bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
@@ -11519,7 +11537,7 @@ public:
             // amortized time per compressed page.
             auto dec_t0 = std::chrono::steady_clock::now();
             const size_t dec_got = engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[page_idx].data, fault_slots_[slot].buf,
                 compressed_[page_idx].compressedSize(), kPageSize,
                 algo, sc);
