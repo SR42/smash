@@ -1849,10 +1849,6 @@ SMASH_VISIBLE int sem_clockwait(sem_t* s, clockid_t clk, const struct timespec* 
 #undef SMASH_WAIT_REAL
 
 // Version aliases (see the .symver block below and smash_version_script.map.in).
-SMASH_VISIBLE int pthread_cond_wait_base(pthread_cond_t* c, pthread_mutex_t* m) { return pthread_cond_wait(c, m); }
-SMASH_VISIBLE int pthread_cond_timedwait_base(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
-    return pthread_cond_timedwait(c, m, t);
-}
 SMASH_VISIBLE int pthread_cond_clockwait_234(pthread_cond_t* c, pthread_mutex_t* m, clockid_t k,
                                              const struct timespec* t) {
     return pthread_cond_clockwait(c, m, k, t);
@@ -1891,14 +1887,9 @@ __asm__(".symver epoll_wait_232,epoll_wait@GLIBC_2.3.2");
 __asm__(".symver epoll_pwait_232,epoll_pwait@GLIBC_2.3.2");
 __asm__(".symver fstat_233,fstat@GLIBC_2.33");
 __asm__(".symver pthread_sigmask_232,pthread_sigmask@GLIBC_2.32");
-// Futex-wait pin wrappers. glibc's defaults: pthread_cond_{wait,timedwait}
-// @GLIBC_2.3.2 on x86-64 (2.2.5 is the pre-NPTL compat ABI, deliberately
-// not interposed) and @GLIBC_2.17 on aarch64; the rest also gained a
-// GLIBC_2.34 version when libpthread merged into libc.
-#if defined(__aarch64__)
-__asm__(".symver pthread_cond_wait_base,pthread_cond_wait@GLIBC_2.17");
-__asm__(".symver pthread_cond_timedwait_base,pthread_cond_timedwait@GLIBC_2.17");
-#endif
+// Futex-wait pin wrappers: these gained a GLIBC_2.34 version when libpthread
+// merged into libc. (pthread_cond_{wait,timedwait} take their arch-specific
+// version from the version script node they are listed in; see CMakeLists.)
 __asm__(".symver pthread_cond_clockwait_234,pthread_cond_clockwait@GLIBC_2.34");
 __asm__(".symver pthread_mutex_timedlock_234,pthread_mutex_timedlock@GLIBC_2.34");
 __asm__(".symver pthread_mutex_clocklock_234,pthread_mutex_clocklock@GLIBC_2.34");

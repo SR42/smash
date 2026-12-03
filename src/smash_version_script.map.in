@@ -141,10 +141,9 @@
     # Keep SIGSEGV/SIGBUS deliverable (fault-driven decompression)
     pthread_sigmask;
     # Blocking waits: pin the sync object's pages (src/wait_pin.h).
-    # pthread_cond_{wait,timedwait} are exported at GLIBC_2.3.2 (below);
-    # the *_base aliases carry the aarch64 GLIBC_2.17 version.
-    pthread_cond_wait_base;
-    pthread_cond_timedwait_base;
+    # pthread_cond_{wait,timedwait}: here on aarch64, in GLIBC_2.3.2 on
+    # x86-64 (see CMakeLists.txt).
+    @SMASH_COND_SYMS_BASE@
     pthread_mutex_lock;
     pthread_mutex_timedlock;
     pthread_rwlock_rdlock;
@@ -302,8 +301,7 @@ GLIBC_2.3.2 {
     epoll_pwait;
     epoll_wait_232;
     epoll_pwait_232;
-    pthread_cond_wait;
-    pthread_cond_timedwait;
+    @SMASH_COND_SYMS_232@
 } @SMASH_GLIBC_BASE_VERSION@;
 
 # glibc 2.34 re-versioned fstat / fstat64 to GLIBC_2.33 for y2038-safe
