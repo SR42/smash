@@ -140,6 +140,20 @@
 
     # Keep SIGSEGV/SIGBUS deliverable (fault-driven decompression)
     pthread_sigmask;
+    # Blocking waits: pin the sync object's pages (src/wait_pin.h).
+    # pthread_cond_{wait,timedwait} are exported at GLIBC_2.3.2 (below);
+    # the *_base aliases carry the aarch64 GLIBC_2.17 version.
+    pthread_cond_wait_base;
+    pthread_cond_timedwait_base;
+    pthread_mutex_lock;
+    pthread_mutex_timedlock;
+    pthread_rwlock_rdlock;
+    pthread_rwlock_wrlock;
+    pthread_rwlock_timedrdlock;
+    pthread_rwlock_timedwrlock;
+    pthread_barrier_wait;
+    sem_wait;
+    sem_timedwait;
     sigprocmask;
     sigaltstack;
     mlock;
@@ -288,6 +302,8 @@ GLIBC_2.3.2 {
     epoll_pwait;
     epoll_wait_232;
     epoll_pwait_232;
+    pthread_cond_wait;
+    pthread_cond_timedwait;
 } @SMASH_GLIBC_BASE_VERSION@;
 
 # glibc 2.34 re-versioned fstat / fstat64 to GLIBC_2.33 for y2038-safe
@@ -321,6 +337,11 @@ GLIBC_2.30 {
   global:
     getdents64;
     getdents64_230;
+    pthread_cond_clockwait;
+    pthread_mutex_clocklock;
+    pthread_rwlock_clockrdlock;
+    pthread_rwlock_clockwrlock;
+    sem_clockwait;
 } GLIBC_2.28;
 
 # pthread_sigmask moved into libc in glibc 2.32 and binaries built since
@@ -411,6 +432,25 @@ LIBURING_2.0 {
   global:
     io_uring_register_buffers;
 };
+
+# libpthread merged into libc in glibc 2.34, which re-exported its wait
+# functions at GLIBC_2.34; binaries built since reference that version.
+GLIBC_2.34 {
+  global:
+    pthread_cond_clockwait_234;
+    pthread_mutex_timedlock_234;
+    pthread_mutex_clocklock_234;
+    pthread_rwlock_rdlock_234;
+    pthread_rwlock_wrlock_234;
+    pthread_rwlock_timedrdlock_234;
+    pthread_rwlock_timedwrlock_234;
+    pthread_rwlock_clockrdlock_234;
+    pthread_rwlock_clockwrlock_234;
+    pthread_barrier_wait_234;
+    sem_wait_234;
+    sem_timedwait_234;
+    sem_clockwait_234;
+} GLIBC_2.33;
 
 LIBURING_2.1 {
   global:

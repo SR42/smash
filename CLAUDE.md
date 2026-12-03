@@ -261,6 +261,7 @@ Runtime environment variables (full classified list: [agents/env-vars.md](agents
 - `SMASH_EXT_UFFD=0`: keep external pages on the classic `PROT_NONE` reclaim even when uffd is on (default 1: uffd MOVE reclaim, no VMA splits)
 - `SMASH_ALTSTACK=0|1`: Per-thread 64 KiB alternate signal stack + `SA_ONSTACK` for the fault handler (required when coroutine stacks can be compressed). Default: on iff `SMASH_TRACK_EXTERNAL=1`, or unset on Linux
 - `SMASH_DEFER_PHASES_MS=N`: Skip Phase 2 (compress) + Phase 3 (monitor) for the first N ms after start. Useful for workloads that establish IPC channels at startup with buffers in smash-managed pages (Firefox sweet spot is 30000)
+- `SMASH_WAIT_PIN=0`: Disable futex-wait pinning (Linux). By default the pthread / semaphore wait interposers keep the pages under a waited-on sync object resident, because a kernel-restarted futex wait (signal, SIGSTOP/SIGCONT, ptrace attach) would read a reclaimed page with EFAULT and glibc aborts. See [agents/syscall-compat.md](agents/syscall-compat.md)
 - `SMASH_NO_MONITOR=1`: Disable Phase 3 (PROT_READ access tracking) entirely. Trades cold-detection accuracy for compatibility with code paths that synchronously check page protection
 - `SMASH_EMPTY_RESIDENT_MB=N`: Cap on empty slab spans kept resident (decommit deferred up to 2 compressor ticks). Default 1/32 of physical memory, clamped to [64 MiB, 1 GiB]; `0` decommits at once
 - `SMASH_LARGE_CACHE_MB=N`: Byte cap of the freed large-block cache (16 KiB–8 MiB blocks). Default 32; `0` disables it
