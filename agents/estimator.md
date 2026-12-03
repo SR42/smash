@@ -370,8 +370,15 @@ Residency comes from `/proc/self/pagemap` (present and exclusively mapped;
 mincore on macOS): mincore also reports the shared zero page that reads of
 never-written memory map, and smash's metadata then read as more than the
 whole RSS. Off by default because it reads a pagemap entry per committed
-page every interval. Observe mode's JSON always carries the same split
-(`rss_parts`).
+page every interval. External (`SMASH_TRACK_EXTERNAL`) pages are read per
+run of address-contiguous slots, one pread per 512 pages; reading them one
+pread per page cost 165 ms per scan on cloudnew (redis + bundled jemalloc,
+96K external pages: idle CPU 11.6 s instead of 3.8 s over 60 s at a 1 s
+interval). The scan reports its own cost: `smash_rss_parts_scan_seconds_total`,
+`_scans_total`, `_last_seconds{component=arena|external|store|metadata}`,
+`smash_rss_parts_scan_pages{range}`, `_scan_external_runs` and `_scan_calls`;
+`smash_rss_external_data_bytes` is the external share of the `data_*` parts.
+Observe mode's JSON always carries the same split (`rss_parts`).
 
 ## Comparing estimates with a real run
 
