@@ -864,6 +864,24 @@ foreach(lo 0 1)
       ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
 endforeach()
+# SMASH_METRICS_RSS_PARTS=1 over external (SMASH_TRACK_EXTERNAL) pages: the
+# scan matches a per-page residency read and reads per address run (its cost
+# was one pagemap read per external page every metrics interval). Cold
+# timeout long: nothing may be compressed while residency is compared.
+add_executable(rss_parts_external_test rss_parts_external_test.cpp)
+set_target_properties(rss_parts_external_test PROPERTIES CXX_STANDARD 20)
+if(APPLE)
+  set(_rp_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_rp_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+add_test(NAME test_rss_parts_external
+  COMMAND ${CMAKE_COMMAND} -E env ${_rp_pre} "SMASH_LARGE_ONLY=0" "SMASH_TRACK_EXTERNAL=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=600" "SMASH_METRICS_RSS_PARTS=1"
+    "SMASH_METRICS_INTERVAL_SEC=1"
+    "SMASH_METRICS_FILE=${CMAKE_CURRENT_BINARY_DIR}/test_rss_parts_external.%p.prom"
+    $<TARGET_FILE:rss_parts_external_test>)
+set_tests_properties(test_rss_parts_external PROPERTIES TIMEOUT 60)
 # Same, with the env values overwritten in place after smash initialised
 # (what setproctitle does in redis): the report and metrics file must still
 # land at the configured paths.

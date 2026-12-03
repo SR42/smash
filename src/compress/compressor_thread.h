@@ -9714,6 +9714,7 @@ public:
         // Cost of this breakdown: pages examined in the arena and in the
         // external slots (non-EMPTY only), and wall time of the whole call.
         uint64_t scan_arena_pages = 0, scan_external_pages = 0, scan_external_runs = 0, scan_ns = 0;
+        uint64_t scan_calls = 0;  // pagemap preads / mincore calls for the data pages
         uint64_t arena_ns = 0, external_ns = 0, store_ns = 0, metadata_ns = 0;
     };
     // Cumulative cost of rssBreakdown() (smash_rss_parts_scan_seconds_total).
@@ -9777,6 +9778,7 @@ public:
                 for (size_t k = i; k < j; ++k) b.scan_external_pages += states_->get(k) != PageState::EMPTY;
                 i = j;
             }
+            b.scan_calls = rs.calls();
             b.data_external = b.data_live + b.data_shadow + b.data_pending +
                               b.data_compressed_resident + b.data_empty - before_ext;
             b.external_ns = rstats::monoNs() - te;
@@ -9917,6 +9919,9 @@ public:
             metric("smash_rss_parts_scan_external_runs", "gauge",
                    "Address-contiguous runs of external slots read by the last RSS-by-owner scan.");
             put("smash_rss_parts_scan_external_runs %llu\n", (unsigned long long)rb.scan_external_runs);
+            metric("smash_rss_parts_scan_calls", "gauge",
+                   "pagemap reads (mincore calls on macOS) the last RSS-by-owner scan issued for data pages.");
+            put("smash_rss_parts_scan_calls %llu\n", (unsigned long long)rb.scan_calls);
             metric("smash_rss_parts_scan_last_seconds", "gauge", "Wall time of the last RSS-by-owner scan.");
             put("smash_rss_parts_scan_last_seconds %.6f\n", rb.scan_ns / 1e9);
             put("smash_rss_parts_scan_last_seconds{component=\"arena\"} %.6f\n", rb.arena_ns / 1e9);

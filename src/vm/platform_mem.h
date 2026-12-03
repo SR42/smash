@@ -505,6 +505,7 @@ class ResidentScan {
     int fd_ = -1;
 #endif
     size_t ps_ = 0;
+    mutable size_t calls_ = 0;  // pread / mincore calls issued (diagnostics)
 public:
     ResidentScan() {
         ps_ = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -520,6 +521,7 @@ public:
     ResidentScan(const ResidentScan&) = delete;
     ResidentScan& operator=(const ResidentScan&) = delete;
     size_t pageSize() const { return ps_; }
+    size_t calls() const { return calls_; }
 
     template <class Fn>
     void scan(const void* addr, size_t npages, Fn fn) const {
@@ -533,6 +535,7 @@ public:
             uint64_t ent[kChunk];
             for (size_t i = 0; i < npages; i += kChunk) {
                 const size_t n = npages - i < kChunk ? npages - i : kChunk;
+                ++calls_;
                 const long got = syscall(SYS_pread64, fd_, ent, n * 8,
                                          static_cast<long>((base / ps_ + i) * 8));
                 if (got <= 0) return;
@@ -546,6 +549,7 @@ public:
         unsigned char vec[kChunk];
         for (size_t i = 0; i < npages; i += kChunk) {
             const size_t n = npages - i < kChunk ? npages - i : kChunk;
+            ++calls_;
 #if defined(__APPLE__)
             if (mincore(reinterpret_cast<void*>(base + i * ps_), n * ps_, reinterpret_cast<char*>(vec)) != 0) continue;
 #else
