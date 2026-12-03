@@ -9551,7 +9551,8 @@ public:
     bool run_stats_cfg_read_ = false;         // config read once; a fork child keeps it
     uint64_t cfg_metrics_interval_ns_ = 10ull * 1000000000ull;
     // SMASH_METRICS_RSS_PARTS=1: also export smash_rss_part_bytes (a pagemap
-    // read per resident page per interval; off by default for big heaps).
+    // entry per arena page below the bump and per tracked external page,
+    // 512 per read, every interval; off by default for big heaps).
     bool cfg_metrics_rss_parts_ = false;
     uint64_t metrics_last_ns_ = 0;
     char* metrics_buf_ = nullptr;             // BootstrapAlloc, kMetricsBufSize
