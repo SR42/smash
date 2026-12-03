@@ -111,7 +111,7 @@ class VmRegion {
             return r;
         }
         return static_cast<FreeRun*>(
-            BootstrapAlloc::instance().allocate(sizeof(FreeRun), alignof(FreeRun)));
+            BootstrapAlloc::instance().allocate(sizeof(FreeRun), alignof(FreeRun), "vm_free_run"));
     }
 
     void recycleFreeRun(FreeRun* r, FreeShard& shard) SMASH_REQUIRES(shard.lock) {
@@ -146,7 +146,7 @@ class VmRegion {
             return e;
         }
         return static_cast<DecommitEntry*>(
-            BootstrapAlloc::instance().allocate(sizeof(DecommitEntry), alignof(DecommitEntry)));
+            BootstrapAlloc::instance().allocate(sizeof(DecommitEntry), alignof(DecommitEntry), "vm_decommit_entry"));
     }
 
     void recycleDecommitEntry(DecommitEntry* e) {
@@ -430,15 +430,15 @@ public:
         // (key=0 means empty), so no explicit initialization needed.
         track_hash_ = static_cast<TrackEntry*>(
             BootstrapAlloc::instance().allocateZeroed(
-                kTrackHashCap * sizeof(TrackEntry), 64));
+                kTrackHashCap * sizeof(TrackEntry), 64, "track_hash"));
         track_reverse_ = static_cast<uintptr_t*>(
             BootstrapAlloc::instance().allocateZeroed(
-                kTrackMaxPages * sizeof(uintptr_t), 8));
+                kTrackMaxPages * sizeof(uintptr_t), 8, "track_reverse"));
         if (!track_hash_ || !track_reverse_) return false;
         if (!tracking_mode_) {
             ext_free_slots_ = static_cast<uint32_t*>(
                 BootstrapAlloc::instance().allocateZeroed(
-                    kTrackMaxPages * sizeof(uint32_t), 8));
+                    kTrackMaxPages * sizeof(uint32_t), 8, "ext_free_slots"));
             if (!ext_free_slots_) return false;
         }
 
@@ -485,6 +485,9 @@ public:
                                   MAP_ANON | MAP_PRIVATE | MAP_NORESERVE);
             page_tag_ = (t == MAP_FAILED) ? nullptr
                                           : static_cast<std::atomic<uint16_t>*>(t);
+            BootstrapAlloc::instance().noteForeign(m, page_to_span_bytes_, "pp_page_to_span");
+            if (page_tag_)
+                BootstrapAlloc::instance().noteForeign(t, total_pages_ * sizeof(std::atomic<uint16_t>), "pp_page_tag");
         }
 
         // Decommit thread is started lazily on first releasePages() call

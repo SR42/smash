@@ -123,7 +123,7 @@ struct Span {
 
         size_t num_words = (full_capacity + 63) / 64;
         bitmap = static_cast<uint64_t*>(
-            BootstrapAlloc::instance().allocate(num_words * sizeof(uint64_t), alignof(uint64_t)));
+            BootstrapAlloc::instance().allocate(num_words * sizeof(uint64_t), alignof(uint64_t), "span_bitmap"));
 
         const bool cap_active = max_slots_per_page > 0 && object_size < kPageSize;
 
@@ -542,7 +542,7 @@ inline Span* newSpanDescriptor() {
         }
     }
     auto* p = static_cast<Span*>(
-        BootstrapAlloc::instance().allocate(sizeof(Span), alignof(Span)));
+        BootstrapAlloc::instance().allocate(sizeof(Span), alignof(Span), "span"));
     __builtin_memset(p, 0, sizeof(Span));
     return p;
 }

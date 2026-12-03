@@ -39,7 +39,7 @@ class PageMap {
         if (tbl) return tbl;
         tbl = static_cast<L2Table>(
             BootstrapAlloc::instance().allocateZeroed(
-                kPageMapL2Size * sizeof(L2Entry), alignof(L2Entry)));
+                kPageMapL2Size * sizeof(L2Entry), alignof(L2Entry), "page_map_l2"));
         level1_[l1_idx].store(tbl, std::memory_order_release);
         return tbl;
     }
@@ -80,7 +80,7 @@ public:
         level1_ = static_cast<std::atomic<L2Table>*>(
             BootstrapAlloc::instance().allocateZeroed(
                 kPageMapL1Size * sizeof(std::atomic<L2Table>),
-                alignof(std::atomic<L2Table>)));
+                alignof(std::atomic<L2Table>), "page_map_l1"));
     }
 
     // Attach a VmRegion so subsequent set/setRange/clearRange operations

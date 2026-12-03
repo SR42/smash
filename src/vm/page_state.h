@@ -43,7 +43,7 @@ class PageStateTable {
 public:
     void init(size_t num_pages) {
         num_pages_ = num_pages;
-        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages);
+        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages, "pp_state");
     }
 
     PageState get(size_t page_idx) const {
@@ -115,11 +115,11 @@ public:
         locks_ = static_cast<std::atomic_flag*>(
             BootstrapAlloc::instance().allocateZeroed(
                 num_pages * sizeof(std::atomic_flag),
-                alignof(std::atomic_flag)));
+                alignof(std::atomic_flag), "pp_lock"));
         owners_ = static_cast<pthread_t*>(
             BootstrapAlloc::instance().allocateZeroed(
                 num_pages * sizeof(pthread_t),
-                alignof(pthread_t)));
+                alignof(pthread_t), "pp_lock_owner"));
     }
 
     void lock(size_t page_idx) {

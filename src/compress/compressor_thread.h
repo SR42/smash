@@ -780,6 +780,7 @@ private:
         void* sc = vm::rawMmap(nullptr, scratch_len, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS);
         if (sc == MAP_FAILED) return fail("scratch mmap");
+        BootstrapAlloc::instance().noteForeign(sc, scratch_len, "uffd_scratch");
         struct uffdio_register sreg{};
         sreg.range.start = reinterpret_cast<uintptr_t>(sc);
         sreg.range.len = scratch_len;
@@ -811,7 +812,7 @@ private:
                 return fail("UFFDIO_MOVE self-test");
             }
         }
-        prot_none_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        prot_none_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_prot_none");
         vm::g_uffd_lo = reinterpret_cast<uintptr_t>(vm_->base());
         vm::g_uffd_hi = vm::g_uffd_lo + vm_->contigPages() * kPageSize;
         vm::g_uffd_fd = fd;
@@ -1912,11 +1913,11 @@ private:
 
     static void initWorkerState(CompressWorker& worker, size_t max_comp,
                                 ZSTD_customMem custom_mem) {
-        worker.page_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16);
-        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16);
+        worker.page_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "worker_bufs");
+        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
+        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
         worker.lz4_state = BootstrapAlloc::instance().allocate(
-            static_cast<size_t>(LZ4_sizeofState()), 16);
+            static_cast<size_t>(LZ4_sizeofState()), 16, "worker_lz4_state");
         worker.zstd_cctx = ZSTD_createCCtx_advanced(custom_mem);
     }
 
@@ -4434,8 +4435,8 @@ private:
             if (!dt.allocated) {
                 size_t buf_size = static_cast<size_t>(target_samples) * kPageSize;
                 dt.sample_data = static_cast<char*>(
-                    BootstrapAlloc::instance().allocate(buf_size, kPageSize));
-                dt.sample_sizes = bootstrapArray<size_t>(target_samples);
+                    BootstrapAlloc::instance().allocate(buf_size, kPageSize, "dict_samples"));
+                dt.sample_sizes = bootstrapArray<size_t>(target_samples, "dict_samples");
                 if (!dt.sample_data || !dt.sample_sizes) {
                     dt.trained = true;  // Prevent retries
                     return;
@@ -5521,10 +5522,10 @@ private:
                 uffdLog("[smash] smash-idled refused this process (not its launcher's descendant); no read tracking\n");
             return;
         }
-        if (np > idled_npages_ || !idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np);
-        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch);
-        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch);
-        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (np > idled_npages_ || !idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np, "idled");
+        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch, "idled");
+        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch, "idled");
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_idle_armed");
         if (!idle_hit_ || !idled_buf_ || !idled_out_ || !idle_armed_) { close(fd); idled_fd_ = -1; return; }
         idled_npages_ = np;
         idled_pid_ = getpid();
@@ -5629,7 +5630,7 @@ private:
         // transparent huge page is armed by its tail PFN, which the bitmap
         // ignores, and always reads as accessed (never read-cold).
         kpageflags_fd_ = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
-        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_idle_armed");
         if (!idle_armed_) { close(page_idle_fd_); page_idle_fd_ = -1; return false; }
         idle_read_ok_ = 1;
         return true;
@@ -6765,7 +6766,7 @@ private:
         // buffer since this only runs on the coordinator thread.
         static BucketAgg* aggs = nullptr;
         if (!aggs) {
-            aggs = bootstrapArray<BucketAgg>(total);
+            aggs = bootstrapArray<BucketAgg>(total, "bucket_agg");
         }
 
         for (size_t i = 0; i < total; ++i) {
@@ -7042,7 +7043,7 @@ private:
         // one-shot, bounded by map_size/16MB entries, e.g. 64 for a 1 GiB cap).
         size_t meta_bytes = SpillStore::metadataBytesFor(map_size);
         void* meta = BootstrapAlloc::instance().allocate(
-            meta_bytes, alignof(SpillStore::Region));
+            meta_bytes, alignof(SpillStore::Region), "spill_meta");
         if (!meta) {
             munmap(map, map_size);
             close(fd);
@@ -8213,7 +8214,7 @@ private:
         while (helpers_created_ < n_needed - 1) {
             int helper_id = helpers_created_;
             auto* ha = static_cast<HelperArg*>(
-                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg)));
+                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg), "helper_arg"));
             ha->self = this;
             ha->id = helper_id;
             // EAGAIN under thread exhaustion: stop scaling up rather than
@@ -8503,30 +8504,30 @@ public:
         for (auto& w : workers_)
             if (!w.sc_stats)
                 w.sc_stats = bootstrapArray<SizeClassStats>(
-                    static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena);
+                    static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena, "sc_stats");
 
         size_t max_pages = vm->totalPages();
-        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
-        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages, "pp_compressed");
+        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages, "pp_accessed");
+        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_cold_count");
+        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_restore_mark");
         if (const char* e = std::getenv("SMASH_READ_CHECK")) read_check_ = std::atoi(e) != 0;
         if (const char* e = std::getenv("SMASH_READ_CHECK_TICKS")) {
             const int v = std::atoi(e);
             read_check_ticks_ = static_cast<uint32_t>(v < 1 ? 1 : v > 60 ? 60 : v);
         }
         if (read_check_) {
-            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-            arm_cc_ = bootstrapArray<uint8_t>(max_pages);
+            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_read_armed");
+            arm_cc_ = bootstrapArray<uint8_t>(max_pages, "pp_arm_cc");
         }
         if (const char* e = std::getenv("SMASH_MIGRATE_PROBE_PCT")) {
             const int v = std::atoi(e);
             probe_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
         }
         if (probe_pct_) {
-            probe_level_ = bootstrapArray<uint8_t>(max_pages);
-            probe_skip_ = bootstrapArray<uint8_t>(max_pages);
-            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            probe_level_ = bootstrapArray<uint8_t>(max_pages, "pp_probe_level");
+            probe_skip_ = bootstrapArray<uint8_t>(max_pages, "pp_probe_skip");
+            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_probed");
         }
 #ifdef SMASH_TEST_HOOKS
         if (const char* e = std::getenv("SMASH_TEST_RESTORE_GAP_US"))
@@ -8549,25 +8550,25 @@ public:
             const long mb = r ? std::atol(r) : 64;
             adaptive_ref_pages_ = static_cast<size_t>(mb > 0 ? mb : 64) * 1024 * 1024 / kPageSize;
         }
-        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64);
-        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
+        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
+        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
+        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_compress_fail_count");
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
         // directly here — ROIConfig::init() runs later in this function, so the
         // singleton flag isn't set yet at allocation time.
         if (const char* sr = std::getenv("SMASH_SOFTDIRTY_ROI"); sr && std::atoi(sr) != 0) {
-            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_write_clean_streak");
         }
         if (isDeferredReclaimMode())
-            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages);
+            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages, "pp_shadow_tick");
         observe_ = isObserveMode();
         if (observe_) {
-            obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages);
-            obs_blob_ = bootstrapArray<uint16_t>(max_pages);
-            obs_hash_ = bootstrapArray<uint32_t>(max_pages);
-            obs_tick_ = bootstrapArray<uint32_t>(max_pages);
+            obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages, "pp_obs_stage");
+            obs_blob_ = bootstrapArray<uint16_t>(max_pages, "pp_obs_blob");
+            obs_hash_ = bootstrapArray<uint32_t>(max_pages, "pp_obs_hash");
+            obs_tick_ = bootstrapArray<uint32_t>(max_pages, "pp_obs_tick");
             cfg_observe_report_ = bootstrapEnv("SMASH_OBSERVE_REPORT");
             if (logsink::refuseShared("SMASH_OBSERVE_REPORT", cfg_observe_report_))
                 cfg_observe_report_ = nullptr;
@@ -8582,36 +8583,37 @@ public:
             const int v = std::atoi(e);
             cfg_eager_tail_ticks_ = static_cast<uint32_t>(v < 0 ? 0 : v > 60 ? 60 : v);
         }
-        if (cfg_eager_fill_) fill_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        if (cfg_eager_fill_) fill_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_fill_mark");
         if (const char* e = std::getenv("SMASH_PEAK_GUARD")) cfg_peak_guard_ = std::atoi(e) != 0;
-        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_page_tier");
         // Always allocate; sweeper short-circuits on the env knob anyway,
         // and unconditional init keeps pointer-null checks out of fault path.
-        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages);  // futex-wait pins
-        ext_wp_ = bootstrapArray<uint8_t>(max_pages);  // demand-zero; external pages only
+        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages, "pp_deferred_pending");
+        wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages, "pp_wait_pins");  // futex-wait pins
+        ext_wp_ = bootstrapArray<uint8_t>(max_pages, "pp_ext_wp");  // demand-zero; external pages only
         if (const char* e = std::getenv("SMASH_EXT_UFFD")) cfg_ext_uffd_ = e[0] != '0';
-        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages);
+        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages, "pp_deferred_queue_tick");
 
         // Per-bucket recompression EMA table (kNumArenas × kNumClasses entries).
-        bucket_rc_ema_x256_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen);
-        bucket_rc_count_    = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
-        bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
-        bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
-        comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        bucket_rc_ema_x256_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_rc");
+        bucket_rc_count_    = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "bucket_rc");
+        bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
+        bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
+        comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_comp_age");
 
         // Chunk bitmap
         num_chunks_ = (max_pages + kChunkSize - 1) / kChunkSize;
-        live_chunks_ = bootstrapArray<uint64_t>(num_chunks_);
+        live_chunks_ = bootstrapArray<uint64_t>(num_chunks_, "live_chunks");
 
         // Pre-allocate per-worker state
         size_t max_comp = CompressEngine::maxCompressedSizeAny(kPageSize);
+        // opaque = the SMASH_DEBUG_STATS item name of the context.
         ZSTD_customMem custom_mem = {
-            [](void*, size_t sz) -> void* {
-                return BootstrapAlloc::instance().allocate(sz, 16);
+            [](void* what, size_t sz) -> void* {
+                return BootstrapAlloc::instance().allocate(sz, 16, static_cast<const char*>(what));
             },
             [](void*, void*) {},
-            nullptr
+            const_cast<char*>("zstd_cctx_worker")
         };
 
         // Pre-allocate state for the initial worker count only. Additional
@@ -8625,8 +8627,10 @@ public:
 
         // Pre-allocate fault handler slots with per-slot DCtx
         for (int i = 0; i < kFaultSlotCount; ++i) {
-            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(custom_mem);
+            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "fault_slot_buf");
+            ZSTD_customMem dmem = custom_mem;
+            dmem.opaque = const_cast<char*>("zstd_dctx_fault_slot");
+            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(dmem);
         }
 
         // Force-initialize all function-local statics that call getenv()
@@ -8802,7 +8806,7 @@ public:
 
         // Build THIS process's per-bucket records in memory first (aggregate
         // across workers: highest sample count wins per bucket).
-        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total);
+        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total, "profile_persist");
         for (size_t i = 0; i < total; ++i) {
             int best = 0;
             for (int w = 1; w < kMaxCompressorWorkers; ++w) {
@@ -9216,7 +9220,7 @@ public:
         int created = 0;
         for (int i = 0; i < kMaxHelpers; ++i) {
             auto* ha = static_cast<HelperArg*>(
-                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg)));
+                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg), "helper_arg"));
             ha->self = this;
             ha->id = i;
             // Under thread/memory exhaustion pthread_create returns EAGAIN.
@@ -10407,7 +10411,7 @@ public:
     bool cfg_metrics_rss_parts_ = false;
     uint64_t metrics_last_ns_ = 0;
     char* metrics_buf_ = nullptr;             // BootstrapAlloc, kMetricsBufSize
-    static constexpr size_t kMetricsBufSize = 16384;
+    static constexpr size_t kMetricsBufSize = SMASH_DEBUG_STATS ? 262144 : 16384;
     static inline CompressorThread* s_report_instance_ = nullptr;
     static inline bool s_report_registered_ = false;
 
@@ -10432,7 +10436,7 @@ public:
         }
         if (cfg_metrics_path_ && !metrics_buf_)
             metrics_buf_ = static_cast<char*>(
-                BootstrapAlloc::instance().allocate(kMetricsBufSize, 64));
+                BootstrapAlloc::instance().allocate(kMetricsBufSize, 64, "metrics_buf"));
         if (rstats::g.start_ns.load(std::memory_order_relaxed) == 0)
             rstats::g.start_ns.store(rstats::monoNs(), std::memory_order_relaxed);
         const char* prof = std::getenv("SMASH_PROFILE");
@@ -10792,6 +10796,24 @@ public:
             metric("smash_rss_parts_scans_total", "counter", "RSS-by-owner scans run.");
             put("smash_rss_parts_scans_total %llu\n",
                 (unsigned long long)rss_scans_total_.load(std::memory_order_relaxed));
+#if SMASH_DEBUG_STATS
+            metric("smash_debug_meta_bytes", "gauge",
+                   "SMASH_DEBUG_STATS build: smash metadata per item (stat=count is a count).");
+            BootstrapAlloc::instance().forEachMetaStat(
+                [&](const char* item, const char* where, const char* stat, size_t v) {
+                    put("smash_debug_meta_bytes{item=\"%s\",where=\"%s\",stat=\"%s\"} %zu\n",
+                        item, where, stat, v);
+                });
+            put("smash_debug_meta_bytes{item=\"sizeof_span\",where=\"type\",stat=\"bytes\"} %zu\n", sizeof(Span));
+            put("smash_debug_meta_bytes{item=\"sizeof_compressed_page_info\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(CompressedPageInfo));
+            put("smash_debug_meta_bytes{item=\"sizeof_size_class_stats\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(SizeClassStats));
+            put("smash_debug_meta_bytes{item=\"vm_total_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? (size_t)vm_->totalPages() : (size_t)0);
+            put("smash_debug_meta_bytes{item=\"vm_committed_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? (size_t)vm_->committedPages() : (size_t)0);
+#endif
         }
 
         metric("smash_compressions_total", "counter", "Pages compressed and kept.");
