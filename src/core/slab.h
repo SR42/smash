@@ -359,10 +359,7 @@ private:
         // and the cold-count array so allocate() can reset coldness on the
         // page it just handed a chunk out on.
         if (vm_region_ && page_states_) {
-            span->page_states = page_states_;
-            span->first_page_vm_idx = static_cast<uint32_t>(
-                vm_region_->pageIndex(reinterpret_cast<uintptr_t>(mem)));
-            span->cold_counts = cold_counts_;
+            span->vm_tracked = true;  // g_span_vm (set by init) describes its pages
             // Page ranges recycle across spans: clear any stale cold streak
             // so the fresh span's pages classify as warm, not cooling.
             resetColdCounts(span);
@@ -445,6 +442,13 @@ public:
         cold_counts_ = cold_counts;
         release_hook_ = hook;
         release_ctx_ = hook_ctx;
+        // Every slab of the heap shares one VmRegion, page-state table and
+        // cold-count array; spans reach them through g_span_vm.
+        if (vr && ps) {
+            g_span_vm.page_states.store(ps, std::memory_order_relaxed);
+            g_span_vm.cold_counts.store(cold_counts, std::memory_order_relaxed);
+            g_span_vm.base.store(reinterpret_cast<uintptr_t>(vr->base()), std::memory_order_relaxed);
+        }
     }
 
     // Current per-page cap for new spans (or for widening existing ones).
