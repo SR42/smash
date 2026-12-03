@@ -477,7 +477,7 @@ inline int getTimeBudgetPct() {
 //
 // When a page is compressed and then immediately faulted back (compress →
 // decompress → recompress loop), per-page `recompress_count_` is bumped on
-// each fault. The compressor's phase 2 gate raises the effective cold-tick
+// each thrash refault (one soon after reclaim, see "Thrash classification"). The compressor's phase 2 gate raises the effective cold-tick
 // floor by `floor << min(recompress_count + bucket_bias, kMaxBackoffShift)`,
 // so a thrashy page must stay idle proportionally longer before being
 // eligible for compression again. The penalty decays once the page truly
@@ -500,19 +500,60 @@ inline constexpr int kRcDecayColdTicks = 8;       // decay edge spacing in cold-
 inline constexpr int kRcDecayColdTicks = SMASH_RECOMPRESS_DECAY_TICKS;
 #endif
 
-// EMA divisor (×256 fixed-point) for proportional per-bucket bias on the
-// back-off shift. `bucket_bias = bucket_ema_x256 / kBucketRcBiasThreshold_x256`
-// (capped at kMaxBackoffShift). 256 = "every full unit of average rc in this
-// bucket adds +1 to the shift", so a single recompress event in a bucket
-// immediately gives every other page in that bucket bias=1 (eff_floor=2×).
-// This is load-bearing: without aggressive propagation, fresh pages from a
-// thrashy call site each have to individually thrash before any backoff
-// applies, which doesn't converge on workloads that allocate hundreds of
-// pages per second from the same site.
+// Legacy per-bucket bias (SMASH_THRASH_BACKOFF_LEGACY=1 only): bias=1 once
+// the bucket's recompress-count EMA reaches this (×256). Every EMA sample is
+// ≥ 256, so this fires on the bucket's first refault and never clears. The
+// default rule is rate-based; see "Thrash classification" below.
 #ifndef SMASH_RECOMPRESS_BUCKET_BIAS_X256
 inline constexpr int kBucketRcBiasThreshold_x256 = 256;
 #else
 inline constexpr int kBucketRcBiasThreshold_x256 = SMASH_RECOMPRESS_BUCKET_BIAS_X256;
+#endif
+
+// ── Thrash classification (what counts as a recompression-thrash event) ────
+//
+// The back-off above exists for compress → fault → recompress loops (pgbench
+// backends cycling every few seconds, 3c1c132). It used to treat EVERY
+// COMPRESSED → ACTIVE fault as thrash, and its per-bucket bias was a latch:
+// the bucket EMA only ever received samples ≥ 256, so one refault anywhere in
+// an (arena, size class) bucket doubled the cold wait of every page in it
+// for the rest of the run. Under call-site collapse (Redis's zmalloc wrappers
+// route a whole size class to one bucket) a single random GET did that to a
+// whole size class.
+//
+// A refault is now thrash only if it comes soon after the page was reclaimed:
+// within `thrash window` ticks of the page entering COMPRESSED. A page that
+// stayed compressed longer than that paid for its compression in residency;
+// faulting it back is the cost of compressing a page that is cold, not hot.
+// Default window = the cold floor (min 1 tick): a page that comes back within
+// one cold timeout of being reclaimed is thrash.
+// SMASH_THRASH_WINDOW_TICKS=N overrides (0 = every refault is thrash).
+//
+// The per-bucket bias is now a RATE, not an event: bias=1 iff, over a
+// decaying window (both counters halve every kBucketThrashHalfLifeTicks),
+// at least kBucketThrashMinEvents thrash refaults happened in the bucket AND
+// they are at least kBucketThrashRatePct % of the bucket's demand refaults.
+// A genuinely thrashing call site (most of its refaults come straight back
+// after reclaim) still propagates its wait to fresh pages; a bucket that
+// covers a whole size class, touched at random, does not.
+// SMASH_BUCKET_THRASH_PCT / SMASH_BUCKET_THRASH_MIN override.
+//
+// SMASH_THRASH_BACKOFF_LEGACY=1 restores the previous behaviour exactly
+// (every refault bumps the per-page count; latching bucket EMA) for A/B.
+#ifndef SMASH_BUCKET_THRASH_RATE_PCT
+inline constexpr int kBucketThrashRatePct = 50;
+#else
+inline constexpr int kBucketThrashRatePct = SMASH_BUCKET_THRASH_RATE_PCT;
+#endif
+#ifndef SMASH_BUCKET_THRASH_MIN_EVENTS
+inline constexpr int kBucketThrashMinEvents = 8;
+#else
+inline constexpr int kBucketThrashMinEvents = SMASH_BUCKET_THRASH_MIN_EVENTS;
+#endif
+#ifndef SMASH_BUCKET_THRASH_HALF_LIFE_TICKS
+inline constexpr int kBucketThrashHalfLifeTicks = 16;
+#else
+inline constexpr int kBucketThrashHalfLifeTicks = SMASH_BUCKET_THRASH_HALF_LIFE_TICKS;
 #endif
 
 // Soft-dirty ROI (SMASH_SOFTDIRTY_ROI): number of consecutive WRITE-clean ticks

@@ -167,6 +167,13 @@ struct ROIConfig {
     // to ablate; phase2 then ignores recompress_count_ and bucket EMAs and
     // gates only on cold_ticks_floor as before.
     bool recompress_backoff = true;
+    // Thrash classification (config.h, "Thrash classification").
+    // thrash_window_ticks < 0: auto (cold floor, min 1); 0: every
+    // refault is thrash; N > 0: refault within N ticks of reclaim.
+    int thrash_window_ticks = -1;
+    uint32_t bucket_thrash_pct = kBucketThrashRatePct;
+    uint32_t bucket_thrash_min = kBucketThrashMinEvents;
+    bool thrash_backoff_legacy = false;
 
     // Soft-dirty ROI gate (SMASH_SOFTDIRTY_ROI, default OFF). When on, phase2
     // discounts a page's compression ROI benefit by the estimated probability
@@ -271,6 +278,27 @@ struct ROIConfig {
 
         if (const char* rb = std::getenv("SMASH_RECOMPRESS_BACKOFF")) {
             recompress_backoff = (std::atoi(rb) != 0);
+        }
+        if (const char* tw = std::getenv("SMASH_THRASH_WINDOW_TICKS")) {
+            if (*tw) {
+                int v = std::atoi(tw);
+                thrash_window_ticks = v < 0 ? -1 : v > 255 ? 255 : v;
+            }
+        }
+        if (const char* bp = std::getenv("SMASH_BUCKET_THRASH_PCT")) {
+            if (*bp) {
+                int v = std::atoi(bp);
+                bucket_thrash_pct = static_cast<uint32_t>(v < 0 ? 0 : v > 100 ? 100 : v);
+            }
+        }
+        if (const char* bm = std::getenv("SMASH_BUCKET_THRASH_MIN")) {
+            if (*bm) {
+                int v = std::atoi(bm);
+                bucket_thrash_min = static_cast<uint32_t>(v < 1 ? 1 : v);
+            }
+        }
+        if (const char* lg = std::getenv("SMASH_THRASH_BACKOFF_LEGACY")) {
+            thrash_backoff_legacy = (std::atoi(lg) != 0);
         }
         if (const char* sr = std::getenv("SMASH_SOFTDIRTY_ROI")) {
             softdirty_roi = (std::atoi(sr) != 0);
