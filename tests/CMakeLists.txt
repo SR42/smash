@@ -286,6 +286,64 @@ foreach(_lo 0 1)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
 endforeach()
 
+# Futex waiters outside the pthread / sem wrappers (#147): raw
+# syscall(SYS_futex) untimed and timed, futex_waitv, C++20 std::atomic::wait,
+# interrupted by an SA_RESTART signal, SIGSTOP/SIGCONT and ptrace while their
+# pages are cold. Both malloc modes, uffd reclaim on and off. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(futex_raw_test futex_raw_test.cpp)
+  set_target_properties(futex_raw_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(futex_raw_test PRIVATE Threads::Threads)
+  add_executable(futex_interrupt_driver futex_interrupt_driver.cpp)
+  # Kernel-only futex users the per-tick waiter scan covers: a stdio FILE
+  # lock (glibc-internal inline futex) and a robust mutex whose owner dies.
+  add_executable(futex_internal_test futex_internal_test.cpp)
+  set_target_properties(futex_internal_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(futex_internal_test PRIVATE Threads::Threads)
+  foreach(_t raw internal)
+    foreach(_lo 0 1)
+      foreach(_uffd 1 0)
+        set(_name test_futex_${_t})
+        if(_lo STREQUAL "1")
+          string(APPEND _name "_large_only")
+        endif()
+        if(_uffd STREQUAL "0")
+          string(APPEND _name "_nouffd")
+        endif()
+        add_test(NAME ${_name}
+          COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+            "SMASH_LARGE_ONLY=${_lo}" "SMASH_UFFD=${_uffd}" "SMASH_DEFER_PHASES_MS=0"
+            "SMASH_COLD_TIMEOUT_SEC=1"
+            $<TARGET_FILE:futex_${_t}_test>)
+        set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
+      endforeach()
+    endforeach()
+  endforeach()
+  # Rust std Condvar / Mutex / park (syscall(SYS_futex) from libstd), when a
+  # Rust toolchain is installed. Stopped and ptraced by futex_interrupt_driver.
+  find_program(SMASH_RUSTC rustc)
+  if(SMASH_RUSTC)
+    set(_rs ${CMAKE_CURRENT_SOURCE_DIR}/rust/condvar_wait.rs)
+    set(_rsbin ${CMAKE_CURRENT_BINARY_DIR}/condvar_wait_rs)
+    add_custom_command(OUTPUT ${_rsbin}
+      COMMAND ${SMASH_RUSTC} -O --edition 2021 -o ${_rsbin} ${_rs}
+      DEPENDS ${_rs} COMMENT "rustc condvar_wait.rs")
+    add_custom_target(rust_condvar_wait ALL DEPENDS ${_rsbin})
+    foreach(_lo 0 1)
+      if(_lo STREQUAL "0")
+        set(_name test_futex_rust)
+      else()
+        set(_name test_futex_rust_large_only)
+      endif()
+      add_test(NAME ${_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+          "SMASH_LARGE_ONLY=${_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+          $<TARGET_FILE:futex_interrupt_driver> 8 ${_rsbin})
+      set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
+    endforeach()
+  endif()
+endif()
+
 # Realloc / usable-size contract under interposition, both malloc modes. On
 # macOS it replays SQLite mem1.c's pattern (malloc_zone_* on
 # malloc_default_zone() + default_zone->size()) — the large-only bench_sqlite
