@@ -4431,6 +4431,21 @@ private:
 #endif
     }
 
+    // Contiguous-arena pages at or above the bump pointer were never handed
+    // out and are EMPTY. With external pages tracked, committedPages() spans
+    // them (external slots sit above the arena reservation: 4M pages, 16 GiB,
+    // on Linux x86-64), so a plain [0, committed) walk reads millions of
+    // state bytes for nothing. Calls fn(i) for every other index below n.
+    template <class Fn>
+    void forEachAllocatedIndex(size_t n, Fn&& fn) const {
+        const size_t contig = vm_->contigPages();
+        size_t lo = vm_->rawNextPage();
+        if (lo > contig) lo = contig;  // the bump may overshoot transiently
+        const size_t a = lo < n ? lo : n;
+        for (size_t i = 0; i < a; ++i) fn(i);
+        for (size_t i = contig > a ? contig : a; i < n; ++i) fn(i);
+    }
+
     void armShadowBudget(bool defer_phases) {
         shadow_cap_on_ = false;
         const int div = shadowCapDiv();
@@ -4441,9 +4456,10 @@ private:
         // made; an idle heap pays nothing.
         int64_t out = 0;
         if (shadow_made_.exchange(false, std::memory_order_relaxed) || shadow_out_last_ > 0) {
-            for (size_t i = 0; i < committed; ++i)
+            forEachAllocatedIndex(committed, [&](size_t i) {
                 if (states_->get(i) == PageState::COMPRESSED_SHADOW)
                     out += compressed_[i].alloc_size;
+            });
         }
         shadow_out_last_ = out;
         int64_t cap = static_cast<int64_t>(committed * kPageSize) / div;
@@ -5839,8 +5855,11 @@ private:
         constexpr size_t kBatchPages = 4096;  // 32 KiB pagemap reads
         uint64_t buf[kBatchPages];
 
-        // Phase 1: Contiguous arena pages (can read in bulk)
+        // Phase 1: Contiguous arena pages (can read in bulk), up to the bump
+        // pointer: with external pages tracked, `end` spans the whole arena
+        // reservation, and pages above the bump were never handed out.
         size_t contig_end = (end < contig_pages) ? end : contig_pages;
+        if (end > contig_pages && vm_->rawNextPage() < contig_end) contig_end = vm_->rawNextPage();
         size_t i = start;
         while (i < contig_end) {
             size_t batch = contig_end - i;
@@ -5863,9 +5882,11 @@ private:
             if (got_pages < batch) break;
         }
 
-        // Phase 2: External pages (non-contiguous, must read individually)
-        // External pages are at indices [contig_pages, end). Each has its own
-        // virtual address from a separate mmap, so we can't batch-read pagemap.
+        // Phase 2: External pages, at indices [contig_pages, end). A
+        // registered mapping takes consecutive slots, so slots with
+        // consecutive addresses form runs read with one pread each (was one
+        // pread per page: the per-page pattern cost rssBreakdown 165 ms per
+        // 96K pages on cloudnew).
         //
         // Skip if profile says external pages are hot — we won't compress them
         // anyway, so there's no point reading 130K pagemap entries per tick.
@@ -5876,27 +5897,32 @@ private:
             }
         } else {
             if (start < contig_pages) start = contig_pages;
-            for (i = start; i < end; ++i) {
-                void* pa = vm_->pageAddress(i);
-                if (!pa) continue;
-                uint64_t pfn_off =
-                    (reinterpret_cast<uintptr_t>(pa) / kPageSize) *
-                    sizeof(uint64_t);
-                uint64_t entry = 0;
-                ssize_t got = pread(pagemap_fd_, &entry, sizeof(entry), pfn_off);
-                // Written (soft-dirty, bit 55) or neither present (63) nor
-                // swapped (62): a never-touched page of a reservation has
-                // nothing to compress (see scanExternalWritten).
-                // A uffd-registered page that is present but not exclusively
-                // mapped (bit 56) is the zero page registration mapped in,
-                // or shared copy-on-write with a fork child, which
-                // UFFDIO_MOVE refuses: nothing to reclaim either way.
-                const bool shared_uffd = ext_wp_ && (ext_wp_[i] & kExtMiss) &&
-                                         (entry & (1ULL << 63)) && !(entry & (1ULL << 56));
-                if (got == sizeof(entry) &&
-                    ((entry & (1ULL << 55)) || !(entry & (3ULL << 62)) || shared_uffd)) {
-                    accessed_[i].store(true, std::memory_order_relaxed);
+            i = start;
+            while (i < end) {
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(vm_->pageAddress(i));
+                if (!a0) { ++i; continue; }
+                size_t j = i + 1;
+                while (j < end && j - i < kBatchPages &&
+                       reinterpret_cast<uintptr_t>(vm_->pageAddress(j)) == a0 + (j - i) * kPageSize)
+                    ++j;
+                const ssize_t got = pread(pagemap_fd_, buf, (j - i) * sizeof(uint64_t),
+                                          static_cast<off_t>((a0 / kPageSize) * sizeof(uint64_t)));
+                const size_t n = got > 0 ? static_cast<size_t>(got) / sizeof(uint64_t) : 0;
+                for (size_t k = i; k < i + n; ++k) {
+                    const uint64_t entry = buf[k - i];
+                    // Written (soft-dirty, bit 55) or neither present (63) nor
+                    // swapped (62): a never-touched page of a reservation has
+                    // nothing to compress (see scanExternalWritten).
+                    // A uffd-registered page that is present but not exclusively
+                    // mapped (bit 56) is the zero page registration mapped in,
+                    // or shared copy-on-write with a fork child, which
+                    // UFFDIO_MOVE refuses: nothing to reclaim either way.
+                    const bool shared_uffd = ext_wp_ && (ext_wp_[k] & kExtMiss) &&
+                                             (entry & (1ULL << 63)) && !(entry & (1ULL << 56));
+                    if ((entry & (1ULL << 55)) || !(entry & (3ULL << 62)) || shared_uffd)
+                        accessed_[k].store(true, std::memory_order_relaxed);
                 }
+                i = j;
             }
         }
 #else
@@ -6467,12 +6493,11 @@ public:
         s.disabled = ks_disabled_.load(std::memory_order_acquire);
         s.inert = ks_inert_.load(std::memory_order_acquire);
         if (states_ && vm_) {
-            const size_t n = vm_->committedPages();
-            for (size_t i = 0; i < n; ++i) {
+            forEachAllocatedIndex(vm_->committedPages(), [&](size_t i) {
                 const PageState st = states_->get(i);
                 if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW) ++s.compressed;
                 if (st == PageState::COMPRESSED) ++s.reclaimed;
-            }
+            });
         }
         s.faults = h_faults_.load(std::memory_order_relaxed);
         s.decomp_faults = h_decomp_faults_.load(std::memory_order_relaxed);
@@ -9174,15 +9199,14 @@ public:
         const uint32_t held_floor = 2u * static_cast<uint32_t>(getColdTicks()) +
                                     static_cast<uint32_t>(getDeferredReclaimDelay());
         int64_t held_pages = 0, held_blob = 0, held_shadow = 0, held_shadow_blob = 0;
-        const size_t n = vm_->committedPages();
-        for (size_t i = 0; i < n; ++i) {
+        forEachAllocatedIndex(vm_->committedPages(), [&](size_t i) {
             const uint8_t stg = obs_stage_[i].load(std::memory_order_relaxed);
-            if (stg == kObsNone || cold_count_[i] >= held_floor) continue;
+            if (stg == kObsNone || cold_count_[i] >= held_floor) return;
             // Workers own obs_blob_[i]; the coordinator only samples it.
             const int64_t blob = __atomic_load_n(&obs_blob_[i], __ATOMIC_RELAXED);
             if (stg == kObsReclaimed) { ++held_pages; held_blob += blob; }
             else { ++held_shadow; held_shadow_blob += blob; }
-        }
+        });
         obs_.held_pages = held_pages;
         obs_.held_bytes = held_pages * static_cast<int64_t>(kPageSize) - held_blob - held_shadow_blob
                         - (held_pages + held_shadow) * kRunMetaPerPage;
@@ -9397,14 +9421,14 @@ public:
         size_t committed = vm_->committedPages();
         size_t L = 0, shadow = 0;
         uint64_t blob = 0;
-        for (size_t i = 0; i < committed; ++i) {
+        forEachAllocatedIndex(committed, [&](size_t i) {
             PageState st = states_->get(i);
             if (st == PageState::COMPRESSED) {
                 ++L; blob += compressed_[i].alloc_size;
             } else if (st == PageState::COMPRESSED_SHADOW) {
                 ++shadow; blob += compressed_[i].alloc_size;
             }
-        }
+        });
         uint64_t proc_cpu = processCpuNs();
         uint64_t psi_some, psi_full;
         readPsi(psi_some, psi_full);
@@ -9655,16 +9679,16 @@ public:
         PageSnapshot s;
         if (!states_ || !vm_) return s;
         s.committed = vm_->committedPages();
-        for (size_t i = 0; i < s.committed; ++i) {
+        forEachAllocatedIndex(s.committed, [&](size_t i) {
             const PageState st = states_->get(i);
-            if (st == PageState::EMPTY) continue;
+            if (st == PageState::EMPTY) return;
             ++s.managed;
             if (st == PageState::COMPRESSED) {
                 ++s.compressed; s.stored_bytes += compressed_[i].alloc_size;
             } else if (st == PageState::COMPRESSED_SHADOW) {
                 ++s.shadow; s.stored_bytes += compressed_[i].alloc_size;
             }
-        }
+        });
         return s;
     }
 
