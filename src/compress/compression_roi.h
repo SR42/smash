@@ -12,6 +12,7 @@
 #include "compress_engine.h"
 #include "../core/bootstrap_alloc.h"
 #include "../util/safe_printf.h"
+#include "../util/log_sink.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -281,6 +282,10 @@ struct ROIConfig {
         bool mode_always = cal_mode && std::strcmp(cal_mode, "always") == 0;
         bool mode_never  = cal_mode && std::strcmp(cal_mode, "never") == 0;
 
+        // Saved by temp + rename (saveCalibrationFile): refuse a path another
+        // sink appends to, or the save would destroy that sink's records.
+        if (cal_file && (!*cal_file || logsink::refuseShared("SMASH_CALIBRATION_FILE", cal_file)))
+            cal_file = nullptr;
         bool loaded = false;
         if (cal_file && !mode_always)
             loaded = loadCalibrationFile(cal_file);
@@ -665,7 +670,15 @@ private:
             cal_.deep_ratio_zeros, cal_.deep_ratio_random);
         if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) return;
 
-        int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        // Temp file + rename: processes that calibrate at the same time
+        // (a pool of workers sharing one SMASH_CALIBRATION_FILE) each
+        // replace the file whole. In-place O_TRUNC writes from two of them
+        // could interleave into a torn file, and a reader could see it
+        // truncated mid-write.
+        char tmp[1100];
+        int tl = smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, static_cast<int>(::getpid()));
+        if (tl <= 0 || static_cast<size_t>(tl) >= sizeof(tmp)) return;
+        int fd = ::open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) return;
         size_t off = 0;
         while (off < static_cast<size_t>(len)) {
@@ -675,6 +688,7 @@ private:
             off += static_cast<size_t>(w);
         }
         ::close(fd);
+        if (off != static_cast<size_t>(len) || ::rename(tmp, path) != 0) ::unlink(tmp);
     }
 };
 

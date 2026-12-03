@@ -1349,17 +1349,43 @@ SMASH_VISIBLE FILE* freopen(const char* path, const char* mode, FILE* f) {
 // smash's own mmap/madvise/mprotect go through raw syscalls (platform_mem.h),
 // so none of these wrappers ever sees smash-internal memory.
 
+// Direct-syscall stand-ins for the libc functions, used while dlsym can't be
+// called (the glibc functions are thin wrappers over these syscalls).
+static void* rawMmapSyscall(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+    return reinterpret_cast<void*>(syscall(SYS_mmap, addr, len, prot, flags, fd, off));
+}
+static void* rawMmap64Syscall(void* addr, size_t len, int prot, int flags, int fd, off64_t off) {
+    return reinterpret_cast<void*>(syscall(SYS_mmap, addr, len, prot, flags, fd, off));
+}
+static int rawMunmapSyscall(void* addr, size_t len) {
+    return static_cast<int>(syscall(SYS_munmap, addr, len));
+}
+static void* rawMremapSyscall(void* old_addr, size_t old_size, size_t new_size, int flags, ...) {
+    void* new_addr = nullptr;
+    if (flags & MREMAP_FIXED) {
+        va_list ap;
+        va_start(ap, flags);
+        new_addr = va_arg(ap, void*);
+        va_end(ap);
+    }
+    return reinterpret_cast<void*>(syscall(SYS_mremap, old_addr, old_size, new_size, flags, new_addr));
+}
+
 SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     using fn_t = void*(*)(void*, size_t, int, int, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, mmap);
-    if (!real_mmap) return MAP_FAILED;
+    // Unresolved (dlsym is skipped while the heap is being constructed or
+    // another resolution is in flight): issue the syscall rather than fail
+    // without one. Returning MAP_FAILED here silently disabled
+    // SMASH_PRESSURE_LOG, whose table is mapped during heap construction.
+    const fn_t mmap_fn = real_mmap ? real_mmap : &rawMmapSyscall;
     auto* vm = smash::g_smash_vm_region;
     // MAP_FIXED replaces whatever was mapped there: settle tracked pages
     // first. Restore (not discard): if the mmap fails, the old mapping may
     // survive and must still hold its data.
     if (vm && (flags & MAP_FIXED) && addr && len)
         smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
-    void* ret = real_mmap(addr, len, prot, flags, fd, offset);
+    void* ret = mmap_fn(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
     if (vm && smash::ext::eligibleMapping(prot, flags))
         smash::ext::registerRange(vm, ret, len);
@@ -1370,11 +1396,11 @@ SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, of
 SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
     using fn_t = void*(*)(void*, size_t, int, int, int, off64_t);
     SMASH_LAZY_RESOLVE(fn_t, mmap64);
-    if (!real_mmap64) return MAP_FAILED;
+    const fn_t mmap64_fn = real_mmap64 ? real_mmap64 : &rawMmap64Syscall;
     auto* vm = smash::g_smash_vm_region;
     if (vm && (flags & MAP_FIXED) && addr && len)
         smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
-    void* ret = real_mmap64(addr, len, prot, flags, fd, offset);
+    void* ret = mmap64_fn(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
     if (vm && smash::ext::eligibleMapping(prot, flags))
         smash::ext::registerRange(vm, ret, len);
@@ -1384,13 +1410,13 @@ SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, 
 SMASH_VISIBLE int munmap(void* addr, size_t len) {
     using fn_t = int(*)(void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, munmap);
-    if (!real_munmap) return -1;
+    const fn_t munmap_fn = real_munmap ? real_munmap : &rawMunmapSyscall;
     auto* vm = smash::g_smash_vm_region;
     // Untrack + free blobs under the per-page lock BEFORE the real munmap, so
     // a compressor worker mid-snapshot can't read an unmapped page
     // (model/SmashExternalRace.{lean,tla}); no syscall runs under the lock.
     if (vm && addr && len) smash::ext::detachRange(vm, addr, len, smash::ext::kUnmap);
-    return real_munmap(addr, len);
+    return munmap_fn(addr, len);
 }
 
 // sbrk / __sbrk: bundled allocators that grow the program break themselves
@@ -1584,7 +1610,7 @@ SMASH_VISIBLE int mprotect(void* addr, size_t len, int prot) {
 SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int flags, ...) {
     using fn_t = void*(*)(void*, size_t, size_t, int, ...);
     SMASH_LAZY_RESOLVE(fn_t, mremap);
-    if (!real_mremap) return MAP_FAILED;
+    const fn_t mremap_fn = real_mremap ? real_mremap : &rawMremapSyscall;
 
     void* new_addr = nullptr;
     if (flags & MREMAP_FIXED) {
@@ -1602,8 +1628,8 @@ SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int
         smash::ext::detachRange(vm, new_addr, new_size, smash::ext::kRestore);
 
     void* ret = (flags & MREMAP_FIXED)
-        ? real_mremap(old_addr, old_size, new_size, flags, new_addr)
-        : real_mremap(old_addr, old_size, new_size, flags);
+        ? mremap_fn(old_addr, old_size, new_size, flags, new_addr)
+        : mremap_fn(old_addr, old_size, new_size, flags);
     if (vm && tracked) {
         if (ret != MAP_FAILED) smash::ext::registerRange(vm, ret, new_size);
         else smash::ext::registerRange(vm, old_addr, old_size);  // unchanged

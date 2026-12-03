@@ -1006,8 +1006,8 @@ class SmashHeap {
                 }
                 char buf[256];
                 int len = smash::safe_snprintf(buf, sizeof(buf),
-                    "[arena-trace] ra=%p off=0x%lx stable=%x sc=%d depth=%d arena=%d in=%s\n",
-                    (void*)ra, (unsigned long)off, stable_ra, (int)sc,
+                    "[arena-trace] pid=%d ra=%p off=0x%lx stable=%x sc=%d depth=%d arena=%d in=%s\n",
+                    (int)getpid(), (void*)ra, (unsigned long)off, stable_ra, (int)sc,
                     (int)depth_bucket, (int)base, fn);
                 if (len > 0) (void)!::write(2, buf, (size_t)len);
             }

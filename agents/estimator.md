@@ -153,7 +153,9 @@ Every `SMASH_OBSERVE_INTERVAL` seconds (default 10; 0 = exit only) and at exit
 ```
 
 With `SMASH_OBSERVE_REPORT=path` the same data is rewritten as JSON at every
-report (fork children write `path.<pid>`). Fields: `rss_bytes`,
+report (the first process to write the path owns it; fork children and other
+processes sharing the setting write `path.<pid>`; see docs/CONFIGURATION.md,
+"Output files and multiple processes"). Fields: `rss_bytes`,
 `peak_rss_bytes` (max of sampled RSS and `ru_maxrss`), `managed_bytes`
 (resident smash-managed pages), `would_compress_bytes`, `shadow_bytes`,
 `blob_bytes`, `projected_saving_bytes`, `projected_rss_bytes`,
