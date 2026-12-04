@@ -64,6 +64,9 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <dirent.h>
 #include <sys/resource.h>   // getrusage (SMASH_PRESSURE_LOG)
 #include <sys/file.h>         // flock — cross-process profile-merge lock
+#ifdef SMASH_TEST_HOOKS
+#include <dlfcn.h>            // test hooks: smash_test_gap_callback
+#endif
 #if defined(__linux__)
 #include <sys/uio.h>          // process_vm_readv
 #include <fcntl.h>
@@ -1992,7 +1995,53 @@ public:
     // restore_race_test.cpp); restore_gaps counts restores that took it.
     static inline std::atomic<uint32_t> s_test_restore_gap_us_{0};
     static inline std::atomic<uint64_t> s_test_restore_gaps_{0};
+    // Force the rare restore/compress fallbacks (issue #157), read in init:
+    //   no_self_mem (SMASH_TEST_NO_SELF_MEM):          never use /proc/self/mem
+    //   fail_restore_mprotect (SMASH_TEST_FAIL_RESTORE_MPROTECT): the
+    //       mprotect(PROT_RW) after the /proc/self/mem write "fails" (ENOMEM)
+    //   fail_protnone (SMASH_TEST_FAIL_PROTNONE):      compressPage's
+    //       per-page PROT_NONE (and its remap fallback) "fail" (VMA cap)
+    static inline std::atomic<bool> s_test_no_self_mem_{false};
+    static inline std::atomic<bool> s_test_fail_restore_mprotect_{false};
+    static inline std::atomic<bool> s_test_fail_protnone_{false};
+    //   fail_store (SMASH_TEST_FAIL_STORE): CompressStore::store() "fails" (full)
+    static inline std::atomic<bool> s_test_fail_store_{false};
 #endif
+#ifdef SMASH_TEST_HOOKS
+    // smash_test_gap_callback(page), if the test executable exports it
+    // (resolved once in init): called at every testRestoreGap(), so a test
+    // thread can store into `page` exactly inside the window.
+    static inline void (*s_test_gap_cb_)(void*) = nullptr;
+#endif
+    // Called right after restore/compress code makes `page` accessible again
+    // (test hook only; a no-op in libsmash). Sleeps SMASH_TEST_RESTORE_GAP_US
+    // so a concurrent store from another thread is guaranteed to land here:
+    // it must survive whatever the code does next.
+    static void testRestoreGap(void* page) {
+#ifdef SMASH_TEST_HOOKS
+        if (const uint32_t gap = s_test_restore_gap_us_.load(std::memory_order_relaxed)) {
+            s_test_restore_gaps_.fetch_add(1, std::memory_order_relaxed);
+            if (s_test_gap_cb_) s_test_gap_cb_(page);
+            usleep(gap);
+        }
+#else
+        (void)page;
+#endif
+    }
+    static bool testFailProtNone() {
+#ifdef SMASH_TEST_HOOKS
+        return s_test_fail_protnone_.load(std::memory_order_relaxed);
+#else
+        return false;
+#endif
+    }
+    static bool testFailStore() {
+#ifdef SMASH_TEST_HOOKS
+        return s_test_fail_store_.load(std::memory_order_relaxed);
+#else
+        return false;
+#endif
+    }
     // Pause the coordinator (called from a pthread_atfork prepare handler in
     // the parent before fork()). Wait briefly for any in-flight tick to
     // finish. We cap the wait so a stuck tick can never deadlock fork().
@@ -3820,6 +3869,7 @@ private:
                 if (!vm::protectPages(page_addr, kPageSize, true, true)) {
                     vm::remapPages(page_addr, kPageSize, true, true);
                 }
+                testRestoreGap(page_addr);
                 __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
             }
             // Ratio-gate backoff. Without it, an idle incompressible page
@@ -3861,13 +3911,14 @@ private:
                 stored = spill_.store(worker.compress_buf, comp_size, &alloc_size, page_idx);
                 cg_spilled = stored != nullptr;
             }
-            if (!stored)
+            if (!stored && !testFailStore())
                 stored = store_->store(worker.compress_buf, comp_size, &alloc_size, page_idx);
             if (!stored) {
                 if (!deferred) {
                     if (!vm::protectPages(page_addr, kPageSize, true, true)) {
                         vm::remapPages(page_addr, kPageSize, true, true);
                     }
+                    testRestoreGap(page_addr);
                     __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
                 }
                 states_->set(page_idx, restore_st);
@@ -3988,11 +4039,12 @@ private:
                 // Membarrier drains in-flight stores; any store that
                 // retires after mprotect(PROT_NONE) faults visibly and the
                 // fault handler decompresses normally.
-                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                    if (!vm::remapPages(page_addr, kPageSize, false, false)) {
+                if (testFailProtNone() || !vm::protectPages(page_addr, kPageSize, false, false)) {
+                    if (testFailProtNone() || !vm::remapPages(page_addr, kPageSize, false, false)) {
                         if (!vm::protectPages(page_addr, kPageSize, true, true)) {
                             vm::remapPages(page_addr, kPageSize, true, true);
                         }
+                        testRestoreGap(page_addr);
                         __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
                         states_->set(page_idx, restore_st);
                         locks_->unlock(page_idx);
@@ -4043,11 +4095,12 @@ private:
                 return true;
             } else {
                 vm::decommitPages(page_addr, kPageSize);
-                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                    if (!vm::remapPages(page_addr, kPageSize, false, false)) {
+                if (testFailProtNone() || !vm::protectPages(page_addr, kPageSize, false, false)) {
+                    if (testFailProtNone() || !vm::remapPages(page_addr, kPageSize, false, false)) {
                         if (!vm::protectPages(page_addr, kPageSize, true, true)) {
                             vm::remapPages(page_addr, kPageSize, true, true);
                         }
+                        testRestoreGap(page_addr);
                         __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
                         states_->set(page_idx, restore_st);
                         locks_->unlock(page_idx);
@@ -5597,7 +5650,12 @@ private:
             self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem",
                                                     O_RDWR | O_CLOEXEC));
         }
-        if (self_mem_fd_ >= 0) {
+#ifdef SMASH_TEST_HOOKS
+        const bool test_no_self_mem = s_test_no_self_mem_.load(std::memory_order_relaxed);
+#else
+        constexpr bool test_no_self_mem = false;
+#endif
+        if (self_mem_fd_ >= 0 && !test_no_self_mem) {
             // Populate backing while PROT_NONE. pwrite handles partial writes
             // by looping; a page is small enough that one call almost always
             // suffices, but loop to be safe.
@@ -5619,7 +5677,12 @@ private:
                 // VMA-count cap makes that fail, remapPages can't help here
                 // (it would discard the bytes we just wrote), so fall through
                 // only on the rare mprotect failure.
-                if (vm::protectPages(page_addr, kPageSize, true, true)) {
+#ifdef SMASH_TEST_HOOKS
+                const bool test_fail = s_test_fail_restore_mprotect_.load(std::memory_order_relaxed);
+#else
+                constexpr bool test_fail = false;
+#endif
+                if (!test_fail && vm::protectPages(page_addr, kPageSize, true, true)) {
                     return true;
                 }
                 // mprotect(PROT_RW) failed (ENOMEM at vm.max_map_count). The
@@ -5681,12 +5744,7 @@ private:
             }
             return false;  // caller keeps the page COMPRESSED; access re-faults
         }
-#ifdef SMASH_TEST_HOOKS
-        if (const uint32_t gap = s_test_restore_gap_us_.load(std::memory_order_relaxed)) {
-            s_test_restore_gaps_.fetch_add(1, std::memory_order_relaxed);
-            usleep(gap);
-        }
-#endif
+        testRestoreGap(page_addr);
         __builtin_memcpy(page_addr, src, kPageSize);
         return true;
     }
@@ -8308,6 +8366,12 @@ public:
 #ifdef SMASH_TEST_HOOKS
         if (const char* e = std::getenv("SMASH_TEST_RESTORE_GAP_US"))
             s_test_restore_gap_us_.store(static_cast<uint32_t>(std::atoi(e)), std::memory_order_relaxed);
+        if (const char* e = std::getenv("SMASH_TEST_NO_SELF_MEM")) s_test_no_self_mem_.store(e[0] == '1');
+        if (const char* e = std::getenv("SMASH_TEST_FAIL_RESTORE_MPROTECT"))
+            s_test_fail_restore_mprotect_.store(e[0] == '1');
+        if (const char* e = std::getenv("SMASH_TEST_FAIL_PROTNONE")) s_test_fail_protnone_.store(e[0] == '1');
+        if (const char* e = std::getenv("SMASH_TEST_FAIL_STORE")) s_test_fail_store_.store(e[0] == '1');
+        s_test_gap_cb_ = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "smash_test_gap_callback"));
 #endif
         if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
             const int v = std::atoi(e);
