@@ -98,7 +98,15 @@ public:
         mirrorFlat(addr, span);
     }
 
+    // Safe on ANY address: ownership and size queries (xxowns, malloc_size,
+    // free of a foreign pointer) pass pointers smash never returned, including
+    // ones at or above 2^kAddressBits -- e.g. CoreFoundation/ObjC tagged
+    // pointers, whose top bit is set on arm64. Without the bound, l1 indexes
+    // far past level1_ and the load faults (SIGBUS in Firefox's parent at
+    // startup, CFBinaryPlist -> malloc_size). smash never maps memory there,
+    // so such an address has no Span.
     Span* get(uintptr_t addr) const {
+        if (addr >> kAddressBits) [[unlikely]] return nullptr;
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);
