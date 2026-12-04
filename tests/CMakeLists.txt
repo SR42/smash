@@ -412,6 +412,33 @@ endfunction()
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
 
+# malloc_size() on pointers smash never returned (stack, read-only and
+# PROT_NONE mmaps, addresses at or above 2^48, a CoreFoundation tagged
+# pointer) must return 0, never fault. Guards PageMap::get()'s L1 bound: an
+# unbounded index took SIGBUS in Firefox's parent at startup (CFBinaryPlist ->
+# malloc_size on a tagged pointer). macOS only: malloc_size's "0 if not ours"
+# contract is Darwin's; glibc's malloc_usable_size on a foreign pointer is UB.
+if(APPLE)
+  add_executable(foreign_size_test foreign_size_test.cpp)
+  set_target_properties(foreign_size_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(foreign_size_test PRIVATE "-framework CoreFoundation")
+  foreach(_fs_mode 0 1)
+    if(_fs_mode)
+      set(_fs_name test_foreign_size_large_only)
+    else()
+      set(_fs_name test_foreign_size)
+    endif()
+    add_test(
+      NAME ${_fs_name}
+      COMMAND ${CMAKE_COMMAND} -E env
+        "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>"
+        "SMASH_LARGE_ONLY=${_fs_mode}"
+        $<TARGET_FILE:foreign_size_test>
+    )
+    set_tests_properties(${_fs_name} PROPERTIES TIMEOUT 30)
+  endforeach()
+endif()
+
 # Observe (dry-run) mode: SMASH_MODE=observe, ONE executable run in both full
 # and large-only mode. Asserts cold regions are projected, a hot region is not,
 # rewriting a projected region counts refaults, nothing is really compressed
