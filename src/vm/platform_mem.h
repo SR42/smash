@@ -14,6 +14,10 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -273,6 +277,33 @@ inline bool commitPages(void* addr, size_t size) {
     return rawMprotect(addr, size, PROT_READ | PROT_WRITE) == 0;
 #endif
 }
+
+#if defined(__APPLE__)
+// Write `size` bytes into [addr, addr + size) WITHOUT making that range
+// accessible: map a second, writable alias of the same memory (mach_vm_remap
+// with copy=FALSE shares the pages, it does not copy them), copy through the
+// alias, unmap it. The original mapping keeps its protection (PROT_NONE for a
+// compressed page) throughout, so no other thread can observe the range, or
+// store to it, until the caller flips it to PROT_RW with the data in place.
+// This is the macOS counterpart of the Linux /proc/self/mem write in
+// CompressorThread::restorePageContents. Mach traps only: no allocation,
+// safe on the exception-handler thread. Returns false if the alias cannot
+// be made (nothing was written).
+inline bool writeViaAlias(void* addr, const void* src, size_t size) {
+    const mach_port_t task = mach_task_self();
+    mach_vm_address_t alias = 0;
+    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
+    if (mach_vm_remap(task, &alias, size, 0, VM_FLAGS_ANYWHERE, task,
+                      reinterpret_cast<mach_vm_address_t>(addr), FALSE, &cur, &max,
+                      VM_INHERIT_NONE) != KERN_SUCCESS)
+        return false;
+    bool ok = (max & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) &&
+              mach_vm_protect(task, alias, size, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
+    if (ok) __builtin_memcpy(reinterpret_cast<void*>(alias), src, size);
+    mach_vm_deallocate(task, alias, size);
+    return ok;
+}
+#endif
 
 // Decommit pages (release physical backing but keep virtual reservation).
 // Cached at first call (safe — decommitPages is first called during init

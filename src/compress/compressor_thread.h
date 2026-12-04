@@ -5376,6 +5376,30 @@ private:
             }
         }
 #endif
+#if defined(__APPLE__)
+        // macOS: same ordering as the Linux fast path. Write the bytes through
+        // a temporary writable alias of the page while the page itself stays
+        // PROT_NONE, then flip it. Commit-then-copy (below) let any thread
+        // that was not itself faulting on this page (a slab neighbour, the
+        // owner while the kill-switch drain or a prefetch restores it) store
+        // into the page between the mprotect and the copy, and the copy then
+        // overwrote that store: tests/restore_race_test.cpp lost 36 of 36
+        // such writes (fault, drain and prefetch restorers) with the window
+        // widened. If the mprotect fails (should not happen on macOS) the
+        // page stays inaccessible with its contents already in place; report
+        // failure so the caller leaves it COMPRESSED and the access re-faults.
+        if (vm::writeViaAlias(page_addr, src, kPageSize))
+            return vm::protectPages(page_addr, kPageSize, true, true);
+        {
+            static std::atomic<uint64_t> alias_warned{0};
+            if (alias_warned.fetch_add(1, std::memory_order_relaxed) == 0) {
+                static const char msg[] =
+                    "[smash WARN] restorePageContents: mach_vm_remap alias failed; "
+                    "falling back to commit-then-copy (not atomic for other threads)\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
+        }
+#endif
         // Fallback: legacy commit-then-copy (has a small readable-but-empty
         // window; only reached off the Linux fast path).
         //
