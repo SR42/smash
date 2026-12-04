@@ -1943,3 +1943,6 @@ static void smash_shutdown_compressor() {
     auto* heap = SmashRedirect::getHeap();
     if (heap) heap->shutdownCompressor();
 }
+
+// Firefox replace-malloc hook (replace_init): serve mozjemalloc's callers.
+#include "integrations/moz_replace_malloc.inc"

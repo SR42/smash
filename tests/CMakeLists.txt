@@ -415,6 +415,39 @@ endfunction()
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
 
+# Firefox replace-malloc hook (src/integrations/moz_replace_malloc.inc).
+# moz_replace_host mimics mozjemalloc: the executable defines malloc & co.
+# (so it wins over LD_PRELOAD, as Firefox's does on Linux), routes them through
+# a table backed by its own tagged allocator, and calls the weak replace_init
+# at first use. Asserts smash takes the table, every host pointer returns to
+# the host (and no smash pointer reaches it), large-only keeps small sizes on
+# the host, and realloc across the threshold keeps data. Linux only: macOS
+# resolves the weak import differently and has no Firefox-like host to mimic
+# without libmozglue.
+if(NOT APPLE)
+  add_executable(moz_replace_host moz_replace_host.cpp)
+  set_target_properties(moz_replace_host PROPERTIES CXX_STANDARD 20)
+  target_compile_options(moz_replace_host PRIVATE -fno-builtin)
+  # Export malloc & co. from the executable, as firefox-bin does, so every
+  # library (and dlsym(RTLD_DEFAULT)) binds to the host's, ahead of LD_PRELOAD.
+  # (LTO would internalize the malloc definitions despite --export-dynamic.)
+  set_target_properties(moz_replace_host PROPERTIES ENABLE_EXPORTS ON
+                        INTERPROCEDURAL_OPTIMIZATION OFF)
+  target_compile_options(moz_replace_host PRIVATE -fno-lto)
+  target_link_options(moz_replace_host PRIVATE -fno-lto)
+  foreach(_mr_case full large_only declined)
+    set(_mr_env "LD_PRELOAD=$<TARGET_FILE:smash>")
+    if(_mr_case STREQUAL "large_only")
+      list(APPEND _mr_env "SMASH_LARGE_ONLY=1")
+    elseif(_mr_case STREQUAL "declined")
+      list(APPEND _mr_env "SMASH_MOZ_REPLACE=0")
+    endif()
+    add_test(NAME test_moz_replace_${_mr_case}
+             COMMAND ${CMAKE_COMMAND} -E env ${_mr_env} $<TARGET_FILE:moz_replace_host>)
+    set_tests_properties(test_moz_replace_${_mr_case} PROPERTIES TIMEOUT 60)
+  endforeach()
+endif()
+
 # malloc_size() on pointers smash never returned (stack, read-only and
 # PROT_NONE mmaps, addresses at or above 2^48, a CoreFoundation tagged
 # pointer) must return 0, never fault. Guards PageMap::get()'s L1 bound: an

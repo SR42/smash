@@ -91,6 +91,9 @@
     # libsmash_testhooks only (SMASH_TEST_HOOKS); a wildcard, so the shipped
     # library (which defines none) links under --no-undefined-version.
     smash_test_*;
+    # Firefox replace-malloc hook (src/integrations/moz_replace_malloc.inc):
+    # mozjemalloc looks up this weak symbol at init on replace-malloc builds.
+    replace_init;
 
     # alloc8 getcwd hooks (function pointers set by Smash constructor)
     xx_getcwd_prepare_hook;
