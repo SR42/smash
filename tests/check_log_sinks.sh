@@ -22,9 +22,7 @@ fail() {
 }
 
 if [ "$(uname -s)" = Darwin ]; then
-    # ALLOC8_NO_STRIP=1: alloc8 otherwise drops DYLD_INSERT_LIBRARIES from
-    # the environment so exec'd children run without smash.
-    set -- env DYLD_INSERT_LIBRARIES="$lib" MallocNanoZone=0 ALLOC8_NO_STRIP=1
+    set -- env DYLD_INSERT_LIBRARIES="$lib" MallocNanoZone=0
 else
     set -- env LD_PRELOAD="$lib"
 fi
