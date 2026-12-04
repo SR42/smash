@@ -2731,10 +2731,15 @@ private:
             ~Flush() { acc.fetch_add(n, std::memory_order_relaxed); }
         } flush{p1_resident_acc_, resident};
         // Rebuild the migration pre-filter for [start, end): clear, then
-        // re-set from the live pages below (EMPTY pages stay clear).
+        // re-set from the live pages below (EMPTY pages stay clear). Store
+        // only into nonzero words: the range can cover the never-used part
+        // of the arena reservation (with SMASH_TRACK_EXTERNAL the external
+        // slots sit past it), and unconditional zero stores made the whole
+        // 640 KiB bitmap resident (0.5 MiB under jemalloc+smash).
         if (mig_bits_) {
             for (size_t w = (start + 63) / 64; w < end / 64; ++w)
-                mig_bits_[w].store(0, std::memory_order_relaxed);
+                if (mig_bits_[w].load(std::memory_order_relaxed))
+                    mig_bits_[w].store(0, std::memory_order_relaxed);
         }
         forEachLivePage(start, end, [&](size_t i) {
             if (fill_mark_) eagerTrack(i);
