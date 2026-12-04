@@ -4630,13 +4630,13 @@ private:
         if (const char* e = std::getenv("SMASH_PREFETCH_SPECULATE")) pf_speculate_ = std::atoi(e) != 0;
         pf_probe_ctr_.store(1, std::memory_order_relaxed);
         if (pf_mode_ == PrefetchMode::kAdaptive && pf_speculate_ && !pf_adj_) {
-            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
-            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "prefetch_adj");
+            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "prefetch_adj");
         }
         for (auto& st : pf_streams_) st = PfStream{};
         pf_clock_ = 0;
         if (pf_mode_ != PrefetchMode::kOff && !pf_mark_)
-            pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_pf_mark");
     }
 
     const char* prefetchModeName() const {
@@ -11339,8 +11339,8 @@ public:
         // so a waiter is still seen before its page can turn cold.
         if (scan_skip_ > 0) { --scan_skip_; return; }
         if (!scan_pins_) {
-            scan_pins_ = bootstrapArray<size_t>(kScanPinMax);
-            scan_new_ = bootstrapArray<size_t>(kScanPinMax);
+            scan_pins_ = bootstrapArray<size_t>(kScanPinMax, "futex_scan_pins");
+            scan_new_ = bootstrapArray<size_t>(kScanPinMax, "futex_scan_pins");
         }
         const uint64_t t0 = pstats::monoNs();
         const int dfd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/task",
