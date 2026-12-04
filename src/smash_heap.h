@@ -141,6 +141,9 @@ struct ThreadState {
     uintptr_t arena_stack_base = 0;
     uintptr_t arena_entry_frame = 0;    // see g_arena_entry_frame
     int full_mode_cached = -1;
+    bool computing_stack_base = false;  // computeThreadStackBase() reentrancy guard
+    uint32_t arena_tid = 0;             // threadArenaTid() + 1; 0 = not yet assigned
+    bool compressor_thread = false;     // see isCompressorThread()
     uint64_t magic = kThreadStateMagic; // identifies our object in the slot
     ThreadState* next_free = nullptr;   // free-list link after thread exit
     // callsiteArena() memo, read on every small malloc. Last, so the hot
@@ -217,8 +220,20 @@ inline uintptr_t computeThreadStackBase(uintptr_t frame) {
     // the main thread and calls malloc — which re-enters this via callsiteArena.
     // A reentrant call returns its own frame (depth 0 for that allocation) and
     // does NOT cache; the outer call resolves and caches the real base.
+    //
+    // With the TSD slot (macOS arm64) the guard is a ThreadState field, NOT a
+    // thread_local: on Mach-O the first access to a dylib thread_local on a
+    // thread runs dyld's TLV instantiation, which mallocs -- through the
+    // default zone, i.e. back into smash's slow path, which lands here again
+    // before the guard exists. A thread whose first smash TLV touch happened
+    // here recursed until its stack overflowed (SIGBUS/SIGILL in
+    // _tlv_get_addr; measured in Firefox Nightly on a CoreFoundation worker).
+#if defined(SMASH_USE_TSD)
+    bool& computing = ::smash::threadState()->computing_stack_base;
+#else
     static __attribute__((tls_model("initial-exec")))
         thread_local bool computing = false;
+#endif
     if (computing) return frame;
     computing = true;
     uintptr_t base = frame;
@@ -239,6 +254,35 @@ inline uintptr_t computeThreadStackBase(uintptr_t frame) {
     g_arena_stack_base = base;
     computing = false;
     return base;
+}
+
+// True on smash's compressor threads (their allocations bypass the slab).
+// TSD slot: a ThreadState field, set via g_mark_compressor_thread_hook (see
+// compressor_thread.h) -- no thread_local read on the malloc path.
+inline bool isCompressorThread() {
+#if defined(SMASH_USE_TSD)
+    return ::smash::threadState()->compressor_thread;
+#else
+    return g_compressor_thread;
+#endif
+}
+
+// Per-thread monotonic id for thread-hashed arena routing (kThreadArenaHash).
+// With the TSD slot it lives in ThreadState, not a thread_local, for the same
+// reason as computeThreadStackBase()'s guard: a Mach-O TLV's first access on a
+// thread mallocs back into this slow path (measured: unbounded recursion in
+// _tlv_get_addr via callsiteArenaSlow's `tid` in Firefox Nightly).
+inline uint32_t threadArenaTid() {
+    static std::atomic<uint32_t> next_tid{0};
+#if defined(SMASH_USE_TSD)
+    auto* ts = ::smash::threadState();
+    if (ts->arena_tid == 0)
+        ts->arena_tid = next_tid.fetch_add(1, std::memory_order_relaxed) + 1;
+    return ts->arena_tid - 1;
+#else
+    thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+    return tid;
+#endif
 }
 
 [[gnu::always_inline]]
@@ -945,9 +989,7 @@ class SmashHeap {
         } else if constexpr (kThreadArenaHash) {
             // Thread-local monotonic id (A2-lite).  Multiplied by a
             // large odd constant so the low bits mix well into h.
-            static std::atomic<uint32_t> next_tid{0};
-            thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
-            h ^= static_cast<uintptr_t>(tid) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<uintptr_t>(threadArenaTid()) * 0x9E3779B97F4A7C15ULL;
         }
         h ^= h >> 16;
 
@@ -1050,9 +1092,7 @@ class SmashHeap {
         // Simple hash of the stable return address
         uintptr_t h = static_cast<uintptr_t>(stable_ra);
         if constexpr (kThreadArenaHash) {
-            static std::atomic<uint32_t> next_tid{0};
-            thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
-            h ^= static_cast<uintptr_t>(tid) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<uintptr_t>(threadArenaTid()) * 0x9E3779B97F4A7C15ULL;
         }
         h ^= h >> 16;
 
@@ -1625,7 +1665,7 @@ public:
         // This prevents the compressor from allocating slab pages that it
         // will later compress — which causes SIGSEGV recursion when libc
         // functions on the compressor thread access their own heap data.
-        if (g_compressor_thread) {
+        if (isCompressorThread()) {
             if (!g_system_alloc.malloc) g_system_alloc.resolve();
             if (g_system_alloc.malloc) return g_system_alloc.malloc(size);
             return nullptr;
@@ -2113,7 +2153,7 @@ public:
             return 1;
         }
         safety::post(safety::kDisable, reason);
-        if (g_compressor_thread) return 1;  // never block the coordinator
+        if (isCompressorThread()) return 1;  // never block the coordinator
         for (int waited = 0; waited < timeout_ms; ++waited) {
             if (compressor_.killSwitchDisabled() && compressor_.killSwitchInert() &&
                 !(safety::g_request.load(std::memory_order_acquire) & 0xf))
@@ -2130,7 +2170,7 @@ public:
             return 0;
         }
         safety::post(safety::kEnable, reason);
-        if (g_compressor_thread) return 1;
+        if (isCompressorThread()) return 1;
         for (int waited = 0; waited < timeout_ms; ++waited) {
             if (!compressor_.killSwitchDisabled() &&
                 !(safety::g_request.load(std::memory_order_acquire) & 0xf))

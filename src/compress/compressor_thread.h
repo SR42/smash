@@ -154,6 +154,18 @@ inline bool g_tag_density = false;
 // include this header directly without linking smash_heap.cpp.
 inline __attribute__((tls_model("initial-exec")))
     thread_local bool g_compressor_thread = false;
+// With the TSD slot (macOS arm64) the flag smash's malloc path reads is a
+// ThreadState field (smash_heap.h, isCompressorThread()), because a Mach-O
+// thread_local read inside malloc can recurse through dyld's TLV allocation.
+// ThreadState is defined after this header, so the compressor threads set it
+// through this hook (installed by smash_heap.cpp).
+inline void (*g_mark_compressor_thread_hook)() = nullptr;
+inline void markCompressorThread() {
+#if defined(SMASH_USE_TSD)
+    if (g_mark_compressor_thread_hook) { g_mark_compressor_thread_hook(); return; }
+#endif
+    g_compressor_thread = true;
+}
 
 // ── Optional remote-core store-drain barrier ───────────────────────────────
 // SMASH_PROT_READ_BARRIER=1 enables a syscall after mprotect(PROT_READ)
@@ -8348,7 +8360,7 @@ private:
     }
 
     __attribute__((cold)) static void* coordEntry(void* arg) {
-        g_compressor_thread = true;
+        markCompressorThread();
         blockAsyncSignalsOnSelf();
         maybeIdleSched();
         auto* self = static_cast<CompressorThread*>(arg);
@@ -8464,7 +8476,7 @@ private:
     };
 
     __attribute__((cold)) static void* helperEntry(void* arg) {
-        g_compressor_thread = true;
+        markCompressorThread();
         blockAsyncSignalsOnSelf();
         maybeIdleSched();
         auto* ha = static_cast<HelperArg*>(arg);

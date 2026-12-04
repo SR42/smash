@@ -99,10 +99,21 @@ class VmRegion {
     FreeShard shards_[kNumFreeShards];
 
     static size_t getShardIdx() {
+#if defined(__APPLE__)
+        // No thread_local on Mach-O: the first access to a dylib TLV on a
+        // thread mallocs (dyld's TLV instantiation) -- back into smash's
+        // allocation path, which reaches here again. pthread_self() is a
+        // register read, so hashing it each call is as cheap as the cache.
+        uintptr_t t = reinterpret_cast<uintptr_t>(pthread_self());
+        t ^= t >> 17;
+        t *= 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(t >> 32) & kFreeShardMask;
+#else
         // Hash thread ID to shard. Cache per-thread for speed.
         thread_local size_t idx = std::hash<std::thread::id>{}(
             std::this_thread::get_id()) & kFreeShardMask;
         return idx;
+#endif
     }
 
     FreeRun* newFreeRun(FreeShard& shard) SMASH_REQUIRES(shard.lock) {
