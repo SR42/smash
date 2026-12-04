@@ -75,6 +75,15 @@ public:
     void lockForFork() SMASH_NO_TS_ANALYSIS { l2_lock_.lock(); }
     void unlockForFork() SMASH_NO_TS_ANALYSIS { l2_lock_.unlock(); }
 
+    // Addresses whose Span the VmRegion's flat table holds authoritatively:
+    // the contiguous arena, when the table exists. The radix tree does not
+    // duplicate them (it did: an 8-byte radix entry per arena page next to
+    // the flat table's, 0.65 MiB of L2 tables under Redis).
+    [[gnu::always_inline]]
+    bool flatOnly(uintptr_t addr) const {
+        return vm_region_ && vm_region_->hasSpanTable() && vm_region_->inContigArena(addr);
+    }
+
 public:
     void init() {
         level1_ = static_cast<std::atomic<L2Table>*>(
@@ -93,6 +102,10 @@ public:
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);
+        if (flatOnly(addr)) {
+            vm_region_->setSpan(vm_region_->contigPageIndex(addr), span, pageTag(span));
+            return;
+        }
         L2Table tbl = ensureL2(l1);
         tbl[l2].store(span, std::memory_order_release);
         mirrorFlat(addr, span);
@@ -107,6 +120,7 @@ public:
     // so such an address has no Span.
     Span* get(uintptr_t addr) const {
         if (addr >> kAddressBits) [[unlikely]] return nullptr;
+        if (flatOnly(addr)) return vm_region_->getSpan(vm_region_->contigPageIndex(addr));
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);
@@ -123,6 +137,10 @@ public:
     // store loop. Correctness is identical to looping set().
     void setRange(uintptr_t addr, size_t num_pages, Span* span) {
         if (num_pages == 0) return;
+        if (flatOnly(addr)) {  // spans never straddle the arena's end
+            vm_region_->setSpanRange(vm_region_->contigPageIndex(addr), num_pages, span, pageTag(span));
+            return;
+        }
         const auto first_page = addr >> kPageShift;
         const auto last_page  = first_page + num_pages - 1;
 

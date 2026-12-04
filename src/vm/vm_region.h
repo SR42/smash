@@ -1015,9 +1015,8 @@ public:
     }
     std::atomic<uint16_t>* pageTagTable() const { return page_tag_; }
 
-    // True iff the flat table is mapped (mmap succeeded in init()). Used by
-    // PageMap to decide whether to write the flat slot in addition to the
-    // radix tree.
+    // True iff the flat table is mapped (mmap succeeded in init()). PageMap
+    // then keeps contiguous-arena spans only here, not in its radix tree.
     bool hasSpanTable() const { return page_to_span_ != nullptr; }
     std::atomic<Span*>* spanTable() const { return page_to_span_; }
 
