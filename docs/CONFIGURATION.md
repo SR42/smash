@@ -137,8 +137,10 @@ the other sink's records. Paths are compared as text after `%p` expansion, so
 two different spellings of the same file (a symlink, `./x` and `x`) are not
 detected.
 
-On macOS, alloc8 removes `DYLD_INSERT_LIBRARIES` from the environment, so
-exec'd children run without smash unless `ALLOC8_NO_STRIP=1` is set.
+On macOS, exec'd children inherit `DYLD_INSERT_LIBRARIES` and run with smash,
+as with `LD_PRELOAD` on Linux, except SIP-protected (`/bin`, `/usr/bin`) and
+hardened-runtime binaries, for which dyld ignores `DYLD_*`. Set
+`ALLOC8_STRIP=1` to inject smash into the first process only.
 
 ## macOS
 
