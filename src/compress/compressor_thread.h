@@ -1795,6 +1795,11 @@ public:
     static inline std::atomic<bool> s_test_fail_helper_create_{false};
     static inline std::atomic<uint64_t> s_test_dispatch_waits_{0};
     static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks
+    // restore_gap_us (SMASH_TEST_RESTORE_GAP_US, read in init): sleep this
+    // long inside restorePageContents' non-atomic window (tests/
+    // restore_race_test.cpp); restore_gaps counts restores that took it.
+    static inline std::atomic<uint32_t> s_test_restore_gap_us_{0};
+    static inline std::atomic<uint64_t> s_test_restore_gaps_{0};
 #endif
     // Pause the coordinator (called from a pthread_atfork prepare handler in
     // the parent before fork()). Wait briefly for any in-flight tick to
@@ -5399,6 +5404,12 @@ private:
             }
             return false;  // caller keeps the page COMPRESSED; access re-faults
         }
+#ifdef SMASH_TEST_HOOKS
+        if (const uint32_t gap = s_test_restore_gap_us_.load(std::memory_order_relaxed)) {
+            s_test_restore_gaps_.fetch_add(1, std::memory_order_relaxed);
+            usleep(gap);
+        }
+#endif
         __builtin_memcpy(page_addr, src, kPageSize);
         return true;
     }
@@ -8016,6 +8027,10 @@ public:
             probe_skip_ = bootstrapArray<uint8_t>(max_pages);
             probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         }
+#ifdef SMASH_TEST_HOOKS
+        if (const char* e = std::getenv("SMASH_TEST_RESTORE_GAP_US"))
+            s_test_restore_gap_us_.store(static_cast<uint32_t>(std::atoi(e)), std::memory_order_relaxed);
+#endif
         if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
             const int v = std::atoi(e);
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
