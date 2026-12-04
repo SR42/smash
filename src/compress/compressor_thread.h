@@ -2168,6 +2168,9 @@ public:
     // the parent before fork()). Wait briefly for any in-flight tick to
     // finish. We cap the wait so a stuck tick can never deadlock fork().
     void pauseForFork() {
+        // Runs on the forking thread: record its page-lock token for the
+        // child's releaseForeignForFork (see there; macOS tokens change).
+        if (locks_) locks_->noteForkPrepare();
         // Idempotent per fork: on Linux alloc8's pthread_atfork prepare (which
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.

@@ -104,8 +104,18 @@ private:
 //   macOS: the thread's Mach port name (unique within the task while the
 //     thread lives). Apple's linker cannot give a DYLD_INSERT_LIBRARIES dylib
 //     initial-exec TLS (see vm/fault_handler.h), so no thread_local here.
+//     A fork child's thread gets a NEW port name, which may equal the token
+//     of a parent thread that held a lock at fork: see
+//     PageLockTable::releaseForeignForFork for why that is handled there.
+#ifdef SMASH_TEST_HOOKS
+// Tests: when nonzero, every thread's token (simulates a token collision).
+inline std::atomic<uint32_t> g_test_page_lock_token{0};
+#endif
 #if defined(__APPLE__)
 inline uint32_t pageLockToken() {
+#ifdef SMASH_TEST_HOOKS
+    if (const uint32_t o = g_test_page_lock_token.load(std::memory_order_relaxed)) return o;
+#endif
     const uint32_t t = static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
     return t ? t : 1u;
 }
@@ -113,6 +123,9 @@ inline uint32_t pageLockToken() {
 inline std::atomic<uint32_t> g_page_lock_next_token{0};
 inline __attribute__((tls_model("initial-exec"))) thread_local uint32_t t_page_lock_token = 0;
 inline uint32_t pageLockToken() {
+#ifdef SMASH_TEST_HOOKS
+    if (const uint32_t o = g_test_page_lock_token.load(std::memory_order_relaxed)) return o;
+#endif
     uint32_t t = t_page_lock_token;
     if (__builtin_expect(t == 0, 0)) {
         do t = g_page_lock_next_token.fetch_add(1, std::memory_order_relaxed) + 1; while (t == 0);
@@ -131,6 +144,7 @@ inline uint32_t pageLockToken() {
 class PageLockTable {
     std::atomic<uint32_t>* locks_;
     size_t num_pages_;
+    std::atomic<uint32_t> fork_token_{0};  // forking thread's token (noteForkPrepare)
 
 public:
     void init(size_t num_pages) {
@@ -172,18 +186,36 @@ public:
         locks_[page_idx].store(0, std::memory_order_release);
     }
 
+    // fork() prepare, on the forking thread: remember its token, the one its
+    // locks carry in the parent.
+    void noteForkPrepare() { fork_token_.store(pageLockToken(), std::memory_order_relaxed); }
+
     // fork() child only: release every lock in [lo, hi) not held by the
-    // calling (= only surviving) thread. A lock another parent thread held
+    // forking (= only surviving) thread. A lock another parent thread held
     // at the instant of fork (a fault handler mid-restore, an interposer
     // detaching an external page) has no owner left in the child and would
     // deadlock the child's first access to that page.
+    //
+    // "Held by the forking thread" is judged by the token it had in the
+    // PARENT (noteForkPrepare), not by its token now: on macOS the child's
+    // thread has a new Mach port name, which can equal the token of a parent
+    // thread that held a lock at fork. Comparing against the current token
+    // would then keep that foreign lock as "ours" (heldByThisThread true: the
+    // fault handler bails, the child crashes; lock() spins forever) and drop
+    // the forking thread's own. So: the forking thread's locks are re-owned
+    // under its current token, every other lock is cleared, and no word with
+    // a parent-thread token survives. On Linux the token is TLS and survives
+    // fork, so the re-own is a no-op. Without a prepare (fork_token_ 0) the
+    // current token is used, as before.
     void releaseForeignForFork(size_t lo, size_t hi) {
         if (hi > num_pages_) hi = num_pages_;
         const uint32_t self = pageLockToken();
+        uint32_t forker = fork_token_.load(std::memory_order_relaxed);
+        if (forker == 0) forker = self;
         for (size_t i = lo; i < hi; ++i) {
             const uint32_t v = locks_[i].load(std::memory_order_relaxed);
-            if (v == 0 || v == self) continue;
-            locks_[i].store(0, std::memory_order_release);
+            if (v == 0) continue;
+            locks_[i].store(v == forker ? self : 0, std::memory_order_release);
         }
     }
 
