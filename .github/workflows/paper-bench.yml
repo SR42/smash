@@ -61,6 +61,7 @@ jobs:
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
             -DSMASH_BUILD_BENCH=ON \
             -DSMASH_BUILD_BENCH_DEPS=ON \
             -DSMASH_BUILD_BENCH_ALLOCATORS=OFF

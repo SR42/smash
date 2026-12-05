@@ -50,7 +50,7 @@ jobs:
         working-directory: smash
         run: |
           te=OFF; [ "${{ matrix.te }}" = "1" ] && te=ON
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
             -DSMASH_TEST_FORCE_TRACK_EXTERNAL=$te
           cmake --build build -j
       - name: Regression tests, repeated until a failure (3x)
@@ -104,7 +104,7 @@ jobs:
         working-directory: smash
         run: |
           te=OFF; [ "${{ matrix.te }}" = "1" ] && te=ON
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
             -DSMASH_TEST_FORCE_TRACK_EXTERNAL=$te -DCMAKE_OSX_ARCHITECTURES=arm64
           cmake --build build -j
       - name: Regression tests, repeated until a failure (3x)

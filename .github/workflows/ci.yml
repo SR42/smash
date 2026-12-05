@@ -23,7 +23,8 @@ jobs:
         with:
           path: smash
 
-      # smash's CMake expects ALLOC8_DIR=$smash/../alloc8 (a sibling dir).
+      # Passed to every configure as -DALLOC8_DIR: without it smash clones
+      # alloc8 from GitHub again (a transient clone failure once broke a job).
       - name: Checkout alloc8 (sibling dir)
         uses: actions/checkout@v4
         with:
@@ -60,7 +61,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
-              -DSMASH_BUILD_TESTS=ON \
+              -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
               -DSMASH_BUILD_BENCH=ON \
               -DSMASH_BUILD_BENCH_DEPS=OFF \
               -DSMASH_BUILD_BENCH_ALLOCATORS=OFF \
@@ -68,7 +69,7 @@ jobs:
           else
             cmake -S . -B build \
               -DCMAKE_BUILD_TYPE=Release \
-              -DSMASH_BUILD_TESTS=ON \
+              -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
               -DSMASH_BUILD_BENCH=ON \
               -DSMASH_BUILD_BENCH_DEPS=OFF \
               -DSMASH_BUILD_BENCH_ALLOCATORS=OFF
@@ -194,7 +195,7 @@ jobs:
         run: |
           extra=""
           if [ "$RUNNER_OS" = "macOS" ]; then extra="-DCMAKE_OSX_ARCHITECTURES=arm64"; fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
             -DSMASH_TEST_FORCE_TRACK_EXTERNAL=ON $extra
           cmake --build build -j
       - name: Run tests (SMASH_TRACK_EXTERNAL=1)
@@ -313,7 +314,7 @@ jobs:
       - name: Build (Release)
         working-directory: smash
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8"
           cmake --build build -j
       - name: Soak, both modes (2 min each, kill switch toggling)
         working-directory: smash
@@ -349,7 +350,7 @@ jobs:
         run: |
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           CC=clang CXX=clang++ cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DSMASH_BUILD_TESTS=ON \
+            -DSMASH_BUILD_TESTS=ON -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8" \
             -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
             -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
           cmake --build build-tsan -j
