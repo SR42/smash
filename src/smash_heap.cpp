@@ -243,6 +243,14 @@ void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
 
 } // namespace smash
 
+#ifdef SMASH_TEST_HOOKS
+// libsmash_testhooks only: a test registers its gap callback here (see
+// CompressorThread::testRestoreGap).
+extern "C" __attribute__((visibility("default"))) void smash_test_set_gap_callback(void (*cb)(void*)) {
+    smash::CompressorThread::s_test_gap_cb_.store(cb, std::memory_order_release);
+}
+#endif
+
 // ── Global VmRegion pointer for syscall wrappers ─────────────────────────────
 
 smash::VmRegion* smash::g_smash_vm_region = nullptr;

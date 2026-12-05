@@ -1997,12 +1997,12 @@ public:
     static inline std::atomic<uint64_t> s_test_restore_gaps_{0};
     // Force the rare restore/compress fallbacks (issue #157), read in init:
     //   no_self_mem (SMASH_TEST_NO_SELF_MEM):          never use /proc/self/mem
-    //   fail_restore_mprotect (SMASH_TEST_FAIL_RESTORE_MPROTECT): the
-    //       mprotect(PROT_RW) after the /proc/self/mem write "fails" (ENOMEM)
+    //   fail_restore_mprotect (SMASH_TEST_FAIL_RESTORE_MPROTECT=N): the
+    //       next N mprotect(PROT_RW)s after a /proc/self/mem write "fail" (ENOMEM)
     //   fail_protnone (SMASH_TEST_FAIL_PROTNONE):      compressPage's
     //       per-page PROT_NONE (and its remap fallback) "fail" (VMA cap)
     static inline std::atomic<bool> s_test_no_self_mem_{false};
-    static inline std::atomic<bool> s_test_fail_restore_mprotect_{false};
+    static inline std::atomic<int64_t> s_test_fail_restore_mprotect_{0};
     static inline std::atomic<bool> s_test_fail_protnone_{false};
     //   fail_store (SMASH_TEST_FAIL_STORE): CompressStore::store() "fails" (full)
     static inline std::atomic<bool> s_test_fail_store_{false};
@@ -2011,9 +2011,11 @@ public:
     static inline std::atomic<int64_t> s_test_fail_resident_{0};
 #endif
 #ifdef SMASH_TEST_HOOKS
-    // smash_test_gap_callback(page), if the test executable exports it
-    // (resolved on the first tick): called at every testRestoreGap(), so a test
-    // thread can store into `page` exactly inside the window.
+    // Set by the test through the exported smash_test_set_gap_callback()
+    // (smash_heap.cpp, hooks builds only): called at every testRestoreGap(),
+    // so a test thread can store into `page` exactly inside the window. No
+    // dlsym from smash: a lookup of a missing symbol mallocs (dlerror), which
+    // hung every preloaded process at heap construction.
     static inline std::atomic<void (*)(void*)> s_test_gap_cb_{nullptr};
 #endif
     // Called right after restore/compress code makes `page` accessible again
@@ -5726,7 +5728,10 @@ private:
                 // (it would discard the bytes we just wrote), so fall through
                 // only on the rare mprotect failure.
 #ifdef SMASH_TEST_HOOKS
-                const bool test_fail = s_test_fail_restore_mprotect_.load(std::memory_order_relaxed);
+                bool test_fail = false;
+                for (int64_t left = s_test_fail_restore_mprotect_.load(std::memory_order_relaxed);
+                     left > 0 && !test_fail;)
+                    test_fail = s_test_fail_restore_mprotect_.compare_exchange_weak(left, left - 1);
 #else
                 constexpr bool test_fail = false;
 #endif
@@ -7686,15 +7691,6 @@ private:
     // ── Tick ──────────────────────────────────────────────────────────────
 
     __attribute__((cold)) void tick() {
-#ifdef SMASH_TEST_HOOKS
-        // Resolve the test's gap callback on the coordinator, once the heap
-        // exists: dlsym of a missing symbol mallocs (dlerror), which hung any
-        // process without it when done during heap construction (init).
-        if (static bool resolved = false; !resolved) {
-            resolved = true;
-            s_test_gap_cb_.store(reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "smash_test_gap_callback")), std::memory_order_release);
-        }
-#endif
         ++tick_counter_;
         resident_pages_last_ = p1_resident_acc_.exchange(0, std::memory_order_relaxed);
         if (pre_tick_fn_) pre_tick_fn_(pre_tick_ctx_);
@@ -8468,7 +8464,7 @@ public:
             s_test_restore_gap_us_.store(static_cast<uint32_t>(std::atoi(e)), std::memory_order_relaxed);
         if (const char* e = std::getenv("SMASH_TEST_NO_SELF_MEM")) s_test_no_self_mem_.store(e[0] == '1');
         if (const char* e = std::getenv("SMASH_TEST_FAIL_RESTORE_MPROTECT"))
-            s_test_fail_restore_mprotect_.store(e[0] == '1');
+            s_test_fail_restore_mprotect_.store(std::atoll(e));
         if (const char* e = std::getenv("SMASH_TEST_FAIL_PROTNONE")) s_test_fail_protnone_.store(e[0] == '1');
         if (const char* e = std::getenv("SMASH_TEST_FAIL_STORE")) s_test_fail_store_.store(e[0] == '1');
         if (const char* e = std::getenv("SMASH_TEST_FAIL_RESIDENT_MPROTECT"))

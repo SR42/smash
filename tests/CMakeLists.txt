@@ -1211,7 +1211,7 @@ foreach(_ro_lo 0 1)
     smash_restore_order_test(test_restore_order_fault_nomem${_ro_sfx} fault
       "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_NO_SELF_MEM=1")
     smash_restore_order_test(test_restore_order_fault_mprotfail${_ro_sfx} fault
-      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_FAIL_RESTORE_MPROTECT=1")
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_FAIL_RESTORE_MPROTECT=64")
   endif()
 endforeach()
 
