@@ -62,6 +62,11 @@ SKIP_MARK = re.compile(r"\bSKIP\b|\bskipping\b|\(skipped\)")
 # (platform-key regex, test-name regex, output-line regex, reason).
 # platform key: "<linux|macos>-<machine>", e.g. linux-aarch64, macos-arm64.
 ALLOWED_SKIPS = [
+    # fork_restore_race_test runs 4 restorers per scenario; "pin" exercises
+    # the futex-wait pin interposers, which exist only on Linux. The other
+    # three (none, prefetch, killswitch) must still PASS.
+    (r"macos-", r"test_fork_restore_.*", r"\[\S+/pin\] SKIP: the futex-wait pin interposers are Linux-only",
+     "pin restorer is Linux-only"),
 ]
 
 
