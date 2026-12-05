@@ -21,6 +21,7 @@
 #include <alloc8/alloc8.h>     // alloc8_caller_ra: app allocation site captured at wrapper entry
 #include <cstddef>
 #include <cstdint>
+#include <ctime>     // clock_gettime: fork-child compressor restart delay
 #include <atomic>
 #include <dlfcn.h>
 #if defined(__linux__)
@@ -1201,6 +1202,25 @@ private:
     bool compression_inited_ = false;
     std::atomic<bool> compression_started_{false};
     std::atomic<int> warmup_count_{0};
+    // Fork child only: set by resetForFork(), taken by an allocation at least
+    // kForkRespawnDelayNs after the fork, which restarts the compressor
+    // (respawnAfterFork()).
+    std::atomic<bool> fork_respawn_pending_{false};
+    std::atomic<uint64_t> fork_respawn_at_ns_{0};
+    // Restarting costs a fork child ~0.5 ms (measured: fork + one 1 MiB malloc
+    // + _exit, p50 1.13 -> 1.62 ms when the first allocation restarted it), so
+    // short-lived children (fork + exec, helpers that exit) skip it. Pages go
+    // cold over seconds, so a long-lived child loses nothing by the delay.
+    static constexpr uint64_t kForkRespawnDelayNs = 100'000'000;
+    static uint64_t coarseNs() {
+        timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+        return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000u + static_cast<uint64_t>(ts.tv_nsec);
+    }
 
     static inline SmashHeap* s_external_self_ = nullptr;
 
@@ -1232,6 +1252,27 @@ private:
         compressor_.start();
     }
 
+    // Restart the compressor in a fork child that has not created a thread
+    // (single-threaded preforked workers: postgres backends, gunicorn sync
+    // workers, a Redis/Valkey BGSAVE child). Called from mallocSlow() with no
+    // smash lock held, so the pthread_create() calls in startCompression()
+    // (which allocate through this heap) are safe. A child that exits or
+    // execs within kForkRespawnDelayNs, or never reaches mallocSlow() (Redis's
+    // madvise probe child), never pays.
+    //
+    // Called from malloc() and mallocSlow(). The child's thread-cache hits
+    // would otherwise never get here (a BGSAVE child recycles the same small
+    // objects for its whole life), so resetForFork() also closes this
+    // thread's lean entry gate (g_fast_tc) until the restart.
+    [[gnu::noinline, gnu::cold]] void respawnAfterFork() {
+        if (!compression_started_.load(std::memory_order_acquire) &&
+            coarseNs() < fork_respawn_at_ns_.load(std::memory_order_relaxed))
+            return;  // too early, and no thread creation restarted it
+        if (!fork_respawn_pending_.exchange(false, std::memory_order_acq_rel)) return;
+        startCompression();  // no-op if threadInit already restarted it
+        if (ThreadCache* tc = currentThreadCache(); tc && leanEntriesAllowed()) g_fast_tc = tc;
+    }
+
 public:
     // Called from a pthread_atfork child handler. After fork, the child has
     // inherited compression_started_=true and the parent's now-defunct
@@ -1252,28 +1293,27 @@ public:
     //   thread that no longer exists.
     // parent:  resume normal ticks.
     // child:   reset thread bookkeeping and mark compression not-started so it
-    //   respawns LAZILY on the child's next thread creation (threadInit) — NOT
-    //   synchronously here. Inherited PageState is left alone: COMPRESSED pages
-    //   stay decompressible-on-fault because the compressed bytes live in
+    //   respawns LAZILY, outside this handler: on the child's first thread
+    //   creation (threadInit) or on an allocation once the child is
+    //   kForkRespawnDelayNs old (respawnAfterFork), whichever comes first.
+    //   Inherited PageState is left alone: COMPRESSED pages stay
+    //   decompressible-on-fault because the compressed bytes live in
     //   BootstrapAlloc memory mapped CoW.
     //
     // Why not respawn the compressor here: startCompression() calls
-    // pthread_create(), which alloc8 interposes and routes through xxmalloc ->
-    // Slab::allocateBatch. If any slab/store lock was held at fork() time by a
-    // thread that no longer exists in the child, that allocation spins forever
-    // on the inherited-locked spinlock (the classic multithreaded-fork bug;
-    // see issue #61 — the atfork prepare does not yet quiesce the allocator
-    // locks). Forcing an allocation in the child handler makes EVERY forked
-    // child pay that risk, including children that never allocate on their own
-    // — e.g. Redis's startup checkLinuxMadvFreeForkBug(), whose fork child only
-    // madvise()s a raw page and writes a byte to a pipe. That child deadlocked
-    // here, hanging redis-server before it could serve (regression from
-    // 8c11ee79). Deferring respawn to the first real thread creation keeps
-    // non-allocating and fork+exec children deadlock-free while still restoring
-    // the compressor for children that go on to do threaded work (the
-    // multiprocessing/worker case 8c11ee79 targeted). A child that persists
-    // single-threaded and only allocates gets no compressor until issue #61's
-    // full prepare-side quiesce lands — strictly safer than deadlocking.
+    // pthread_create(), which alloc8 interposes and routes through xxmalloc.
+    // Forcing that in the child handler makes EVERY forked child pay for it,
+    // including children that never allocate on their own -- e.g. Redis's
+    // startup checkLinuxMadvFreeForkBug(), whose fork child only madvise()s a
+    // raw page and writes a byte to a pipe; with 8c11ee79 that child
+    // deadlocked here on an allocator lock inherited held (issue #61).
+    // Lazily keeps non-allocating, fork+exec and short-lived children free of
+    // it.
+    //
+    // On Linux the threadInit route needs pthread_create interposed at the
+    // version binaries reference: glibc >= 2.34 binaries call
+    // pthread_create@GLIBC_2.34 (see pthread_create_234 in
+    // linux_syscall_wrappers.cpp). Without it the child never restarted.
     void preparePauseForFork() {
         if (!compression_inited_) return;
         compressor_.pauseForFork();
@@ -1290,9 +1330,16 @@ public:
         // safely and only deadlocked at the subsequent startCompression()).
         vm_region_.resetDecommitThreadForFork();
         compressor_.resetForFork();
-        // Mark not-started; threadInit() respawns on the child's next thread
-        // creation, on a clean stack rather than inside this atfork handler.
+        // Mark not-started. The compressor restarts outside this atfork
+        // handler: on the child's first thread creation (threadInit) or on an
+        // allocation once the child is 100 ms old (respawnAfterFork),
+        // whichever is first.
         compression_started_.store(false, std::memory_order_release);
+        fork_respawn_at_ns_.store(coarseNs() + kForkRespawnDelayNs, std::memory_order_relaxed);
+        fork_respawn_pending_.store(true, std::memory_order_release);
+        // Route this (the child's only) thread's allocations through
+        // malloc() until respawnAfterFork() reopens the lean entry gate.
+        g_fast_tc = nullptr;
     }
 
     // Stop the compressor threads at exit. Compressed pages stay compressed
@@ -1584,6 +1631,9 @@ public:
             return nullptr;
         }
 
+        if (__builtin_expect(fork_respawn_pending_.load(std::memory_order_relaxed), 0))
+            respawnAfterFork();
+
         if (isCompressOnlyMode()) {
             // During early init, g_system_alloc may not be resolved yet
             if (!g_system_alloc.malloc) return nullptr;
@@ -1649,6 +1699,8 @@ public:
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
         const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
+        if (__builtin_expect(fork_respawn_pending_.load(std::memory_order_relaxed), 0))
+            respawnAfterFork();
         if (fullMallocPath() && size > 0 && size <= kMaxSmallSize) [[likely]] {
             uint8_t sc = sizeToClass(size);
             if (ThreadCache* tc = currentThreadCache()) [[likely]] {

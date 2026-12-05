@@ -747,8 +747,14 @@ public:
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | (altStackWanted() ? SA_ONSTACK : 0);
         sigemptyset(&sa.sa_mask);
 
-        sigaction(SIGSEGV, &sa, &old_sigsegv_);
-        sigaction(SIGBUS, &sa, &old_sigbus_);
+        // A fork child restarting its compressor calls start() again with
+        // our handler still installed (inherited): keep the saved previous
+        // handlers, or a non-smash fault would chain back into this handler.
+        struct sigaction prev{};
+        sigaction(SIGSEGV, &sa, &prev);
+        if (prev.sa_sigaction != signalHandler) old_sigsegv_ = prev;
+        sigaction(SIGBUS, &sa, &prev);
+        if (prev.sa_sigaction != signalHandler) old_sigbus_ = prev;
         running_.store(true);
         return true;
     }

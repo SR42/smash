@@ -1320,6 +1320,36 @@ foreach(lo 0 1)
   set_tests_properties(test_soak${_sfx} PROPERTIES LABELS "soak")
 endforeach()
 
+# A fork child runs its own compressor: with and without a thread created in
+# the child, both modes, uffd on and off (SMASH_UFFD only matters on Linux).
+add_executable(fork_child_compressor_test fork_child_compressor_test.cpp)
+set_target_properties(fork_child_compressor_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(fork_child_compressor_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+foreach(lo 0 1)
+  if(lo)
+    set(_sfx _large_only)
+  else()
+    set(_sfx "")
+  endif()
+  foreach(uffd 1 0)
+    if(APPLE AND uffd EQUAL 0)
+      continue()
+    endif()
+    if(uffd)
+      set(_usfx "")
+    else()
+      set(_usfx _nouffd)
+    endif()
+    foreach(how thread nothread)
+      smash_add_preload_test(test_fork_child_compressor_${how}${_sfx}${_usfx} fork_child_compressor_test
+        ARGS ${how}
+        ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_UFFD=${uffd}" "SMASH_ALTSTACK=1"
+            "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 90)
+    endforeach()
+  endforeach()
+endforeach()
+
 # fork() safety under threads (issue #61): Linux only (macOS restricts a
 # multithreaded fork child to async-signal-safe calls; smash's fault handler
 # there is a Mach exception thread the child does not inherit).

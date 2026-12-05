@@ -438,7 +438,8 @@ LIBURING_2.0 {
 };
 
 # libpthread merged into libc in glibc 2.34, which re-exported its wait
-# functions at GLIBC_2.34; binaries built since reference that version.
+# functions and pthread_create at GLIBC_2.34; binaries built since reference
+# that version.
 GLIBC_2.34 {
   global:
     pthread_cond_clockwait_234;
@@ -454,6 +455,7 @@ GLIBC_2.34 {
     sem_wait_234;
     sem_timedwait_234;
     sem_clockwait_234;
+    pthread_create_234;
 } GLIBC_2.33;
 
 LIBURING_2.1 {
