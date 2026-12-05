@@ -439,6 +439,48 @@ if(APPLE)
   endforeach()
 endif()
 
+# A fault smash declines is handled on the faulting thread only: the app's own
+# handled faults (siglongjmp probes, user-sent SIGSEGV) run concurrently with
+# smash faults on other threads and the disposition never changes (chain); a
+# fatal declined fault kills the process with ITS signal, never via another
+# thread's smash fault taken under a reset SIG_DFL (fatal; Firefox crash
+# reports blamed innocent threads). Both modes; Linux also with uffd on/off.
+add_executable(fault_decline_test fault_decline_test.cpp)
+set_target_properties(fault_decline_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(fault_decline_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(fault_decline_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(APPLE)
+  set(_fd_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  set(_fd_uffd_cases "")
+else()
+  set(_fd_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  set(_fd_uffd_cases 1 0)
+endif()
+foreach(_fd_kind chain fatal)
+  foreach(_fd_lo 0 1)
+    foreach(_fd_uffd "" ${_fd_uffd_cases})
+      set(_fd_name test_fault_decline_${_fd_kind})
+      if(_fd_lo)
+        string(APPEND _fd_name "_large_only")
+      endif()
+      set(_fd_env ${_fd_pre} "SMASH_LARGE_ONLY=${_fd_lo}" "SMASH_DEFER_PHASES_MS=0"
+        "SMASH_COLD_TIMEOUT_SEC=1")
+      if(NOT APPLE AND _fd_uffd STREQUAL "")
+        continue()
+      endif()
+      if(_fd_uffd STREQUAL "0")
+        string(APPEND _fd_name "_nouffd")
+      endif()
+      if(NOT _fd_uffd STREQUAL "")
+        list(APPEND _fd_env "SMASH_UFFD=${_fd_uffd}")
+      endif()
+      add_test(NAME ${_fd_name}
+        COMMAND ${CMAKE_COMMAND} -E env ${_fd_env} $<TARGET_FILE:fault_decline_test> ${_fd_kind})
+      set_tests_properties(${_fd_name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+endforeach()
+
 # Thrash classification for the recompression back-off (config.h "Thrash
 # classification"): a refault right after reclaim is thrash, one long after is
 # not. Asserted via the SIGUSR2 refault_thrash=T/N field, in both modes.
