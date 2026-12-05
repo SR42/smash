@@ -2153,6 +2153,15 @@ public:
     // after the atfork handlers); on Linux alloc8's atfork prepare, which calls
     // this, runs FIRST. preparePauseForFork() is idempotent per fork.
     void lock() SMASH_NO_TS_ANALYSIS {
+        // First: wait for application threads inside a page transition (a
+        // fault restoring a page, a futex-wait pin, an external detach) and
+        // keep new ones out until unlock(). A restore takes a CompressStore
+        // shard lock between making its page accessible and publishing
+        // ACTIVE; with the store locks below already held it parked there
+        // across fork(), and the child inherited an accessible page marked
+        // COMPRESSED (util/fork_gate.h, tests/fork_restore_race_test.cpp).
+        // Before any lock is taken, so those sections can finish.
+        if (compression_inited_) compressor_.closeForkGate();
         preparePauseForFork();
         const int total = getTotalArenas() * kNumClasses;
         if (!isCompressOnlyMode()) {
@@ -2169,10 +2178,19 @@ public:
         ThreadCachePool::instance().lockForFork();
         if (compression_inited_) compress_store_.lockForFork();
         BootstrapAlloc::instance().atforkPrepare();
+#ifdef SMASH_TEST_HOOKS
+        testForkHold();
+#endif
     }
+#ifdef SMASH_TEST_HOOKS
+    int testPageState(const void* p) const {
+        return compression_inited_ ? compressor_.testPageState(reinterpret_cast<uintptr_t>(p)) : -1;
+    }
+#endif
     void unlock() SMASH_NO_TS_ANALYSIS {
         BootstrapAlloc::instance().atforkParent();   // same as child: release
         if (compression_inited_) compress_store_.unlockForFork();
+        if (compression_inited_) compressor_.openForkGate();
         ThreadCachePool::instance().unlockForFork();
 #if defined(SMASH_USE_TSD)
         threadStateAtforkParent();

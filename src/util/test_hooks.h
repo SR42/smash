@@ -1,0 +1,93 @@
+// smash/src/util/test_hooks.h — fork / restore fault injection for
+// tests/fork_restore_race_test.cpp.
+//
+// The struct is plain shared state; the test reaches the library's instance
+// through the exported smash_test_hooks() (smash_heap.cpp), which exists only
+// in libsmash_testhooks (-DSMASH_TEST_HOOKS). The shipped libsmash compiles
+// none of the hook call sites.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+
+#ifdef SMASH_TEST_HOOKS
+#include <unistd.h>
+#endif
+
+struct SmashTestHooks {
+    // Restorer stall: a restore of page `stall_page` at site `stall_where`
+    // (kWhereFault: handleFault, kWherePrefetch: prefetchPage) parks at
+    // `stall_point` until `stall_release` (or the fork gate drains it, or
+    // 10 s pass). kPointRestored: page restored (accessible), blob still
+    // held; kPointReleased: blob released and compressed_[] cleared, state
+    // not yet ACTIVE.
+    std::atomic<uintptr_t> stall_page{0};
+    std::atomic<int> stall_where{0};
+    std::atomic<int> stall_point{0};
+    std::atomic<int> stall_reached{0};
+    std::atomic<int> stall_release{0};
+    std::atomic<int> stall_drained{0};    // stalls the fork gate let through
+    std::atomic<int> stall_timed_out{0};  // stalls that hit the 10 s cap
+    // Forker hold: the next SmashHeap::lock() (fork prepare, every allocator
+    // lock taken) sets fork_held and parks until a restore of `watch_page`
+    // has made it accessible (or 1 s), then 50 ms more, then lets fork() go.
+    std::atomic<int> fork_hold{0};
+    std::atomic<int> fork_held{0};
+    std::atomic<int> fork_hold_saw_restore{0};  // watch_restored when the hold let fork() go
+    // Restores of `watch_page` that made it accessible (handleFault /
+    // prefetchPage), counted right after restorePageContents succeeds.
+    std::atomic<uintptr_t> watch_page{0};
+    std::atomic<int> watch_restored{0};
+    // Set while the fork prepare waits for in-flight restores (fork gate).
+    std::atomic<int> gate_draining{0};
+};
+
+#ifdef SMASH_TEST_HOOKS
+namespace smash {
+inline SmashTestHooks& testHooks() {
+    static SmashTestHooks h;
+    return h;
+}
+enum : int { kWhereFault = 1, kWherePrefetch = 2 };
+enum : int { kPointRestored = 1, kPointReleased = 2 };
+
+inline void testNoteRestored(uintptr_t page) {
+    auto& h = testHooks();
+    if (h.watch_page.load(std::memory_order_relaxed) == page)
+        h.watch_restored.fetch_add(1, std::memory_order_seq_cst);
+}
+// Async-signal-safe (atomics + usleep): called from the fault handler.
+inline void testStall(int where, int point, uintptr_t page) {
+    auto& h = testHooks();
+    if (h.stall_page.load(std::memory_order_relaxed) != page ||
+        h.stall_where.load(std::memory_order_relaxed) != where ||
+        h.stall_point.load(std::memory_order_relaxed) != point)
+        return;
+    uintptr_t expect = page;
+    if (!h.stall_page.compare_exchange_strong(expect, 0)) return;  // one stall per arm
+    h.stall_reached.fetch_add(1, std::memory_order_seq_cst);
+    for (int i = 0;; ++i) {
+        if (h.stall_release.load(std::memory_order_seq_cst)) break;
+        if (h.gate_draining.load(std::memory_order_seq_cst)) {
+            h.stall_drained.fetch_add(1, std::memory_order_seq_cst);
+            break;
+        }
+        if (i >= 1000000) {  // 10 s cap
+            h.stall_timed_out.fetch_add(1, std::memory_order_seq_cst);
+            break;
+        }
+        usleep(10);
+    }
+}
+// End of SmashHeap::lock().
+inline void testForkHold() {
+    auto& h = testHooks();
+    if (!h.fork_hold.exchange(0)) return;
+    h.fork_held.store(1, std::memory_order_seq_cst);
+    for (int i = 0; i < 100000 && !h.watch_restored.load(std::memory_order_seq_cst); ++i)
+        usleep(10);  // 1 s cap
+    usleep(50000);
+    h.fork_hold_saw_restore.store(h.watch_restored.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+}
+}  // namespace smash
+#endif

@@ -28,6 +28,8 @@
 #include "../util/log_sink.h"     // append / snapshot sink conventions (%p, ownership)
 #include "safety.h"               // kill switch / watchdog / SLO controller
 #include "../util/cgroup_monitor.h" // SMASH_CGROUP: container memory-limit policy
+#include "../util/test_hooks.h"      // SMASH_TEST_HOOKS fork/restore fault injection
+#include "../util/fork_gate.h"       // fork() vs application-thread page transitions
 
 namespace smash {
 // Set true when a loaded profile says external pages were hot, so the mmap/
@@ -1953,6 +1955,47 @@ private:
     pthread_t coord_thread_{};
     static constexpr int kMaxHelpers = kMaxCompressorWorkers > 1 ? kMaxCompressorWorkers - 1 : 1;
     pthread_t helper_threads_[kMaxHelpers]{};
+
+    // fork() vs page transitions run on application threads (util/fork_gate.h):
+    // the fault handler (and the prefetch it drives), the futex-wait pin, the
+    // external-mapping detach and the shutdown drain enter it before taking a
+    // page lock. Compressor threads never wait at it (the in_tick_ handshake
+    // drains them, and one may fault while holding a page lock the uffd fork
+    // scan needs); they are told apart by pthread_t, not by the
+    // g_compressor_thread thread_local, which the macOS fault handler must
+    // not touch.
+    ForkGate fork_gate_;
+    bool isCompressorThread() const {
+        const pthread_t me = pthread_self();
+        if (coord_thread_ != pthread_t{} && pthread_equal(me, coord_thread_)) return true;
+        for (int i = 0; i < kMaxHelpers; ++i)
+            if (helper_threads_[i] != pthread_t{} && pthread_equal(me, helper_threads_[i])) return true;
+        return false;
+    }
+    int enterForkGate() { return fork_gate_.enter([this] { return isCompressorThread(); }); }
+    // Try: never wait; ok() is false while a fork is pending. For restores
+    // the coordinator runs that can be retried on a later tick (the
+    // kill-switch drain, makeInert; the futex-waiter scan's pin settle): no
+    // compressor thread ever waits at the gate, which is what lets
+    // pauseForFork wait for the tick without a cap.
+    struct Try {};
+    struct ForkGateScope {
+        CompressorThread* t;
+        int slot;
+        explicit ForkGateScope(CompressorThread* c) : t(c), slot(c->enterForkGate()) {}
+        ForkGateScope(CompressorThread* c, Try) : t(c), slot(c->fork_gate_.tryEnter()) {}
+        bool ok() const { return slot >= 0; }
+        ~ForkGateScope() { if (slot >= 0) t->fork_gate_.leave(slot); }
+        ForkGateScope(const ForkGateScope&) = delete;
+        ForkGateScope& operator=(const ForkGateScope&) = delete;
+    };
+public:
+    // SmashHeap::lock() (fork prepare): wait out every in-flight gated
+    // section, then keep new ones out until openForkGate() (SmashHeap::unlock,
+    // parent and child).
+    void closeForkGate() { fork_gate_.close(); }
+    void openForkGate() { fork_gate_.open(); }
+private:
     std::atomic<bool> running_{false};
 
     // Fork coordination. paused_ is set by the atfork prepare handler;
@@ -2009,6 +2052,12 @@ public:
     //   fail_resident (SMASH_TEST_FAIL_RESIDENT_MPROTECT=N): the next N
     //       makeResidentPageWritable mprotects "fail"
     static inline std::atomic<int64_t> s_test_fail_resident_{0};
+    // tests/fork_restore_race_test.cpp: PageState of the smash page holding
+    // `a` (-1: not a smash page).
+    int testPageState(uintptr_t a) const {
+        if (!vm_ || !states_ || !vm_->contains(a)) return -1;
+        return static_cast<int>(states_->get(vm_->pageIndex(a)));
+    }
 #endif
 #ifdef SMASH_TEST_HOOKS
     // Set by the test through the exported smash_test_set_gap_callback()
@@ -2103,15 +2152,28 @@ public:
         // release/acquire does NOT forbid the store-load reordering this
         // handshake relies on.
         paused_.store(true, std::memory_order_seq_cst);
-        // No external-page detach (munmap/madvise/mprotect interposer on
-        // another thread) may be mid-flight across fork: it holds per-page
-        // locks, and the child would inherit them locked.
-        ext_fork_pending_.store(true, std::memory_order_seq_cst);
-        while (ext_detach_inflight_.load(std::memory_order_seq_cst) != 0) sched_yield();
-        // Coordinator wakes on its 10 ms tick boundary. Give it a few of
-        // those (~50 ms total) to drain in_tick_ before we let fork proceed.
-        for (int i = 0; i < 50 && in_tick_.load(std::memory_order_seq_cst); ++i)
+        // External-page detaches (munmap/madvise/mprotect interposers) and
+        // every other application-thread page transition are kept out of the
+        // fork by the fork gate, which SmashHeap::lock() closes.
+        // Wait for an in-flight tick to finish: every compressor-thread page
+        // transition (including a restore of a page a compressor thread
+        // faulted on: libc reading heap memory, e.g. localtime's tz state or
+        // a setenv'd string) is then complete, and with paused_ set no new
+        // tick starts. Phases poll paused_ per page, so this is short. It was
+        // capped at 50 ms ("a stuck tick must not deadlock fork()"), but a
+        // tick still running after the cap could restore a page across
+        // fork() (the fork-restore race, via a compressor thread). No
+        // compressor thread waits for this forking thread: the fork gate
+        // never makes one wait (exempt, or tryEnter), and the prepare holds
+        // no smash lock yet. A wait past 1 s is reported once.
+        for (int i = 0; in_tick_.load(std::memory_order_seq_cst); ++i) {
+            if (i == 1000) {
+                static const char msg[] =
+                    "[smash WARN] fork: waiting for the compressor's tick to finish (>1 s)\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
             usleep(1000);
+        }
         uffdPrepareFork();
     }
 
@@ -2119,7 +2181,6 @@ public:
     void resumeAfterFork() {
         if (uffd_mode_) fork_unprotect_.store(true, std::memory_order_relaxed);
         fork_prepared_.store(false, std::memory_order_release);
-        ext_fork_pending_.store(false, std::memory_order_release);
         paused_.store(false, std::memory_order_release);
     }
 
@@ -2132,8 +2193,7 @@ public:
     void resetForFork() {
         fork_unprotect_.store(false, std::memory_order_relaxed);  // the child keeps them
         fork_prepared_.store(false, std::memory_order_release);
-        ext_fork_pending_.store(false, std::memory_order_release);
-        ext_detach_inflight_.store(0, std::memory_order_release);
+        fork_gate_.resetInChild();
         // Page locks held by parent threads that don't exist here (a fault
         // mid-restore): release them, or the child's first touch of that page
         // spins forever. Observed: Valkey BGSAVE child at 100% CPU in
@@ -4664,9 +4724,16 @@ private:
                 return 0;
             }
 
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(reinterpret_cast<uintptr_t>(adj_addr));
+            testStall(kWherePrefetch, kPointRestored, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
             // Release compressed blob (sharded by page index)
             releaseBlob(adj);
             compressed_[adj] = {};
+#ifdef SMASH_TEST_HOOKS
+            testStall(kWherePrefetch, kPointReleased, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
 
             // Restore to active
             pstats::onExit(adj, pstats::kPrefetch);
@@ -7509,6 +7576,8 @@ private:
             const PageState st0 = states_->get(i);
             if (st0 == PageState::ACTIVE || st0 == PageState::EMPTY) continue;
             if (paused_.load(std::memory_order_relaxed)) return left + 1;  // fork: finish later
+            ForkGateScope gate(this, Try{});  // restores below: not across a fork()
+            if (!gate.ok()) return left + 1;  // fork pending: finish later
             if (!locks_->tryLock(i)) { ++left; continue; }
             const PageState st = states_->get(i);
             void* page_addr = vm_->pageAddress(i);
@@ -9442,6 +9511,12 @@ public:
         if (!vm_ || !states_ || !locks_ || !engine_ || !store_) return;
         size_t committed = vm_->committedPages();
         for (size_t i = 0; i < committed; ++i) {
+            // Nothing to do for these (the locked re-check below would find
+            // the same); skip them without the fork gate's cost.
+            const PageState st0 = states_->get(i);
+            if (st0 == PageState::ACTIVE || st0 == PageState::EMPTY) continue;
+            // The exiting thread restores pages: not across a fork().
+            ForkGateScope gate(this);
             // tryLock to skip pages held by an in-flight tick we just
             // told to stop; the coordinator will exit and we'll re-walk
             // those after the join.
@@ -11107,12 +11182,22 @@ public:
     bool pinWaitPage(uintptr_t addr, size_t& idx_out) {
         if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
         const size_t i = vm_->pageIndex(addr);
+        // An application thread must get its pin (an unpinned futex wait on
+        // a reclaimed page fails with EFAULT): wait out a pending fork here;
+        // pinWaitIndex's own entry then nests.
+        ForkGateScope gate(this);
         if (!pinWaitIndex(i)) return false;
         idx_out = i;
         return true;
     }
     bool pinWaitIndex(size_t i) {
         if (!wait_pins_ || i >= vm_->totalPages()) return false;
+        // settlePinnedLocked restores the page: not across a fork(). The
+        // futex-waiter scan (coordinator) skips the page while a fork is
+        // pending and pins it on a later scan; pinWaitPage's caller already
+        // holds the gate, so this nests.
+        ForkGateScope gate(this, Try{});
+        if (!gate.ok()) return false;
         locks_->lock(i);
         // Saturates rather than wrapping (65535 waiters on one page): the
         // page stays pinned by the others, this caller holds no pin.
@@ -11327,6 +11412,16 @@ private:
 public:
 
     bool handleFault(uintptr_t addr) {
+        // fork() must not land inside a restore (util/fork_gate.h). A fault
+        // on a page this thread already holds locked (smash's own access)
+        // never waits: it cannot be inside a restore of that page, and the
+        // fork prepare's uffd scan could be waiting for that lock.
+        if (vm_->contains(addr) && locks_->heldByThisThread(vm_->pageIndex(addr)))
+            return handleFaultTimed(addr);
+        ForkGateScope gate(this);
+        return handleFaultTimed(addr);
+    }
+    bool handleFaultTimed(uintptr_t addr) {
         // Health accounting for the watchdog / SLO controller / kill-switch
         // status: relaxed counters, plus clock_gettime (async-signal-safe)
         // around the fault only when SMASH_WATCHDOG_P99_US asks for it.
@@ -11465,10 +11560,17 @@ public:
                 return true;
             }
 
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(reinterpret_cast<uintptr_t>(page_addr));
+            testStall(kWhereFault, kPointRestored, reinterpret_cast<uintptr_t>(page_addr));
+#endif
             // Release compressed blob (sharded store)
             releaseBlob(page_idx);
             compressed_[page_idx] = {};
             if (page_tier_) page_tier_[page_idx] = kTierNone;
+#ifdef SMASH_TEST_HOOKS
+            testStall(kWhereFault, kPointReleased, reinterpret_cast<uintptr_t>(page_addr));
+#endif
 
             if (pst_t0) [[unlikely]] {
                 pstats::onExit(page_idx, vm::faultWasWrite() == 0
@@ -11740,22 +11842,9 @@ public:
     // VmRegion's leaf track_lock_), so lock order matches handleFault.
     enum class ExtDetach : uint8_t { kUnmap, kPurge, kRestore };
 
-    // fork gate (see pauseForFork): detaches don't start while a fork is
-    // pending, and fork waits for in-flight ones.
-    std::atomic<int> ext_detach_inflight_{0};
-    std::atomic<bool> ext_fork_pending_{false};
-    struct DetachGate {
-        CompressorThread* t;
-        explicit DetachGate(CompressorThread* c) : t(c) {
-            for (;;) {
-                while (t->ext_fork_pending_.load(std::memory_order_seq_cst)) sched_yield();
-                t->ext_detach_inflight_.fetch_add(1, std::memory_order_seq_cst);
-                if (!t->ext_fork_pending_.load(std::memory_order_seq_cst)) break;
-                t->ext_detach_inflight_.fetch_sub(1, std::memory_order_seq_cst);
-            }
-        }
-        ~DetachGate() { t->ext_detach_inflight_.fetch_sub(1, std::memory_order_seq_cst); }
-    };
+    // Detaches hold per-page locks and change page state: the fork gate
+    // keeps fork() out of them (their nested handleFault passes it).
+    using DetachGate = ForkGateScope;
 
     // Pages leaving tracking whose range is registered with smash's uffd
     // (kRestore: mprotect / mremap / MAP_FIXED / mlock / sigaltstack /

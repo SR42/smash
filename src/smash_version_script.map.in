@@ -88,6 +88,9 @@
     smash_hint_cold;
     smash_hint_hot;
     smash_get_stats;
+    # libsmash_testhooks only (SMASH_TEST_HOOKS); a wildcard, so the shipped
+    # library (which defines none) links under --no-undefined-version.
+    smash_test_*;
 
     # alloc8 getcwd hooks (function pointers set by Smash constructor)
     xx_getcwd_prepare_hook;
