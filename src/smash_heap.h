@@ -1202,7 +1202,7 @@ private:
     bool compression_inited_ = false;
     std::atomic<bool> compression_started_{false};
     std::atomic<int> warmup_count_{0};
-    // Fork child only: set by resetForFork(), taken by a mallocSlow() at least
+    // Fork child only: set by resetForFork(), taken by an allocation at least
     // kForkRespawnDelayNs after the fork, which restarts the compressor
     // (respawnAfterFork()).
     std::atomic<bool> fork_respawn_pending_{false};
@@ -1259,9 +1259,18 @@ private:
     // (which allocate through this heap) are safe. A child that exits or
     // execs within kForkRespawnDelayNs, or never reaches mallocSlow() (Redis's
     // madvise probe child), never pays.
+    //
+    // Called from malloc() and mallocSlow(). The child's thread-cache hits
+    // would otherwise never get here (a BGSAVE child recycles the same small
+    // objects for its whole life), so resetForFork() also closes this
+    // thread's lean entry gate (g_fast_tc) until the restart.
     [[gnu::noinline, gnu::cold]] void respawnAfterFork() {
-        if (coarseNs() < fork_respawn_at_ns_.load(std::memory_order_relaxed)) return;
-        if (fork_respawn_pending_.exchange(false, std::memory_order_acq_rel)) startCompression();
+        if (!compression_started_.load(std::memory_order_acquire) &&
+            coarseNs() < fork_respawn_at_ns_.load(std::memory_order_relaxed))
+            return;  // too early, and no thread creation restarted it
+        if (!fork_respawn_pending_.exchange(false, std::memory_order_acq_rel)) return;
+        startCompression();  // no-op if threadInit already restarted it
+        if (ThreadCache* tc = currentThreadCache(); tc && leanEntriesAllowed()) g_fast_tc = tc;
     }
 
 public:
@@ -1285,7 +1294,7 @@ public:
     // parent:  resume normal ticks.
     // child:   reset thread bookkeeping and mark compression not-started so it
     //   respawns LAZILY, outside this handler: on the child's first thread
-    //   creation (threadInit) or on a slow-path allocation once the child is
+    //   creation (threadInit) or on an allocation once the child is
     //   kForkRespawnDelayNs old (respawnAfterFork), whichever comes first.
     //   Inherited PageState is left alone: COMPRESSED pages stay
     //   decompressible-on-fault because the compressed bytes live in
@@ -1322,12 +1331,15 @@ public:
         vm_region_.resetDecommitThreadForFork();
         compressor_.resetForFork();
         // Mark not-started. The compressor restarts outside this atfork
-        // handler: on the child's first thread creation (threadInit) or on a
-        // slow-path allocation once the child is 100 ms old
-        // (respawnAfterFork), whichever is first.
+        // handler: on the child's first thread creation (threadInit) or on an
+        // allocation once the child is 100 ms old (respawnAfterFork),
+        // whichever is first.
         compression_started_.store(false, std::memory_order_release);
         fork_respawn_at_ns_.store(coarseNs() + kForkRespawnDelayNs, std::memory_order_relaxed);
         fork_respawn_pending_.store(true, std::memory_order_release);
+        // Route this (the child's only) thread's allocations through
+        // malloc() until respawnAfterFork() reopens the lean entry gate.
+        g_fast_tc = nullptr;
     }
 
     // Stop the compressor threads at exit. Compressed pages stay compressed
@@ -1687,6 +1699,8 @@ public:
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
         const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
+        if (__builtin_expect(fork_respawn_pending_.load(std::memory_order_relaxed), 0))
+            respawnAfterFork();
         if (fullMallocPath() && size > 0 && size <= kMaxSmallSize) [[likely]] {
             uint8_t sc = sizeToClass(size);
             if (ThreadCache* tc = currentThreadCache()) [[likely]] {

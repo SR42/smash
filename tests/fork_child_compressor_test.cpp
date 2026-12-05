@@ -140,10 +140,12 @@ int child(bool make_thread) {
     while (nowSec() < deadline) {
         if (g_stats(&s) != 0) return 12;
         if (s.compressed_pages > 0) break;
-        // A live worker keeps allocating; the no-thread restart happens on a
-        // slow-path allocation (1 MiB: slow path in both modes) once the
-        // child is 100 ms old.
-        free(malloc(kChunk / 2));
+        // A live worker keeps allocating; the no-thread restart happens on an
+        // allocation once the child is 100 ms old. Recycle one small object,
+        // as a BGSAVE child does: a thread-cache hit every time, which must
+        // still restart the compressor (it once only reached mallocSlow()).
+        void* volatile small = malloc(64);
+        free(small);
         usleep(50 * 1000);
     }
     fprintf(stderr, "child: tasks=%d compressed_pages=%llu compressions=%llu\n", taskCount(),
