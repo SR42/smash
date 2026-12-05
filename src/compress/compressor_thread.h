@@ -8307,20 +8307,10 @@ private:
     // e.g. MariaDB sends SIGUSR2 to wake its signal thread during shutdown; if
     // a smash thread absorbs it, mysqld_main hangs forever in
     // wait_for_signal_thread_to_end(). Blocking here forces every async signal
-    // to a host thread. SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL are left unblocked:
-    // they are synchronous (thread-directed at the faulting instruction) and
-    // cannot be meaningfully rerouted; the fault handler must still see a
-    // genuine fault on this thread, and a real abort/FPE should still fire.
-    static void blockAsyncSignalsOnSelf() {
-        sigset_t set;
-        sigfillset(&set);
-        sigdelset(&set, SIGSEGV);
-        sigdelset(&set, SIGBUS);
-        sigdelset(&set, SIGABRT);
-        sigdelset(&set, SIGFPE);
-        sigdelset(&set, SIGILL);
-        pthread_sigmask(SIG_BLOCK, &set, nullptr);
-    }
+    // to a host thread. Synchronous signals (SEGV/BUS/ABRT/FPE/ILL, and
+    // SIGSYS/SIGTRAP -- a seccomp TRAP on a thread with SIGSYS blocked kills
+    // the process) stay unblocked: see util/thread_signals.h.
+    static void blockAsyncSignalsOnSelf() { blockAsyncSignalsOnSmashThread(); }
 
     // SMASH_COMPRESSOR_IDLE=1: compressor threads run SCHED_IDLE, so they
     // only use otherwise-idle CPU and never preempt the application (perf on
