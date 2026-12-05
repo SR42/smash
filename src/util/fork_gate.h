@@ -23,7 +23,10 @@
 // closed gate: the forking thread itself (its own atfork work), a thread
 // already inside the gate (a fault nested in a gated section: detach ->
 // handleFault, a fault inside a pin settle), and callers' exempt threads (the
-// compressor, which the in_tick_ handshake drains instead). Nesting is found
+// compressor: pauseForFork waits, without a cap, for the compressor's tick to
+// finish, so a compressor section is never split by fork(); compressor-run
+// sections that can be retried use tryEnter() and never wait here, which is
+// what keeps that uncapped wait deadlock-free). Nesting is found
 // by thread identity in the slot table, not a thread_local: TLS must not be
 // touched from the macOS fault handler (see vm/fault_handler.h).
 //
@@ -59,6 +62,17 @@ public:
         }
     }
     int enter() { return enter([] { return false; }); }
+    // Never waits: -1 if the gate is closed (and the caller is neither the
+    // forking thread nor already inside). For compressor threads, which must
+    // not wait at it (the fork prepare waits for their tick to finish).
+    int tryEnter() {
+        const uintptr_t me = self();
+        const int s = claim(me);
+        if (!closed_.load(std::memory_order_seq_cst)) return s;
+        if (closer_.load(std::memory_order_relaxed) == me || heldElsewhere(me, s)) return s;
+        slots_[s].owner.store(0, std::memory_order_seq_cst);
+        return -1;
+    }
     void leave(int s) { slots_[s].owner.store(0, std::memory_order_seq_cst); }
 
     // Forking thread, fork prepare: no section starts after this returns,

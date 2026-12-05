@@ -1973,19 +1973,19 @@ private:
         return false;
     }
     int enterForkGate() { return fork_gate_.enter([this] { return isCompressorThread(); }); }
-    // Strict: compressor threads wait too. For the two restores the
-    // coordinator runs outside the in_tick_ handshake's reach (pauseForFork
-    // stops waiting for a tick after 50 ms, so a coordinator preempted inside
-    // one page's restore could still be split by fork()): the kill-switch
-    // drain (makeInert) and the futex-waiter scan's pin settle. Both enter
-    // before taking the page lock, so waiting holds nothing the prepare needs.
-    struct Strict {};
+    // Try: never wait; ok() is false while a fork is pending. For restores
+    // the coordinator runs that can be retried on a later tick (the
+    // kill-switch drain, makeInert; the futex-waiter scan's pin settle): no
+    // compressor thread ever waits at the gate, which is what lets
+    // pauseForFork wait for the tick without a cap.
+    struct Try {};
     struct ForkGateScope {
         CompressorThread* t;
         int slot;
         explicit ForkGateScope(CompressorThread* c) : t(c), slot(c->enterForkGate()) {}
-        ForkGateScope(CompressorThread* c, Strict) : t(c), slot(c->fork_gate_.enter()) {}
-        ~ForkGateScope() { t->fork_gate_.leave(slot); }
+        ForkGateScope(CompressorThread* c, Try) : t(c), slot(c->fork_gate_.tryEnter()) {}
+        bool ok() const { return slot >= 0; }
+        ~ForkGateScope() { if (slot >= 0) t->fork_gate_.leave(slot); }
         ForkGateScope(const ForkGateScope&) = delete;
         ForkGateScope& operator=(const ForkGateScope&) = delete;
     };
@@ -2155,10 +2155,25 @@ public:
         // External-page detaches (munmap/madvise/mprotect interposers) and
         // every other application-thread page transition are kept out of the
         // fork by the fork gate, which SmashHeap::lock() closes.
-        // Coordinator wakes on its 10 ms tick boundary. Give it a few of
-        // those (~50 ms total) to drain in_tick_ before we let fork proceed.
-        for (int i = 0; i < 50 && in_tick_.load(std::memory_order_seq_cst); ++i)
+        // Wait for an in-flight tick to finish: every compressor-thread page
+        // transition (including a restore of a page a compressor thread
+        // faulted on: libc reading heap memory, e.g. localtime's tz state or
+        // a setenv'd string) is then complete, and with paused_ set no new
+        // tick starts. Phases poll paused_ per page, so this is short. It was
+        // capped at 50 ms ("a stuck tick must not deadlock fork()"), but a
+        // tick still running after the cap could restore a page across
+        // fork() (the fork-restore race, via a compressor thread). No
+        // compressor thread waits for this forking thread: the fork gate
+        // never makes one wait (exempt, or tryEnter), and the prepare holds
+        // no smash lock yet. A wait past 1 s is reported once.
+        for (int i = 0; in_tick_.load(std::memory_order_seq_cst); ++i) {
+            if (i == 1000) {
+                static const char msg[] =
+                    "[smash WARN] fork: waiting for the compressor's tick to finish (>1 s)\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
             usleep(1000);
+        }
         uffdPrepareFork();
     }
 
@@ -7561,7 +7576,8 @@ private:
             const PageState st0 = states_->get(i);
             if (st0 == PageState::ACTIVE || st0 == PageState::EMPTY) continue;
             if (paused_.load(std::memory_order_relaxed)) return left + 1;  // fork: finish later
-            ForkGateScope gate(this, Strict{});  // restores below: not across a fork()
+            ForkGateScope gate(this, Try{});  // restores below: not across a fork()
+            if (!gate.ok()) return left + 1;  // fork pending: finish later
             if (!locks_->tryLock(i)) { ++left; continue; }
             const PageState st = states_->get(i);
             void* page_addr = vm_->pageAddress(i);
@@ -11166,15 +11182,22 @@ public:
     bool pinWaitPage(uintptr_t addr, size_t& idx_out) {
         if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
         const size_t i = vm_->pageIndex(addr);
+        // An application thread must get its pin (an unpinned futex wait on
+        // a reclaimed page fails with EFAULT): wait out a pending fork here;
+        // pinWaitIndex's own entry then nests.
+        ForkGateScope gate(this);
         if (!pinWaitIndex(i)) return false;
         idx_out = i;
         return true;
     }
     bool pinWaitIndex(size_t i) {
         if (!wait_pins_ || i >= vm_->totalPages()) return false;
-        // settlePinnedLocked restores the page: not across a fork(). Strict:
-        // the futex-waiter scan runs this on the coordinator.
-        ForkGateScope gate(this, Strict{});
+        // settlePinnedLocked restores the page: not across a fork(). The
+        // futex-waiter scan (coordinator) skips the page while a fork is
+        // pending and pins it on a later scan; pinWaitPage's caller already
+        // holds the gate, so this nests.
+        ForkGateScope gate(this, Try{});
+        if (!gate.ok()) return false;
         locks_->lock(i);
         // Saturates rather than wrapping (65535 waiters on one page): the
         // page stays pinned by the others, this caller holds no pin.

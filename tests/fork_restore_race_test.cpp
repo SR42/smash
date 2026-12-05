@@ -54,6 +54,16 @@ namespace {
 using hooks_fn = SmashTestHooks* (*)();
 using state_fn = int (*)(const void*);
 using toggle_fn = int (*)();
+struct Status {  // mirrors SmashSafetyStatus (include/smash/smash.h)
+    int disabled, inert;
+    unsigned long long compressed_pages, reclaimed_pages, faults, decompress_faults,
+        decompress_failures, watchdog_trips;
+    unsigned cold_floor_ticks, slo_multiplier_x256;
+    unsigned long long fault_rate, fault_p99_us;
+    char reason[128];
+};
+using status_fn = int (*)(Status*);
+status_fn g_status;
 
 SmashTestHooks* H;
 state_fn g_state;
@@ -158,7 +168,15 @@ const char* resultName(int r) {
             d = g_disable();
             if (d != 0) usleep(10000);
         }
-        if (d != 0) rc = kRestorerFail;
+        if (d != 0) {
+            rc = kRestorerFail;
+            Status ss{};
+            if (g_status) g_status(&ss);
+            char l[200];
+            int n = snprintf(l, sizeof(l), "  child: smash_disable()=%d disabled=%d inert=%d compressed=%llu reason=%s\n",
+                             d, ss.disabled, ss.inert, ss.compressed_pages, ss.reason);
+            if (n > 0) (void)!write(2, l, static_cast<size_t>(n));
+        }
     }
     const uint64_t got = *reinterpret_cast<volatile uint64_t*>(p + g_off_w);
     size_t zero = 0, bad = 0;
@@ -196,6 +214,7 @@ int main(int argc, char** argv) {
     auto hk = reinterpret_cast<hooks_fn>(dlsym(RTLD_DEFAULT, "smash_test_hooks"));
     g_state = reinterpret_cast<state_fn>(dlsym(RTLD_DEFAULT, "smash_test_page_state"));
     g_disable = reinterpret_cast<toggle_fn>(dlsym(RTLD_DEFAULT, "smash_disable"));
+    g_status = reinterpret_cast<status_fn>(dlsym(RTLD_DEFAULT, "smash_safety_status"));
     if (!hk || !g_state || !g_disable) { fprintf(stderr, "FAIL: not running under libsmash_testhooks\n"); return 1; }
     H = hk();
 

@@ -189,6 +189,7 @@ On Apple silicon (arm64/arm64e) the hot per-thread fields therefore live in one 
 - Data pages never contain metadata (bitmap-based free tracking, pointer arrays in thread cache)
 - Fine-grained locking: per-slab spinlocks, per-page spinlocks. No global heap lock. 4 arenas reduce slab lock contention.
 - `PageLockTable::tryLock()` used for prefetch to avoid deadlock
+- Fork gate (`src/util/fork_gate.h`): any page transition an application thread runs (restore, pin settle, detach, drain) must be inside a `ForkGateScope`, entered BEFORE the page lock. `SmashHeap::lock()` closes it and waits for in-flight sections, so `fork()` never lands between "page accessible" and "ACTIVE published" (child would inherit an accessible page marked COMPRESSED → lost writes / zero page; `tests/fork_restore_race_test.cpp`). Compressor threads never wait at the gate (exempt, or `tryEnter` + retry next tick in `makeInert` / the waiter-scan pin); `pauseForFork` instead waits for their tick to finish, uncapped
 - Compressor startup: constructor at priority 201 (after alloc8 pthread hooks at 200) calls `xxthread_init()` twice on macOS, once on Linux, ensuring the compressor starts even for non-ObjC programs (e.g., Python) and single-threaded programs
 - Fault handler handles ACTIVE state (not just ACTIVE_MONITORING) to cover the race where Phase 3's batched mprotect overwrites a per-page PROT_RW restoration
 - ThreadCache `drain()`/`drainAll()` bucket pointers by `span->arena_id` before returning to correct arena's slab
