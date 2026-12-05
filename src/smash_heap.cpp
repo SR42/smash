@@ -1725,7 +1725,7 @@ smash::ThreadState* smash::threadStateSlow() {
         if ((ts = g_ts_free)) g_ts_free = ts->next_free;
     }
     if (!ts) {
-        void* mem = BootstrapAlloc::instance().allocate(sizeof(ThreadState), 64);
+        void* mem = BootstrapAlloc::instance().allocate(sizeof(ThreadState), 64, "thread_state");
         if (!mem) {                                // out of metadata: degrade, don't crash
             g_ts_fallbacks.fetch_add(1, std::memory_order_relaxed);
             return &g_tsd_fallback_state;

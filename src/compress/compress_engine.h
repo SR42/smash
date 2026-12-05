@@ -64,7 +64,7 @@ class CompressEngine {
 
     // Custom allocator routing to BootstrapAlloc (for zstd internal allocations)
     static void* bootstrapMalloc(void* /*opaque*/, size_t size) {
-        return BootstrapAlloc::instance().allocate(size, 16);
+        return BootstrapAlloc::instance().allocate(size, 16, "zstd_engine");
     }
     static void bootstrapFree(void* /*opaque*/, void* /*ptr*/) {
         // BootstrapAlloc never frees — this is intentional
@@ -78,7 +78,7 @@ public:
     void init() {
         // LZ4
         size_t state_size = static_cast<size_t>(LZ4_sizeofState());
-        lz4_state_ = BootstrapAlloc::instance().allocate(state_size, 16);
+        lz4_state_ = BootstrapAlloc::instance().allocate(state_size, 16, "engine_lz4_state");
 
         // Zstd (bootstrap-backed, no malloc)
         auto mem = customMem();
@@ -195,7 +195,7 @@ public:
         if (size_class >= kNumClasses) return false;
         if (dicts_[size_class].trained) return true;
 
-        void* dict_buf = BootstrapAlloc::instance().allocate(kDictCapacity, 16);
+        void* dict_buf = BootstrapAlloc::instance().allocate(kDictCapacity, 16, "dict");
         if (!dict_buf) return false;
 
         size_t dict_size = ZDICT_trainFromBuffer(
@@ -249,7 +249,7 @@ public:
         // bootstrap memory if the caller invokes setDictionary twice.
         if (dicts_[size_class].trained) return true;
 
-        void* dict_buf = BootstrapAlloc::instance().allocate(size, 16);
+        void* dict_buf = BootstrapAlloc::instance().allocate(size, 16, "dict");
         if (!dict_buf) return false;
         __builtin_memcpy(dict_buf, bytes, size);
 

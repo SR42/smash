@@ -160,8 +160,44 @@ static void testTrackHashLocality() {
     munmap(r, kN * kPageSize);
 }
 
+// The tracking directory is a radix tree with 2^16-page L2 tables: pages on
+// both sides of an L2 boundary, far apart in the address space, must track,
+// look up, untrack and re-track independently.
+static void testTrackDirBoundaries() {
+    VmRegion vm;
+    if (!vm.init(64 * kPageSize)) { CHECK(false, "init"); return; }
+    const size_t span = (size_t{3} << 16) * kPageSize;  // three L2 tables' worth
+    void* r = mmap(nullptr, span, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    CHECK(r != MAP_FAILED, "reserve");
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r);
+    // First page at or after an L2 boundary inside the reservation.
+    const uintptr_t l2_bytes = (uintptr_t{1} << 16) * kPageSize;
+    const uintptr_t edge = (base + l2_bytes - 1) & ~(l2_bytes - 1);
+    const uintptr_t pages[] = {edge - 2 * kPageSize, edge - kPageSize, edge, edge + kPageSize,
+                               edge + l2_bytes - kPageSize, edge + l2_bytes};
+    size_t idx[6];
+    for (int i = 0; i < 6; ++i) {
+        idx[i] = vm.trackExternalPage(pages[i]);
+        CHECK(idx[i] >= vm.contigPages(), "track boundary page %d", i);
+        CHECK(vm.trackExternalPage(pages[i]) == idx[i], "re-track returns the same index, page %d", i);
+    }
+    for (int i = 0; i < 6; ++i) {
+        CHECK(vm.pageIndex(pages[i]) == idx[i], "lookup boundary page %d", i);
+        CHECK(vm.pageAddress(idx[i]) == reinterpret_cast<void*>(pages[i]), "reverse map page %d", i);
+        for (int k = 0; k < i; ++k) CHECK(idx[k] != idx[i], "distinct indices %d/%d", k, i);
+    }
+    CHECK(!vm.contains(edge + 2 * kPageSize), "untracked neighbour is not contained");
+    CHECK(vm.untrackExternalPage(pages[2], true) == idx[2], "untrack returns the index");
+    CHECK(!vm.contains(pages[2]) && vm.contains(pages[1]) && vm.contains(pages[3]), "untrack is per page");
+    CHECK(vm.untrackExternalPage(pages[2], true) == 0, "second untrack is a no-op");
+    const size_t again = vm.trackExternalPage(pages[2]);
+    CHECK(again == idx[2], "recycled slot is reused (%zu vs %zu)", again, idx[2]);
+    munmap(r, span);
+}
+
 int main() {
     testTrackHashLocality();
+    testTrackDirBoundaries();
     testBasicAlloc();
     testContains();
     testReleaseAndReuse();

@@ -36,6 +36,9 @@ smash_add_test(test_slab test_slab.cpp)
 
 # VM region test (no LZ4 dependency)
 smash_add_test(test_vm_region test_vm_region.cpp)
+# Page-lock owner tokens across fork(), with a forced token collision
+# (SMASH_TEST_HOOKS is defined in the source; header-only, no libsmash).
+smash_add_test(test_page_lock_fork test_page_lock_fork.cpp)
 
 # Thread-exit alternate-stack release leaves no registered (dangling) stack
 smash_add_test(test_altstack_release test_altstack_release.cpp)

@@ -253,6 +253,13 @@ endif()
 # (step 128). A 1 KiB payload plus a small header (Redis's 1 KiB values are
 # 1030-byte sds strings) then rounds to 1088 instead of 1152 bytes. Global
 # definition: tests include the size-class headers directly.
+# Per-item accounting of smash's own metadata in the metrics file
+# (smash_debug_meta_bytes; needs SMASH_METRICS_RSS_PARTS=1). Diagnostics only.
+option(SMASH_DEBUG_STATS "Per-item metadata accounting (diagnostic build)" OFF)
+if(SMASH_DEBUG_STATS)
+  add_compile_definitions(SMASH_DEBUG_STATS=1)
+endif()
+
 option(SMASH_FINE_1K_CLASSES "16 size classes per doubling in 1-2 KiB" OFF)
 if(SMASH_FINE_1K_CLASSES)
   add_compile_definitions(SMASH_FINE_1K_CLASSES=1)

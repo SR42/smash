@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>  // pthread_mach_thread_np
+#endif
 
 namespace smash {
 
@@ -43,7 +46,7 @@ class PageStateTable {
 public:
     void init(size_t num_pages) {
         num_pages_ = num_pages;
-        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages);
+        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages, "pp_state");
     }
 
     PageState get(size_t page_idx) const {
@@ -94,71 +97,125 @@ private:
     }
 };
 
+// Owner token of the calling thread for PageLockTable: nonzero, unique among
+// live threads, and readable in a signal handler without allocating.
+//   Linux: a per-thread counter value in initial-exec TLS (a fixed offset
+//     from the thread pointer; no __tls_get_addr), assigned on first use.
+//   macOS: the thread's Mach port name (unique within the task while the
+//     thread lives). Apple's linker cannot give a DYLD_INSERT_LIBRARIES dylib
+//     initial-exec TLS (see vm/fault_handler.h), so no thread_local here.
+//     A fork child's thread gets a NEW port name, which may equal the token
+//     of a parent thread that held a lock at fork: see
+//     PageLockTable::releaseForeignForFork for why that is handled there.
+#ifdef SMASH_TEST_HOOKS
+// Tests: when nonzero, every thread's token (simulates a token collision).
+inline std::atomic<uint32_t> g_test_page_lock_token{0};
+#endif
+#if defined(__APPLE__)
+inline uint32_t pageLockToken() {
+#ifdef SMASH_TEST_HOOKS
+    if (const uint32_t o = g_test_page_lock_token.load(std::memory_order_relaxed)) return o;
+#endif
+    const uint32_t t = static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
+    return t ? t : 1u;
+}
+#else
+inline std::atomic<uint32_t> g_page_lock_next_token{0};
+inline __attribute__((tls_model("initial-exec"))) thread_local uint32_t t_page_lock_token = 0;
+inline uint32_t pageLockToken() {
+#ifdef SMASH_TEST_HOOKS
+    if (const uint32_t o = g_test_page_lock_token.load(std::memory_order_relaxed)) return o;
+#endif
+    uint32_t t = t_page_lock_token;
+    if (__builtin_expect(t == 0, 0)) {
+        do t = g_page_lock_next_token.fetch_add(1, std::memory_order_relaxed) + 1; while (t == 0);
+        t_page_lock_token = t;
+    }
+    return t;
+}
+#endif
+
 // Per-page spinlock table for compression synchronization.
-// Fine-grained: one atomic_flag per page, plus an owner-TID slot so the
-// fault handler can detect when the current thread already holds the
-// lock (and bail out instead of self-deadlocking on the spinlock).
-//
-// Portability: pthread_t is available on both Linux and macOS, compares
-// with pthread_equal. The owner slot is a plain (non-atomic) pthread_t —
-// only the lock owner reads/writes it, so no atomicity needed beyond the
-// release fence implied by atomic_flag.clear().
+// One 32-bit word per page: 0 = free, else the holder's pageLockToken(), so
+// the fault handler can detect when the current thread already holds the
+// lock (and bail out instead of self-deadlocking on the spinlock). This
+// replaced a 1-byte flag plus an 8-byte pthread_t owner per page (9 -> 4
+// bytes per page; the owner array alone was 0.6 MiB resident under Redis).
 class PageLockTable {
-    std::atomic_flag* locks_;
-    pthread_t* owners_;
+    std::atomic<uint32_t>* locks_;
     size_t num_pages_;
+    std::atomic<uint32_t> fork_token_{0};  // forking thread's token (noteForkPrepare)
 
 public:
     void init(size_t num_pages) {
         num_pages_ = num_pages;
-        // atomic_flag is 1 byte; bootstrap returns zeroed memory (= clear state)
-        locks_ = static_cast<std::atomic_flag*>(
+        // bootstrap returns zeroed memory (= all free)
+        locks_ = static_cast<std::atomic<uint32_t>*>(
             BootstrapAlloc::instance().allocateZeroed(
-                num_pages * sizeof(std::atomic_flag),
-                alignof(std::atomic_flag)));
-        owners_ = static_cast<pthread_t*>(
-            BootstrapAlloc::instance().allocateZeroed(
-                num_pages * sizeof(pthread_t),
-                alignof(pthread_t)));
+                num_pages * sizeof(std::atomic<uint32_t>),
+                alignof(std::atomic<uint32_t>), "pp_lock"));
     }
 
     void lock(size_t page_idx) {
-        while (locks_[page_idx].test_and_set(std::memory_order_acquire)) {
+        const uint32_t me = pageLockToken();
+        for (;;) {
+            uint32_t expected = 0;
+            if (locks_[page_idx].compare_exchange_weak(expected, me, std::memory_order_acquire,
+                                                       std::memory_order_relaxed))
+                return;
+            while (locks_[page_idx].load(std::memory_order_relaxed) != 0) {
 #if defined(__x86_64__)
-            __builtin_ia32_pause();
+                __builtin_ia32_pause();
 #elif defined(__aarch64__)
-            asm volatile("yield");
+                asm volatile("yield");
 #endif
+            }
         }
-        owners_[page_idx] = pthread_self();
     }
 
     // Non-blocking lock attempt. Returns true if lock was acquired.
     bool tryLock(size_t page_idx) {
-        if (locks_[page_idx].test_and_set(std::memory_order_acquire)) return false;
-        owners_[page_idx] = pthread_self();
-        return true;
+        if (locks_[page_idx].load(std::memory_order_relaxed) != 0) return false;
+        uint32_t expected = 0;
+        return locks_[page_idx].compare_exchange_strong(expected, pageLockToken(),
+                                                        std::memory_order_acquire,
+                                                        std::memory_order_relaxed);
     }
 
     void unlock(size_t page_idx) {
-        // Clear owner before releasing the flag — otherwise another thread
-        // can grab the lock, write a new owner, and then we'd clobber it.
-        owners_[page_idx] = pthread_t{};
-        locks_[page_idx].clear(std::memory_order_release);
+        locks_[page_idx].store(0, std::memory_order_release);
     }
 
+    // fork() prepare, on the forking thread: remember its token, the one its
+    // locks carry in the parent.
+    void noteForkPrepare() { fork_token_.store(pageLockToken(), std::memory_order_relaxed); }
+
     // fork() child only: release every lock in [lo, hi) not held by the
-    // calling (= only surviving) thread. A lock another parent thread held
+    // forking (= only surviving) thread. A lock another parent thread held
     // at the instant of fork (a fault handler mid-restore, an interposer
     // detaching an external page) has no owner left in the child and would
     // deadlock the child's first access to that page.
+    //
+    // "Held by the forking thread" is judged by the token it had in the
+    // PARENT (noteForkPrepare), not by its token now: on macOS the child's
+    // thread has a new Mach port name, which can equal the token of a parent
+    // thread that held a lock at fork. Comparing against the current token
+    // would then keep that foreign lock as "ours" (heldByThisThread true: the
+    // fault handler bails, the child crashes; lock() spins forever) and drop
+    // the forking thread's own. So: the forking thread's locks are re-owned
+    // under its current token, every other lock is cleared, and no word with
+    // a parent-thread token survives. On Linux the token is TLS and survives
+    // fork, so the re-own is a no-op. Without a prepare (fork_token_ 0) the
+    // current token is used, as before.
     void releaseForeignForFork(size_t lo, size_t hi) {
         if (hi > num_pages_) hi = num_pages_;
-        const pthread_t self = pthread_self();
+        const uint32_t self = pageLockToken();
+        uint32_t forker = fork_token_.load(std::memory_order_relaxed);
+        if (forker == 0) forker = self;
         for (size_t i = lo; i < hi; ++i) {
-            if (owners_[i] == pthread_t{} || pthread_equal(owners_[i], self)) continue;
-            owners_[i] = pthread_t{};
-            locks_[i].clear(std::memory_order_release);
+            const uint32_t v = locks_[i].load(std::memory_order_relaxed);
+            if (v == 0) continue;
+            locks_[i].store(v == forker ? self : 0, std::memory_order_release);
         }
     }
 
@@ -169,15 +226,7 @@ public:
     // call lock() again — that would self-deadlock on the non-recursive
     // spinlock. Returns true if THIS thread is the current lock owner.
     bool heldByThisThread(size_t page_idx) const {
-        // Read order: check the flag is set, then read owner. If flag is
-        // clear, no one holds the lock; owner read is racy but irrelevant.
-        // If flag is set and owner equals pthread_self(), it's us.
-        // (We assume pthread_t reads are atomic enough on the architectures
-        // we care about — pointer-sized on Linux glibc, opaque struct on
-        // some platforms but in practice 8-byte aligned. The test_and_set
-        // earlier means the lock holder already wrote owners_[page_idx];
-        // we're just reading the value back.)
-        return pthread_equal(owners_[page_idx], pthread_self()) != 0;
+        return locks_[page_idx].load(std::memory_order_relaxed) == pageLockToken();
     }
 };
 

@@ -422,11 +422,11 @@ private:
 
     void calibrate(CompressEngine* engine) {
         // Allocate test pages from BootstrapAlloc (48 KB permanent)
-        void* zeros_page = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-        void* random_page = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
+        void* zeros_page = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "calibration");
+        void* random_page = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "calibration");
         size_t max_comp = CompressEngine::maxCompressedSizeAny(kPageSize);
-        void* comp_buf = BootstrapAlloc::instance().allocate(max_comp, 16);
-        void* decomp_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
+        void* comp_buf = BootstrapAlloc::instance().allocate(max_comp, 16, "calibration");
+        void* decomp_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "calibration");
 
         if (!zeros_page || !random_page || !comp_buf || !decomp_buf) {
             useDefaults();

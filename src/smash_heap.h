@@ -744,7 +744,7 @@ class SmashHeap {
         cap += 64;
 #endif
         auto* t = static_cast<ImageTable*>(BootstrapAlloc::instance().allocate(
-            sizeof(ImageTable) + cap * sizeof(ImageRange), alignof(ImageTable)));
+            sizeof(ImageTable) + cap * sizeof(ImageRange), alignof(ImageTable), "image_table"));
         if (!t) return image_table_.load(std::memory_order_acquire);
         size_t n = 0;
 #if defined(__APPLE__)
@@ -1541,7 +1541,7 @@ public:
 
             if constexpr (kMeasureCohorts) {
                 cohort_pages_len_ = vm_region_.totalPages();
-                cohort_pages_ = bootstrapArray<CohortPage>(cohort_pages_len_);
+                cohort_pages_ = bootstrapArray<CohortPage>(cohort_pages_len_, "pp_cohort");
                 __builtin_memset(cohort_pages_, 0,
                                  cohort_pages_len_ * sizeof(CohortPage));
                 compressor_.setCohortData(cohort_pages_, cohort_pages_len_);

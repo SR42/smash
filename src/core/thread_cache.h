@@ -204,7 +204,7 @@ inline ThreadCache* newThreadCache() {
     if (tc) return tc;
 
     // Allocate from bootstrap
-    void* mem = BootstrapAlloc::instance().allocate(sizeof(ThreadCache), alignof(ThreadCache));
+    void* mem = BootstrapAlloc::instance().allocate(sizeof(ThreadCache), alignof(ThreadCache), "thread_cache");
     return new (mem) ThreadCache();
 }
 

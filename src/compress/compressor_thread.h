@@ -780,6 +780,7 @@ private:
         void* sc = vm::rawMmap(nullptr, scratch_len, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS);
         if (sc == MAP_FAILED) return fail("scratch mmap");
+        BootstrapAlloc::instance().noteForeign(sc, scratch_len, "uffd_scratch");
         struct uffdio_register sreg{};
         sreg.range.start = reinterpret_cast<uintptr_t>(sc);
         sreg.range.len = scratch_len;
@@ -811,7 +812,7 @@ private:
                 return fail("UFFDIO_MOVE self-test");
             }
         }
-        prot_none_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        prot_none_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_prot_none");
         vm::g_uffd_lo = reinterpret_cast<uintptr_t>(vm_->base());
         vm::g_uffd_hi = vm::g_uffd_lo + vm_->contigPages() * kPageSize;
         vm::g_uffd_fd = fd;
@@ -1472,6 +1473,18 @@ private:
         }
     }
     static constexpr size_t kBucketTableLen = kNumArenas * kTotalBucketsPerArena;
+    // Per-bucket values the coordinator's budget recompute publishes for all
+    // workers: the bucket's efficiency (bytes saved per µs ×256, persisted as
+    // a warm-start hint) and the budget decision (SizeClassStats::BudgetHint)
+    // phase 2 checks before locking a page. One shared table: copies in each
+    // worker's sc_stats array were written for every bucket with signal, so
+    // the arrays of all kMaxCompressorWorkers workers (created at start, most
+    // of them idle) were resident (2.1 MiB under Redis).
+    struct BucketPub {
+        Relaxed<uint16_t> efficiency_x256;
+        Relaxed<uint8_t> budget_decision_hint;
+    };
+    BucketPub* bucket_pub_ = nullptr;
 
     // Cohort measurement (kMeasureCohorts).  Points to SmashHeap's CohortPage
     // array — opaque here to avoid circular include.  Layout matches
@@ -1495,13 +1508,32 @@ private:
     // ── Fault handler slots ───────────────────────────────────────────────
     // Each slot has its own buffer and ZSTD DCtx to eliminate data races
     // between concurrent faulting threads and prefetch decompression.
+    //
+    // The DCtx is built in place on the slot's first use (slotDCtx), not at
+    // init: ZSTD_createDCtx writes fields across the ~95 KB context, which
+    // made every one of the 128 slots resident (measured 4.2 MB of bootstrap
+    // on macOS) although only as many slots as there are concurrent faults
+    // are ever used. dctx_mem is reserved (untouched, so not resident) at
+    // init, and ZSTD_initStaticDCtx neither allocates nor locks, so the lazy
+    // build is safe in the fault handler. The slot owner (acquireFaultSlot)
+    // is the only thread that touches dctx; the next owner sees it through
+    // the used flag's release/acquire.
     struct FaultSlot {
         void* buf = nullptr;
+        void* dctx_mem = nullptr;
         ZSTD_DCtx* dctx = nullptr;
         std::atomic<bool> used{false};
     };
     static constexpr int kFaultSlotCount = 128;  // Enough for many concurrent faults + prefetch
     FaultSlot fault_slots_[kFaultSlotCount]{};
+
+    // DCtx of a slot the caller owns (acquireFaultSlot), built on first use.
+    ZSTD_DCtx* slotDCtx(int slot) {
+        FaultSlot& fs = fault_slots_[slot];
+        if (!fs.dctx && fs.dctx_mem) [[unlikely]]
+            fs.dctx = ZSTD_initStaticDCtx(fs.dctx_mem, ZSTD_estimateDCtxSize());
+        return fs.dctx;
+    }
 
     int acquireFaultSlot() {
         for (int i = 0; i < kFaultSlotCount; ++i) {
@@ -1702,7 +1734,7 @@ private:
                 : static_cast<uint16_t>(cost_ema_x16[1]);
             out->cost_count_t0 = cost_count[0];
             out->cost_count_t1 = cost_count[1];
-            out->efficiency_x256 = efficiency_x256;
+            out->efficiency_x256 = 0;  // saveProfileFile fills it from bucket_pub_
 
             // v6: thrash rate and tier selection
             uint32_t cc = compress_count.load(std::memory_order_relaxed);
@@ -1739,11 +1771,8 @@ private:
             cost_ema_x16[1] = in.cost_ema_x16_t1;
             cost_count[0] = in.cost_count_t0 / 2;
             cost_count[1] = in.cost_count_t1 / 2;
-            // Carry budget efficiency across runs as a warm-start hint;
-            // recomputeMarginalEfficiency overwrites this once enough fresh
-            // data accumulates. Old v1 files store 0 here → treated as
-            // EXPLORE on first recompute, which matches cold-start.
-            efficiency_x256 = in.efficiency_x256;
+            // (in.efficiency_x256 goes to the shared bucket_pub_ table; see
+            // loadProfileFile.)
             // v6: load stable_cold and best_tier for profile-driven optimization
             profile_stable_cold = in.stable_cold;
             profile_best_tier_p1 = (in.best_tier == 255) ? 0
@@ -1767,9 +1796,6 @@ private:
         // are advisory counters consumed by the periodic recompute.
         std::atomic<uint64_t> bytes_saved_total{0};
         std::atomic<uint64_t> time_cost_total_us{0};
-        // efficiency = bytes_saved / time_cost_us, in fixed-point ×256.
-        // Recomputed once per N ticks by recomputeMarginalEfficiency.
-        uint16_t efficiency_x256 = 0;
         // Runtime budget decision: 0=EXPLORE (force-compress while count<8),
         // 1=COMPRESS, 2=SKIP. Distinct from `persist_hint` (legacy persisted
         // always-skip flag) so the two checks compose without aliasing.
@@ -1778,7 +1804,6 @@ private:
             kBudgetCompress = 1,
             kBudgetSkip     = 2,
         };
-        uint8_t budget_decision_hint = 0;  // == kBudgetExplore
 
         // v6 profile: thrash tracking for profile-driven cold detection
         std::atomic<uint32_t> compress_count{0};   // successful compressions
@@ -1912,11 +1937,11 @@ private:
 
     static void initWorkerState(CompressWorker& worker, size_t max_comp,
                                 ZSTD_customMem custom_mem) {
-        worker.page_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16);
-        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16);
+        worker.page_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "worker_bufs");
+        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
+        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
         worker.lz4_state = BootstrapAlloc::instance().allocate(
-            static_cast<size_t>(LZ4_sizeofState()), 16);
+            static_cast<size_t>(LZ4_sizeofState()), 16, "worker_lz4_state");
         worker.zstd_cctx = ZSTD_createCCtx_advanced(custom_mem);
     }
 
@@ -2143,6 +2168,9 @@ public:
     // the parent before fork()). Wait briefly for any in-flight tick to
     // finish. We cap the wait so a stuck tick can never deadlock fork().
     void pauseForFork() {
+        // Runs on the forking thread: record its page-lock token for the
+        // child's releaseForeignForFork (see there; macOS tokens change).
+        if (locks_) locks_->noteForkPrepare();
         // Idempotent per fork: on Linux alloc8's pthread_atfork prepare (which
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.
@@ -2706,10 +2734,15 @@ private:
             ~Flush() { acc.fetch_add(n, std::memory_order_relaxed); }
         } flush{p1_resident_acc_, resident};
         // Rebuild the migration pre-filter for [start, end): clear, then
-        // re-set from the live pages below (EMPTY pages stay clear).
+        // re-set from the live pages below (EMPTY pages stay clear). Store
+        // only into nonzero words: the range can cover the never-used part
+        // of the arena reservation (with SMASH_TRACK_EXTERNAL the external
+        // slots sit past it), and unconditional zero stores made the whole
+        // 640 KiB bitmap resident (0.5 MiB under jemalloc+smash).
         if (mig_bits_) {
             for (size_t w = (start + 63) / 64; w < end / 64; ++w)
-                mig_bits_[w].store(0, std::memory_order_relaxed);
+                if (mig_bits_[w].load(std::memory_order_relaxed))
+                    mig_bits_[w].store(0, std::memory_order_relaxed);
         }
         forEachLivePage(start, end, [&](size_t i) {
             if (fill_mark_) eagerTrack(i);
@@ -3024,7 +3057,7 @@ private:
                         size_t bidx_p = statsIndex(sp_p->arena_id, sc_p);
                         if (bidx_p < kBucketTableLen) {
                             auto& bs = workers_[worker_id].sc_stats[bidx_p];
-                            if (bs.budget_decision_hint == SizeClassStats::kBudgetSkip) {
+                            if (bucket_pub_[bidx_p].budget_decision_hint == SizeClassStats::kBudgetSkip) {
                                 return;
                             }
                             if (bs.persist_hint == 1) {
@@ -4301,7 +4334,7 @@ private:
         }
 
         size_t decomp_size = engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx,
+            slotDCtx(slot),
             old_data, worker.page_buf,
             old_comp_size, kPageSize,
             old_algo, sc);
@@ -4434,8 +4467,8 @@ private:
             if (!dt.allocated) {
                 size_t buf_size = static_cast<size_t>(target_samples) * kPageSize;
                 dt.sample_data = static_cast<char*>(
-                    BootstrapAlloc::instance().allocate(buf_size, kPageSize));
-                dt.sample_sizes = bootstrapArray<size_t>(target_samples);
+                    BootstrapAlloc::instance().allocate(buf_size, kPageSize, "dict_samples"));
+                dt.sample_sizes = bootstrapArray<size_t>(target_samples, "dict_samples");
                 if (!dt.sample_data || !dt.sample_sizes) {
                     dt.trained = true;  // Prevent retries
                     return;
@@ -4605,13 +4638,13 @@ private:
         if (const char* e = std::getenv("SMASH_PREFETCH_SPECULATE")) pf_speculate_ = std::atoi(e) != 0;
         pf_probe_ctr_.store(1, std::memory_order_relaxed);
         if (pf_mode_ == PrefetchMode::kAdaptive && pf_speculate_ && !pf_adj_) {
-            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
-            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "prefetch_adj");
+            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "prefetch_adj");
         }
         for (auto& st : pf_streams_) st = PfStream{};
         pf_clock_ = 0;
         if (pf_mode_ != PrefetchMode::kOff && !pf_mark_)
-            pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_pf_mark");
     }
 
     const char* prefetchModeName() const {
@@ -4710,7 +4743,7 @@ private:
             }
 
             if (engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[adj].data, fault_slots_[slot].buf,
                     compressed_[adj].compressedSize(), kPageSize,
                     algo, sc) != kPageSize) [[unlikely]]
@@ -4914,7 +4947,7 @@ private:
         // handleFault and waits for this page's lock.
         CompressAlgo algo = compressed_[i].algorithm();
         uint8_t sc = lookupSizeClass(i);
-        engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
+        engine_->decompressWithDCtx(slotDCtx(slot), compressed_[i].data,
                                     fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                     kPageSize, algo, sc);
         if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
@@ -4999,7 +5032,7 @@ private:
             }
             used = k + 1;
             uffd_move_ok_.fetch_add(1, std::memory_order_relaxed);
-            engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
+            engine_->decompressWithDCtx(slotDCtx(slot), compressed_[i].data,
                                         fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                         kPageSize, compressed_[i].algorithm(), lookupSizeClass(i));
             if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
@@ -5311,7 +5344,7 @@ private:
                 CompressAlgo algo = compressed_[i].algorithm();
                 uint8_t sc = lookupSizeClass(i);
                 engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize,
                     algo, sc);
@@ -5521,10 +5554,10 @@ private:
                 uffdLog("[smash] smash-idled refused this process (not its launcher's descendant); no read tracking\n");
             return;
         }
-        if (np > idled_npages_ || !idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np);
-        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch);
-        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch);
-        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (np > idled_npages_ || !idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np, "idled");
+        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch, "idled");
+        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch, "idled");
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_idle_armed");
         if (!idle_hit_ || !idled_buf_ || !idled_out_ || !idle_armed_) { close(fd); idled_fd_ = -1; return; }
         idled_npages_ = np;
         idled_pid_ = getpid();
@@ -5629,7 +5662,7 @@ private:
         // transparent huge page is armed by its tail PFN, which the bitmap
         // ignores, and always reads as accessed (never read-cold).
         kpageflags_fd_ = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
-        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_idle_armed");
         if (!idle_armed_) { close(page_idle_fd_); page_idle_fd_ = -1; return false; }
         idle_read_ok_ = 1;
         return true;
@@ -6146,7 +6179,7 @@ private:
             if (states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[k].data, fault_slots_[slot].buf,
                 compressed_[k].compressedSize(), kPageSize,
                 compressed_[k].algorithm(), lookupSizeClass(k));
@@ -6224,7 +6257,7 @@ private:
             if (k == page_idx || states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             if (engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[k].data, fault_slots_[slot].buf,
                     compressed_[k].compressedSize(), kPageSize,
                     compressed_[k].algorithm(), lookupSizeClass(k)) != kPageSize) [[unlikely]]
@@ -6763,10 +6796,15 @@ private:
         // kTotalBucketsPerArena = 128 * 44 = 5632 entries × 32 B = 176 KB
         // — too big for stack. Use a static-thread-local heap-bootstrapped
         // buffer since this only runs on the coordinator thread.
+        // Only buckets with any signal get an entry (n_aggs of them): an
+        // entry per bucket wrote the whole 240 KB table every recompute. A
+        // bucket with no entry has count 0, efficiency 0 and hint EXPLORE —
+        // counts never fall back to 0 — so leaving it out changes nothing.
         static BucketAgg* aggs = nullptr;
         if (!aggs) {
-            aggs = bootstrapArray<BucketAgg>(total);
+            aggs = bootstrapArray<BucketAgg>(total, "bucket_agg");
         }
+        size_t n_aggs = 0;
 
         for (size_t i = 0; i < total; ++i) {
             uint32_t cnt = 0;
@@ -6777,48 +6815,37 @@ private:
                 bs += s.bytes_saved_total.load(std::memory_order_relaxed);
                 tc += s.time_cost_total_us.load(std::memory_order_relaxed);
             }
+            if (cnt == 0 && bs == 0 && tc == 0) continue;
             uint32_t eff_x256 = 0;
             // Treat zero time_cost as "no signal" — let exploration keep going.
             if (tc > 0) {
                 uint64_t e = (bs * 256ULL) / tc;
                 eff_x256 = (e > 0xFFFFu) ? 0xFFFFu : static_cast<uint32_t>(e);
             }
-            aggs[i] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
+            aggs[n_aggs++] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
         }
 
-        // Publish efficiency_x256 to every worker's view of each bucket so
-        // saveProfileFile can persist a sane warm-start hint.
-        //
-        // Store only on change. sc_stats is lazily backed; an untouched
-        // bucket reads as zeros from the shared zero page and costs no RSS,
-        // but an unconditional store here (and in setHint) every
-        // kBudgetRecomputeEveryTicks made every worker's whole array
-        // resident (~7 MB), undoing the lazy backing. Unused buckets have
-        // efficiency 0 and hint kBudgetExplore (0), so they are never
-        // written.
-        for (size_t i = 0; i < total; ++i) {
-            const auto eff = static_cast<uint16_t>(aggs[i].efficiency_x256);
-            for (int w = 0; w < kMaxCompressorWorkers; ++w) {
-                auto& s = workers_[w].sc_stats[i];
-                if (s.efficiency_x256 != eff) s.efficiency_x256 = eff;
-            }
+        // Publish efficiency (persisted by saveProfileFile as a warm-start
+        // hint) to the shared per-bucket table; store only on change.
+        for (size_t k = 0; k < n_aggs; ++k) {
+            const auto eff = static_cast<uint16_t>(aggs[k].efficiency_x256);
+            auto& p = bucket_pub_[aggs[k].bidx];
+            if (p.efficiency_x256.load() != eff) p.efficiency_x256 = eff;
         }
 
         // Default decision when budget knob is unset: COMPRESS for every
         // bucket past exploration. Keeps behavior unchanged from legacy.
         auto setHint = [&](size_t i, uint8_t hint) {
-            for (int w = 0; w < kMaxCompressorWorkers; ++w) {
-                auto& s = workers_[w].sc_stats[i];
-                if (s.budget_decision_hint != hint) s.budget_decision_hint = hint;
-            }
+            auto& p = bucket_pub_[i];
+            if (p.budget_decision_hint.load() != hint) p.budget_decision_hint = hint;
         };
 
         if (budget_pct < 0 || budget_pct >= 100) {
-            for (size_t i = 0; i < total; ++i) {
-                uint8_t hint = (aggs[i].count < 8)
+            for (size_t k = 0; k < n_aggs; ++k) {
+                uint8_t hint = (aggs[k].count < 8)
                     ? SizeClassStats::kBudgetExplore
                     : SizeClassStats::kBudgetCompress;
-                setHint(i, hint);
+                setHint(aggs[k].bidx, hint);
             }
             return;
         }
@@ -6839,7 +6866,7 @@ private:
         // count >= 8 subset participates, so we expect << 1k entries.
         // Re-purpose `aggs` as the sort buffer by partitioning in-place.
         size_t n_rank = 0;
-        for (size_t i = 0; i < total; ++i) {
+        for (size_t i = 0; i < n_aggs; ++i) {
             if (aggs[i].count >= 8) {
                 if (n_rank != i) std::swap(aggs[n_rank], aggs[i]);
                 ++n_rank;
@@ -6879,7 +6906,7 @@ private:
             for (size_t i = 0; i < total; ++i) {
                 size_t bucket_in_arena = i % kTotalBucketsPerArena;
                 if (bucket_in_arena < kNumClasses) continue;  // slab bucket
-                uint8_t hint = workers_[0].sc_stats[i].budget_decision_hint;
+                uint8_t hint = bucket_pub_[i].budget_decision_hint;
                 if (workers_[0].sc_stats[i].count >= 8) ++n_rank_lg;
                 if (hint == SizeClassStats::kBudgetCompress) ++n_compress_lg;
                 else if (hint == SizeClassStats::kBudgetSkip) ++n_skip_lg;
@@ -7042,7 +7069,7 @@ private:
         // one-shot, bounded by map_size/16MB entries, e.g. 64 for a 1 GiB cap).
         size_t meta_bytes = SpillStore::metadataBytesFor(map_size);
         void* meta = BootstrapAlloc::instance().allocate(
-            meta_bytes, alignof(SpillStore::Region));
+            meta_bytes, alignof(SpillStore::Region), "spill_meta");
         if (!meta) {
             munmap(map, map_size);
             close(fd);
@@ -7550,7 +7577,7 @@ private:
 #endif
         }
         const size_t got = engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx, compressed_[i].data, fault_slots_[slot].buf,
+            slotDCtx(slot), compressed_[i].data, fault_slots_[slot].buf,
             compressed_[i].compressedSize(), kPageSize, algo, sc);
         if (got != kPageSize) h_decomp_fail_.fetch_add(1, std::memory_order_relaxed);
         bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
@@ -8213,7 +8240,7 @@ private:
         while (helpers_created_ < n_needed - 1) {
             int helper_id = helpers_created_;
             auto* ha = static_cast<HelperArg*>(
-                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg)));
+                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg), "helper_arg"));
             ha->self = this;
             ha->id = helper_id;
             // EAGAIN under thread exhaustion: stop scaling up rather than
@@ -8503,30 +8530,30 @@ public:
         for (auto& w : workers_)
             if (!w.sc_stats)
                 w.sc_stats = bootstrapArray<SizeClassStats>(
-                    static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena);
+                    static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena, "sc_stats");
 
         size_t max_pages = vm->totalPages();
-        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
-        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages, "pp_compressed");
+        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages, "pp_accessed");
+        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_cold_count");
+        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_restore_mark");
         if (const char* e = std::getenv("SMASH_READ_CHECK")) read_check_ = std::atoi(e) != 0;
         if (const char* e = std::getenv("SMASH_READ_CHECK_TICKS")) {
             const int v = std::atoi(e);
             read_check_ticks_ = static_cast<uint32_t>(v < 1 ? 1 : v > 60 ? 60 : v);
         }
         if (read_check_) {
-            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-            arm_cc_ = bootstrapArray<uint8_t>(max_pages);
+            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_read_armed");
+            arm_cc_ = bootstrapArray<uint8_t>(max_pages, "pp_arm_cc");
         }
         if (const char* e = std::getenv("SMASH_MIGRATE_PROBE_PCT")) {
             const int v = std::atoi(e);
             probe_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
         }
         if (probe_pct_) {
-            probe_level_ = bootstrapArray<uint8_t>(max_pages);
-            probe_skip_ = bootstrapArray<uint8_t>(max_pages);
-            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            probe_level_ = bootstrapArray<uint8_t>(max_pages, "pp_probe_level");
+            probe_skip_ = bootstrapArray<uint8_t>(max_pages, "pp_probe_skip");
+            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_probed");
         }
 #ifdef SMASH_TEST_HOOKS
         if (const char* e = std::getenv("SMASH_TEST_RESTORE_GAP_US"))
@@ -8549,25 +8576,25 @@ public:
             const long mb = r ? std::atol(r) : 64;
             adaptive_ref_pages_ = static_cast<size_t>(mb > 0 ? mb : 64) * 1024 * 1024 / kPageSize;
         }
-        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64);
-        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
+        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
+        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
+        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_compress_fail_count");
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
         // directly here — ROIConfig::init() runs later in this function, so the
         // singleton flag isn't set yet at allocation time.
         if (const char* sr = std::getenv("SMASH_SOFTDIRTY_ROI"); sr && std::atoi(sr) != 0) {
-            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_write_clean_streak");
         }
         if (isDeferredReclaimMode())
-            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages);
+            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages, "pp_shadow_tick");
         observe_ = isObserveMode();
         if (observe_) {
-            obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages);
-            obs_blob_ = bootstrapArray<uint16_t>(max_pages);
-            obs_hash_ = bootstrapArray<uint32_t>(max_pages);
-            obs_tick_ = bootstrapArray<uint32_t>(max_pages);
+            obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages, "pp_obs_stage");
+            obs_blob_ = bootstrapArray<uint16_t>(max_pages, "pp_obs_blob");
+            obs_hash_ = bootstrapArray<uint32_t>(max_pages, "pp_obs_hash");
+            obs_tick_ = bootstrapArray<uint32_t>(max_pages, "pp_obs_tick");
             cfg_observe_report_ = bootstrapEnv("SMASH_OBSERVE_REPORT");
             if (logsink::refuseShared("SMASH_OBSERVE_REPORT", cfg_observe_report_))
                 cfg_observe_report_ = nullptr;
@@ -8582,36 +8609,38 @@ public:
             const int v = std::atoi(e);
             cfg_eager_tail_ticks_ = static_cast<uint32_t>(v < 0 ? 0 : v > 60 ? 60 : v);
         }
-        if (cfg_eager_fill_) fill_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        if (cfg_eager_fill_) fill_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_fill_mark");
         if (const char* e = std::getenv("SMASH_PEAK_GUARD")) cfg_peak_guard_ = std::atoi(e) != 0;
-        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_page_tier");
         // Always allocate; sweeper short-circuits on the env knob anyway,
         // and unconditional init keeps pointer-null checks out of fault path.
-        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages);  // futex-wait pins
-        ext_wp_ = bootstrapArray<uint8_t>(max_pages);  // demand-zero; external pages only
+        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages, "pp_deferred_pending");
+        wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages, "pp_wait_pins");  // futex-wait pins
+        ext_wp_ = bootstrapArray<uint8_t>(max_pages, "pp_ext_wp");  // demand-zero; external pages only
         if (const char* e = std::getenv("SMASH_EXT_UFFD")) cfg_ext_uffd_ = e[0] != '0';
-        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages);
+        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages, "pp_deferred_queue_tick");
 
         // Per-bucket recompression EMA table (kNumArenas × kNumClasses entries).
-        bucket_rc_ema_x256_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen);
-        bucket_rc_count_    = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
-        bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
-        bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
-        comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        bucket_rc_ema_x256_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_rc");
+        bucket_rc_count_    = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "bucket_rc");
+        bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
+        bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
+        comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_comp_age");
+        bucket_pub_ = bootstrapArray<BucketPub>(kBucketTableLen, "bucket_pub");
 
         // Chunk bitmap
         num_chunks_ = (max_pages + kChunkSize - 1) / kChunkSize;
-        live_chunks_ = bootstrapArray<uint64_t>(num_chunks_);
+        live_chunks_ = bootstrapArray<uint64_t>(num_chunks_, "live_chunks");
 
         // Pre-allocate per-worker state
         size_t max_comp = CompressEngine::maxCompressedSizeAny(kPageSize);
+        // opaque = the SMASH_DEBUG_STATS item name of the context.
         ZSTD_customMem custom_mem = {
-            [](void*, size_t sz) -> void* {
-                return BootstrapAlloc::instance().allocate(sz, 16);
+            [](void* what, size_t sz) -> void* {
+                return BootstrapAlloc::instance().allocate(sz, 16, static_cast<const char*>(what));
             },
             [](void*, void*) {},
-            nullptr
+            const_cast<char*>("zstd_cctx_worker")
         };
 
         // Pre-allocate state for the initial worker count only. Additional
@@ -8625,8 +8654,9 @@ public:
 
         // Pre-allocate fault handler slots with per-slot DCtx
         for (int i = 0; i < kFaultSlotCount; ++i) {
-            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(custom_mem);
+            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "fault_slot_buf");
+            fault_slots_[i].dctx_mem = BootstrapAlloc::instance().allocate(
+                ZSTD_estimateDCtxSize(), 64, "zstd_dctx_fault_slot");
         }
 
         // Force-initialize all function-local statics that call getenv()
@@ -8761,6 +8791,10 @@ public:
                 workers_[w].sc_stats[i].deserialize(rec);
                 workers_[w].sc_stats[i].persist_hint = rec.decision_hint;
             }
+            // Carry budget efficiency across runs as a warm-start hint;
+            // recomputeMarginalEfficiency overwrites it once the bucket has
+            // fresh signal. Old v1 files store 0 here (= cold start).
+            if (bucket_pub_ && i < kBucketTableLen) bucket_pub_[i].efficiency_x256 = rec.efficiency_x256;
         }
 
         // Optional dictionary section. Each record is
@@ -8802,7 +8836,7 @@ public:
 
         // Build THIS process's per-bucket records in memory first (aggregate
         // across workers: highest sample count wins per bucket).
-        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total);
+        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total, "profile_persist");
         for (size_t i = 0; i < total; ++i) {
             int best = 0;
             for (int w = 1; w < kMaxCompressorWorkers; ++w) {
@@ -8810,6 +8844,7 @@ public:
                     workers_[best].sc_stats[i].count) best = w;
             }
             workers_[best].sc_stats[i].serialize(&mine[i]);
+            mine[i].efficiency_x256 = bucket_pub_ ? bucket_pub_[i].efficiency_x256.load() : 0;
         }
         uint32_t my_flags = 0;
         if (external_pages_hot_.load(std::memory_order_relaxed))
@@ -9216,7 +9251,7 @@ public:
         int created = 0;
         for (int i = 0; i < kMaxHelpers; ++i) {
             auto* ha = static_cast<HelperArg*>(
-                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg)));
+                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg), "helper_arg"));
             ha->self = this;
             ha->id = i;
             // Under thread/memory exhaustion pthread_create returns EAGAIN.
@@ -9548,7 +9583,7 @@ public:
 #endif
                 }
                 engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize, algo, sc);
                 bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
@@ -10407,7 +10442,7 @@ public:
     bool cfg_metrics_rss_parts_ = false;
     uint64_t metrics_last_ns_ = 0;
     char* metrics_buf_ = nullptr;             // BootstrapAlloc, kMetricsBufSize
-    static constexpr size_t kMetricsBufSize = 16384;
+    static constexpr size_t kMetricsBufSize = SMASH_DEBUG_STATS ? 262144 : 16384;
     static inline CompressorThread* s_report_instance_ = nullptr;
     static inline bool s_report_registered_ = false;
 
@@ -10432,7 +10467,7 @@ public:
         }
         if (cfg_metrics_path_ && !metrics_buf_)
             metrics_buf_ = static_cast<char*>(
-                BootstrapAlloc::instance().allocate(kMetricsBufSize, 64));
+                BootstrapAlloc::instance().allocate(kMetricsBufSize, 64, "metrics_buf"));
         if (rstats::g.start_ns.load(std::memory_order_relaxed) == 0)
             rstats::g.start_ns.store(rstats::monoNs(), std::memory_order_relaxed);
         const char* prof = std::getenv("SMASH_PROFILE");
@@ -10792,6 +10827,24 @@ public:
             metric("smash_rss_parts_scans_total", "counter", "RSS-by-owner scans run.");
             put("smash_rss_parts_scans_total %llu\n",
                 (unsigned long long)rss_scans_total_.load(std::memory_order_relaxed));
+#if SMASH_DEBUG_STATS
+            metric("smash_debug_meta_bytes", "gauge",
+                   "SMASH_DEBUG_STATS build: smash metadata per item (stat=count is a count).");
+            BootstrapAlloc::instance().forEachMetaStat(
+                [&](const char* item, const char* where, const char* stat, size_t v) {
+                    put("smash_debug_meta_bytes{item=\"%s\",where=\"%s\",stat=\"%s\"} %zu\n",
+                        item, where, stat, v);
+                });
+            put("smash_debug_meta_bytes{item=\"sizeof_span\",where=\"type\",stat=\"bytes\"} %zu\n", sizeof(Span));
+            put("smash_debug_meta_bytes{item=\"sizeof_compressed_page_info\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(CompressedPageInfo));
+            put("smash_debug_meta_bytes{item=\"sizeof_size_class_stats\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(SizeClassStats));
+            put("smash_debug_meta_bytes{item=\"vm_total_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? (size_t)vm_->totalPages() : (size_t)0);
+            put("smash_debug_meta_bytes{item=\"vm_committed_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? (size_t)vm_->committedPages() : (size_t)0);
+#endif
         }
 
         metric("smash_compressions_total", "counter", "Pages compressed and kept.");
@@ -11294,8 +11347,8 @@ public:
         // so a waiter is still seen before its page can turn cold.
         if (scan_skip_ > 0) { --scan_skip_; return; }
         if (!scan_pins_) {
-            scan_pins_ = bootstrapArray<size_t>(kScanPinMax);
-            scan_new_ = bootstrapArray<size_t>(kScanPinMax);
+            scan_pins_ = bootstrapArray<size_t>(kScanPinMax, "futex_scan_pins");
+            scan_new_ = bootstrapArray<size_t>(kScanPinMax, "futex_scan_pins");
         }
         const uint64_t t0 = pstats::monoNs();
         const int dfd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/task",
@@ -11497,7 +11550,7 @@ public:
             // amortized time per compressed page.
             auto dec_t0 = std::chrono::steady_clock::now();
             const size_t dec_got = engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[page_idx].data, fault_slots_[slot].buf,
                 compressed_[page_idx].compressedSize(), kPageSize,
                 algo, sc);
