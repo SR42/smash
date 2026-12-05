@@ -1155,6 +1155,66 @@ foreach(_rr_mode fault drain prefetch)
   endforeach()
 endforeach()
 
+# Restore ordering (issue #157): a store from another thread that lands
+# right after smash makes a page accessible again must survive. libsmash_
+# testhooks calls the test's smash_test_gap_callback(page) at each such point
+# and sleeps SMASH_TEST_RESTORE_GAP_US; the victim thread stores a marker in
+# that window. smash_restore_order_test(<name> <mode> <env...>)
+add_executable(restore_order_test restore_order_test.cpp)
+set_target_properties(restore_order_test PROPERTIES CXX_STANDARD 20 ENABLE_EXPORTS ON)
+target_link_libraries(restore_order_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+function(smash_restore_order_test name mode)
+  if(APPLE)
+    set(_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  else()
+    set(_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  endif()
+  add_test(NAME ${name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_pre}
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TEST_RESTORE_GAP_US=5000" ${ARGN}
+      $<TARGET_FILE:restore_order_test> ${mode})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+endfunction()
+foreach(_ro_lo 0 1)
+  if(_ro_lo)
+    set(_ro_sfx _large_only)
+  else()
+    set(_ro_sfx "")
+  endif()
+  # compressPage, non-deferred mode: a ratio reject hands the page back.
+  smash_restore_order_test(test_restore_order_reject${_ro_sfx} reject
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0")
+  # compressPage, non-deferred mode: PROT_NONE fails (VMA cap), page handed back.
+  smash_restore_order_test(test_restore_order_protnone${_ro_sfx} protnone
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_P2_CHUNK=0" "SMASH_TEST_FAIL_PROTNONE=1")
+  # compressPage, non-deferred mode: the blob store is full, page handed back.
+  smash_restore_order_test(test_restore_order_storefail${_ro_sfx} storefail
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_TEST_FAIL_STORE=1")
+  # makeResidentPageWritable: its mprotect fails (first 40 calls); the page
+  # must keep its data (the old remapPages fallback zeroed it).
+  smash_restore_order_test(test_restore_order_resident${_ro_sfx} resident
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_TEST_FAIL_RESIDENT_MPROTECT=40")
+  # The default restorers (decompress fault, kill-switch drain, adaptive
+  # prefetch): the hook fires right after the page opens, contents in place.
+  smash_restore_order_test(test_restore_order_fault${_ro_sfx} fault
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=off")
+  smash_restore_order_test(test_restore_order_drain${_ro_sfx} drain
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=off")
+  smash_restore_order_test(test_restore_order_prefetch${_ro_sfx} prefetch
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=adaptive")
+  if(NOT APPLE)
+    # Linux /proc/self/mem path explicitly (uffd off).
+    smash_restore_order_test(test_restore_order_fault_selfmem${_ro_sfx} fault
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off")
+    # Linux restore fallbacks: no /proc/self/mem; mprotect after the
+    # /proc/self/mem write fails (VMA cap).
+    smash_restore_order_test(test_restore_order_fault_nomem${_ro_sfx} fault
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_NO_SELF_MEM=1")
+    smash_restore_order_test(test_restore_order_fault_mprotfail${_ro_sfx} fault
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_FAIL_RESTORE_MPROTECT=64")
+  endif()
+endforeach()
+
 add_executable(soak_test soak_test.cpp)
 set_target_properties(soak_test PROPERTIES CXX_STANDARD 20)
 target_link_libraries(soak_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
