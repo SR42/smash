@@ -375,37 +375,51 @@ class FaultHandler {
         // ensureInstalled() re-claiming, can recurse smash → engine →
         // smash. The clean fix is task-level Mach exception ports
         // instead of POSIX signal handlers. Tracked in FIREFOX_PLAN.md.
-        struct sigaction* old = (sig == SIGSEGV)
+        const struct sigaction* old = (sig == SIGSEGV)
             ? &instance_->old_sigsegv_ : &instance_->old_sigbus_;
+        const ChainKind kind = chainKind(*old);
 
         // SMASH_SIGTRACE=1 — async-signal-safe one-line trace per chain.
         // Flag cached at install time; getenv() here would not be
         // async-signal-safe (see sigtrace_enabled_ declaration).
         if (sigtrace_enabled_) {
+            static const char* const kNames[] = {"SIG_DFL", "SIG_IGN", "SA_SIGINFO", "OTHER"};
             char buf[160];
-            const char* kind = "?";
-            if (old->sa_flags & SA_SIGINFO) kind = "SA_SIGINFO";
-            else if (old->sa_handler == SIG_DFL) kind = "SIG_DFL";
-            else if (old->sa_handler == SIG_IGN) kind = "SIG_IGN";
-            else kind = "OTHER";
             int n = smash::safe_snprintf(buf, sizeof(buf),
                 "[smash sig] sig=%d si_code=%d si_addr=%p chain_kind=%s flags=0x%x\n",
-                sig, info->si_code, info->si_addr, kind,
+                sig, info->si_code, info->si_addr, kNames[kind],
                 (unsigned)old->sa_flags);
             if (n > 0) (void)!write(2, buf, (size_t)n);
         }
 
-        // For non-kernel-synchronous faults (raise/kill/etc.) that we
-        // didn't handle, we MUST uninstall ourselves before returning;
-        // otherwise the kernel resumes the faulting instruction (the
-        // raise() syscall return), the caller's next instruction
-        // executes, and the user's intent (terminate the process) is
-        // silently dropped. By restoring the old sigaction and calling
-        // raise() ourselves, we let the original disposition fire.
+        // Declining never changes the process-wide disposition while the
+        // process keeps running. Other threads keep taking smash faults
+        // concurrently (Phase 3 arms thousands of pages at once); the
+        // moment SIGSEGV/SIGBUS is SIG_DFL, the next one of those kills the
+        // process from an innocent thread. Firefox (macOS) died that way
+        // twice: a libobjc thread's tagged-pointer fault was declined, it
+        // was inside sigaction(SIG_DFL)/raise(), and the crash report blamed
+        // a WebRender/Timer thread writing a Phase-3 PROT_READ page, with no
+        // smash frame. So: an app handler is called on the faulting thread
+        // only; the default action is taken by the faulting thread only
+        // (dieOfFault); the disposition is reset solely on the way out of a
+        // terminating process, and on macOS only after every other thread
+        // is suspended (terminateWithSignal).
+        //
+        // User-synthesized SIGSEGV/SIGBUS (raise/kill/pthread_kill; no
+        // faulting instruction to re-execute): deliver the original
+        // disposition's action directly. The old code restored the old
+        // sigaction process-wide and latched shutting_down_ even when the
+        // old disposition was an app handler that returned, which
+        // uninstalled smash for good: every later smash fault then went to
+        // the app's handler or SIG_DFL.
         if (!isKernelFault(info)) {
-            shutting_down_.store(true, std::memory_order_release);
-            sigaction(sig, old, nullptr);
-            raise(sig);
+            switch (kind) {
+            case kChainInfo: old->sa_sigaction(sig, info, ucontext); break;
+            case kChainPlain: old->sa_handler(sig); break;
+            case kChainIgn: break;  // ignored, as it would have been without smash
+            case kChainDfl: terminateWithSignal(sig);  // the sender asked for termination
+            }
             errno = saved_errno;
             return;
         }
@@ -418,8 +432,7 @@ class FaultHandler {
         // Flag cached at install time (getenv() is not async-signal-safe).
         bool want_bt = dump_crash_bt_enabled_ &&
                        isKernelFault(info) &&
-                       !(old->sa_flags & SA_SIGINFO) &&
-                       old->sa_handler == SIG_DFL;
+                       kind == kChainDfl;
         if (want_bt) {
             // Portable thread id: SYS_gettid is Linux-only; macOS uses
             // pthread_threadid_np. Diagnostic-only.
@@ -442,26 +455,138 @@ class FaultHandler {
             backtrace_symbols_fd(frames, nframes, 2);
         }
 
-        if (old->sa_flags & SA_SIGINFO) {
-            old->sa_sigaction(sig, info, ucontext);
-        } else if (old->sa_handler == SIG_DFL) {
-            shutting_down_.store(true, std::memory_order_release);
-            sigaction(sig, old, nullptr);
-            raise(sig);
-        } else if (old->sa_handler == SIG_IGN) {
-            // Synchronous fault + caller asked to ignore = the
-            // faulting instruction would re-execute forever. Force
-            // SIG_DFL termination instead.
-            shutting_down_.store(true, std::memory_order_release);
-            struct sigaction dfl{};
-            dfl.sa_handler = SIG_DFL;
-            sigemptyset(&dfl.sa_mask);
-            sigaction(sig, &dfl, nullptr);
-            raise(sig);
-        } else {
-            old->sa_handler(sig);
+        switch (kind) {
+        case kChainInfo: old->sa_sigaction(sig, info, ucontext); break;
+        case kChainPlain: old->sa_handler(sig); break;
+        // SIG_IGN on a synchronous fault would re-execute the faulting
+        // instruction forever; the kernel kills in that case too.
+        case kChainIgn:
+        case kChainDfl: dieOfFault(sig, info, ucontext); break;
+        }
+        errno = saved_errno;
+    }
+
+    // What the saved disposition does. The handler value decides, not
+    // SA_SIGINFO: on macOS a disposition reset to SIG_DFL by exec() keeps
+    // reporting SA_SIGINFO|SA_NODEFER in sa_flags (measured: parent installs
+    // an SA_SIGINFO SIGSEGV handler, child execs, sigaction() reads
+    // {SIG_DFL, 0x50}; Linux clears the flags). A smash process spawned by
+    // another one (Firefox content processes, any smash test harness) saved
+    // that, called sa_sigaction == nullptr on every declined fault, faulted
+    // at pc 0, recursed until the stack overflowed and died of SIGILL.
+    enum ChainKind { kChainDfl, kChainIgn, kChainInfo, kChainPlain };
+    static ChainKind chainKind(const struct sigaction& a) {
+        if (a.sa_handler == SIG_DFL) return kChainDfl;
+        if (a.sa_handler == SIG_IGN) return kChainIgn;
+        return (a.sa_flags & SA_SIGINFO) ? kChainInfo : kChainPlain;
+    }
+
+    // Take the default action of a declined synchronous fault on the
+    // faulting thread only.
+    //
+    // Linux: return with `sig` added to the interrupted context's signal
+    // mask. The faulting instruction re-executes, faults again with the
+    // signal blocked, and the kernel (force_sig_fault) delivers it with the
+    // default action right there: SIGSEGV/SIGBUS + core at the ORIGINAL pc
+    // and address, on this thread, with no user-space instruction executed
+    // under a changed disposition. Only for si_codes whose fault re-executes;
+    // the rest (asynchronous MTE / memory-error reports, SI_KERNEL, which
+    // also covers a failed sigreturn) keep terminateWithSignal.
+    //
+    // macOS: XNU leaves a blocked synchronous fault signal pending and the
+    // thread spins, so masking does not work there; terminateWithSignal
+    // suspends every other thread first instead.
+    static void dieOfFault(int sig, siginfo_t* info, void* ucontext) {
+#if defined(__linux__)
+        const int c = info->si_code;
+        const bool refaults = ucontext &&
+            ((sig == SIGSEGV && (c == SEGV_MAPERR || c == SEGV_ACCERR)) ||
+             (sig == SIGBUS && (c == BUS_ADRALN || c == BUS_ADRERR || c == BUS_OBJERR)));
+        if (refaults) {
+            sigaddset(&static_cast<ucontext_t*>(ucontext)->uc_sigmask, sig);
+            return;
+        }
+#else
+        (void)info;
+        (void)ucontext;
+#endif
+        terminateWithSignal(sig);
+    }
+
+    // Terminate the process with `sig`'s default action. This is the one
+    // place the process-wide disposition is reset, and the process does not
+    // survive it. shutting_down_ stops ensureInstalled() re-arming our
+    // handler between the reset and the delivery.
+    //
+    // macOS: suspend every other thread first (task_threads/thread_suspend,
+    // repeated until no new thread shows up), so no other thread can fault
+    // under SIG_DFL and be reported as the crashing one. raise() reaches
+    // pthread_kill's self fast path (no pthread list lock, which a suspended
+    // thread might hold).
+    [[noreturn]] static void terminateWithSignal(int sig) {
+        shutting_down_.store(true, std::memory_order_release);
+#ifdef __APPLE__
+        suspendOtherThreads();
+#endif
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(sig, &dfl, nullptr);
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, sig);
+        pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+        raise(sig);
+        _exit(128 + sig);  // not reached
+    }
+
+#ifdef __APPLE__
+    static void suspendOtherThreads() {
+        const mach_port_t self = mach_thread_self();
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t n = 0;
+        for (int pass = 0; pass < 8; ++pass) {
+            if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) return;
+            int newly = 0;
+            for (mach_msg_type_number_t i = 0; i < n; ++i) {
+                if (threads[i] == self) continue;
+                // A thread already suspended by an earlier pass reports a
+                // nonzero suspend count; suspend only the others.
+                struct thread_basic_info tbi;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                if (thread_info(threads[i], THREAD_BASIC_INFO,
+                                reinterpret_cast<thread_info_t>(&tbi), &cnt) == KERN_SUCCESS &&
+                    tbi.suspend_count > 0)
+                    continue;
+                if (thread_suspend(threads[i]) == KERN_SUCCESS) ++newly;
+            }
+            // Ports and arrays are reclaimed with the process.
+            if (newly == 0) break;
+        }
+        // thread_suspend does not wait. A thread still running in the
+        // kernel may be converting its own fault (a smash fault) into a
+        // signal; if it gets to deliver that after the reset to SIG_DFL, it
+        // dies first and is reported as the crashing thread (measured: about
+        // 1 child in 150 in fault_decline_test under load). Wait (bounded,
+        // ~50 ms) until no other thread is still running: then any such
+        // signal was delivered to smash's handler, which never runs again.
+        for (int spin = 0; spin < 500; ++spin) {
+            bool running = false;
+            for (mach_msg_type_number_t i = 0; i < n && !running; ++i) {
+                if (threads[i] == self) continue;
+                struct thread_basic_info tbi;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                if (thread_info(threads[i], THREAD_BASIC_INFO,
+                                reinterpret_cast<thread_info_t>(&tbi), &cnt) == KERN_SUCCESS &&
+                    tbi.run_state == TH_STATE_RUNNING)
+                    running = true;
+            }
+            if (!running) return;
+            struct timespec ts{0, 100 * 1000};
+            nanosleep(&ts, nullptr);
         }
     }
+#endif
 
 #ifdef __APPLE__
     // Layout copied from /usr/include/mach/mach_exc.defs (the
