@@ -301,6 +301,23 @@ class FaultHandler {
     // a stack-overflow. 2 allows one legitimate nested decompress fault.
     static constexpr int kMaxFaultDepth = 2;
 
+    // arm64 Top Byte Ignore: a data access through a pointer whose top byte
+    // is set reaches the same page as the untagged pointer, and macOS reports
+    // the fault with the TAGGED address (si_addr / the Mach exception code).
+    // Objective-C and other runtimes access memory through such pointers, so
+    // a compressed smash page touched that way arrived here as e.g.
+    // 0x80000003001aba80, failed the arena check, and the process died with
+    // SIGBUS (Firefox Nightly, libobjc lookUpImpOrForward). Strip the tag
+    // before classifying. (Linux clears the tag in si_addr unless the handler
+    // asks for SA_EXPOSE_TAGBITS; stripping there is a no-op.)
+    static uintptr_t stripAddressTag(uintptr_t a) {
+#if defined(__aarch64__)
+        return a & 0x00FFFFFFFFFFFFFFULL;
+#else
+        return a;
+#endif
+    }
+
     static void signalHandler(int sig, siginfo_t* info, void* ucontext) {
         int saved_errno = errno;
         // Bounded re-entry guard is LINUX ONLY — see faultDepth() decl for why
@@ -320,7 +337,7 @@ class FaultHandler {
                 ~DepthGuard() { --d; }
             } depth_guard{depth};
 #endif
-            uintptr_t addr = reinterpret_cast<uintptr_t>(info->si_addr);
+            uintptr_t addr = stripAddressTag(reinterpret_cast<uintptr_t>(info->si_addr));
 #if defined(__linux__)
             const int prev_sig = g_fault_sig;
             g_fault_sig = sig;
@@ -633,7 +650,7 @@ class FaultHandler {
             if (req.body.exception == EXC_BAD_ACCESS &&
                 req.body.codeCnt >= 2 && self->callback_) {
                 uintptr_t addr =
-                    static_cast<uintptr_t>(req.body.code[1]);
+                    stripAddressTag(static_cast<uintptr_t>(req.body.code[1]));
                 handled = self->callback_(addr, self->callback_ctx_);
             }
             // Optional one-line stderr trace per exception, for tuning.

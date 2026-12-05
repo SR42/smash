@@ -511,6 +511,30 @@ foreach(_tc_mode 0 1)
   set_tests_properties(${_tc_name} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# A compressed page accessed through a top-byte-tagged pointer (arm64 TBI)
+# must fault back in. macOS reports the tagged address in si_addr; the fault
+# handler must strip the tag before its arena check (Firefox Nightly: libobjc
+# SIGBUS at 0x80000003001aba80). Both modes; skips (77) off arm64 macOS.
+add_executable(tagged_fault_test tagged_fault_test.cpp)
+set_target_properties(tagged_fault_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(tagged_fault_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(tagged_fault_test PRIVATE ${CMAKE_DL_LIBS})
+foreach(lo 0 1)
+  set(_tf_name test_tagged_fault)
+  if(lo)
+    set(_tf_name test_tagged_fault_large_only)
+  endif()
+  if(APPLE)
+    set(_tf_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_tf_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${_tf_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_tf_pre} "SMASH_LARGE_ONLY=${lo}"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:tagged_fault_test>)
+  set_tests_properties(${_tf_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+endforeach()
+
 # Observe (dry-run) mode: SMASH_MODE=observe, ONE executable run in both full
 # and large-only mode. Asserts cold regions are projected, a hot region is not,
 # rewriting a projected region counts refaults, nothing is really compressed
