@@ -28,6 +28,7 @@
 #include "../util/log_sink.h"     // append / snapshot sink conventions (%p, ownership)
 #include "safety.h"               // kill switch / watchdog / SLO controller
 #include "../util/cgroup_monitor.h" // SMASH_CGROUP: container memory-limit policy
+#include "../util/test_hooks.h"      // SMASH_TEST_HOOKS fork/restore fault injection
 
 namespace smash {
 // Set true when a loaded profile says external pages were hot, so the mmap/
@@ -2009,6 +2010,12 @@ public:
     //   fail_resident (SMASH_TEST_FAIL_RESIDENT_MPROTECT=N): the next N
     //       makeResidentPageWritable mprotects "fail"
     static inline std::atomic<int64_t> s_test_fail_resident_{0};
+    // tests/fork_restore_race_test.cpp: PageState of the smash page holding
+    // `a` (-1: not a smash page).
+    int testPageState(uintptr_t a) const {
+        if (!vm_ || !states_ || !vm_->contains(a)) return -1;
+        return static_cast<int>(states_->get(vm_->pageIndex(a)));
+    }
 #endif
 #ifdef SMASH_TEST_HOOKS
     // Set by the test through the exported smash_test_set_gap_callback()
@@ -4664,9 +4671,16 @@ private:
                 return 0;
             }
 
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(reinterpret_cast<uintptr_t>(adj_addr));
+            testStall(kWherePrefetch, kPointRestored, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
             // Release compressed blob (sharded by page index)
             releaseBlob(adj);
             compressed_[adj] = {};
+#ifdef SMASH_TEST_HOOKS
+            testStall(kWherePrefetch, kPointReleased, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
 
             // Restore to active
             pstats::onExit(adj, pstats::kPrefetch);
@@ -11465,10 +11479,17 @@ public:
                 return true;
             }
 
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(reinterpret_cast<uintptr_t>(page_addr));
+            testStall(kWhereFault, kPointRestored, reinterpret_cast<uintptr_t>(page_addr));
+#endif
             // Release compressed blob (sharded store)
             releaseBlob(page_idx);
             compressed_[page_idx] = {};
             if (page_tier_) page_tier_[page_idx] = kTierNone;
+#ifdef SMASH_TEST_HOOKS
+            testStall(kWhereFault, kPointReleased, reinterpret_cast<uintptr_t>(page_addr));
+#endif
 
             if (pst_t0) [[unlikely]] {
                 pstats::onExit(page_idx, vm::faultWasWrite() == 0

@@ -2169,7 +2169,15 @@ public:
         ThreadCachePool::instance().lockForFork();
         if (compression_inited_) compress_store_.lockForFork();
         BootstrapAlloc::instance().atforkPrepare();
+#ifdef SMASH_TEST_HOOKS
+        testForkHold();
+#endif
     }
+#ifdef SMASH_TEST_HOOKS
+    int testPageState(const void* p) const {
+        return compression_inited_ ? compressor_.testPageState(reinterpret_cast<uintptr_t>(p)) : -1;
+    }
+#endif
     void unlock() SMASH_NO_TS_ANALYSIS {
         BootstrapAlloc::instance().atforkParent();   // same as child: release
         if (compression_inited_) compress_store_.unlockForFork();

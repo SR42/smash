@@ -1845,6 +1845,16 @@ int smash_arena_for(const void* ptr) {
 // ── Kill switch / safety status (include/smash/smash.h) ─────────────────────
 // Default visibility + version-script entries so a program running under
 // LD_PRELOAD / DYLD_INSERT_LIBRARIES can dlsym them (or link against them).
+#ifdef SMASH_TEST_HOOKS
+// libsmash_testhooks only (tests/fork_restore_race_test.cpp).
+extern "C" __attribute__((visibility("default")))
+SmashTestHooks* smash_test_hooks(void) { return &smash::testHooks(); }
+extern "C" __attribute__((visibility("default")))
+int smash_test_page_state(const void* p) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap ? heap->testPageState(p) : -1;
+}
+#endif
 extern "C" __attribute__((visibility("default")))
 int smash_disable(void) {
     auto* heap = SmashRedirect::getHeap();
