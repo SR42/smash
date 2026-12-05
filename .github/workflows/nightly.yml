@@ -1,0 +1,133 @@
+name: Nightly regression stress
+
+# Too slow for every PR (about 45-60 min per job): the regression tests that
+# guard races (tests/ci/check_regression_coverage.py) repeated until one fails,
+# fork_stress_loop.sh 20x per mode (the #132/#138 acceptance bar), and a long
+# soak, in the default and the SMASH_TRACK_EXTERNAL=1 configuration. The PR CI
+# (ci.yml) runs each of these once.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+  # Validate changes to the nightly itself (and what it runs) before merge.
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/nightly.yml
+      - tests/ci/**
+      - bench/fork_stress_loop.sh
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: nightly (${{ matrix.os }}, TE=${{ matrix.te }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        te: [default, "1"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smash
+      - uses: actions/checkout@v4
+        with:
+          repository: emeryberger/alloc8
+          path: alloc8
+      - name: Runner kernel, userfaultfd, rustc
+        run: |
+          uname -a
+          echo "vm.unprivileged_userfaultfd=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo n/a)"
+          command -v rustc >/dev/null || sudo apt-get install -y -qq rustc
+          rustc --version
+      - name: Configure + build
+        working-directory: smash
+        run: |
+          te=OFF; [ "${{ matrix.te }}" = "1" ] && te=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+            -DSMASH_TEST_FORCE_TRACK_EXTERNAL=$te
+          cmake --build build -j
+      - name: Regression tests, repeated until a failure (3x)
+        working-directory: smash
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:3
+          -R "$(python3 tests/ci/check_regression_coverage.py --regex)"
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+      - name: Regression coverage gate
+        if: success() || failure()
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: fork_stress_loop.sh, 20 runs per mode
+        if: success() || failure()
+        working-directory: smash
+        run: |
+          extra=""
+          [ "${{ matrix.te }}" = "1" ] && extra="SMASH_TRACK_EXTERNAL=1"
+          bench/fork_stress_loop.sh "$PWD/build" "0-$(($(nproc) - 1))" 20 $extra
+      - name: Soak, both modes, 5 min each (kill switch toggling)
+        if: success() || failure()
+        working-directory: smash
+        run: |
+          set -e
+          extra=""
+          [ "${{ matrix.te }}" = "1" ] && extra="SMASH_TRACK_EXTERNAL=1"
+          for lo in 0 1; do
+            env LD_PRELOAD="$PWD/build/libsmash.so" $extra SMASH_LARGE_ONLY=$lo \
+              SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 SMASH_SOAK_TOGGLE=1 \
+              timeout 600 build/tests/soak_test 300 8
+          done
+
+  macos:
+    name: nightly (macos-latest, TE=${{ matrix.te }})
+    runs-on: macos-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        te: [default, "1"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smash
+      - uses: actions/checkout@v4
+        with:
+          repository: emeryberger/alloc8
+          path: alloc8
+      - name: Configure + build
+        working-directory: smash
+        run: |
+          te=OFF; [ "${{ matrix.te }}" = "1" ] && te=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+            -DSMASH_TEST_FORCE_TRACK_EXTERNAL=$te -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build -j
+      - name: Regression tests, repeated until a failure (3x)
+        working-directory: smash
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:3
+          -R "$(python3 tests/ci/check_regression_coverage.py --regex)"
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+      - name: Regression coverage gate
+        if: success() || failure()
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: Soak, both modes, 5 min each (kill switch toggling)
+        if: success() || failure()
+        working-directory: smash
+        run: |
+          set -e
+          extra=""
+          [ "${{ matrix.te }}" = "1" ] && extra="SMASH_TRACK_EXTERNAL=1"
+          to() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$@"; }
+          for lo in 0 1; do
+            to 600 env DYLD_INSERT_LIBRARIES="$PWD/build/libsmash.dylib" MallocNanoZone=0 $extra \
+              SMASH_LARGE_ONLY=$lo SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
+              SMASH_SOAK_TOGGLE=1 build/tests/soak_test 300 8
+          done

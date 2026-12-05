@@ -30,6 +30,18 @@ jobs:
           repository: emeryberger/alloc8
           path: alloc8
 
+      # Facts the regression gate depends on: uffd reclaim needs UFFDIO_MOVE
+      # (Linux 6.8+) and test_futex_rust needs rustc (preinstalled on GitHub's
+      # Ubuntu images; installed here if an image ever drops it).
+      - name: Runner kernel, userfaultfd, rustc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          uname -a
+          echo "vm.unprivileged_userfaultfd=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo n/a)"
+          echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)"
+          command -v rustc >/dev/null || sudo apt-get install -y -qq rustc
+          rustc --version
+
       - name: Configure
         working-directory: smash
         # On macOS, drop the arm64e slice — smash's CMakeLists defaults to
@@ -87,9 +99,31 @@ jobs:
       # External-mapping + malloc-compression tests exercise the live
       # compressor under DYLD_INSERT_LIBRARIES / LD_PRELOAD; other tests
       # cover the unit-level invariants.
+      # --output-junit keeps every test's output (ctest prints it only for
+      # failures) for the regression-coverage gate below.
       - name: Run tests
         working-directory: smash
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 120
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+
+      # Every bug's regression test (tests/ci/check_regression_coverage.py)
+      # must have been built, run and passed here, without a 77 skip or a
+      # "SKIP" in its output (a test that returns 0 after skipping looks like
+      # a pass in the log above).
+      - name: Regression coverage gate
+        if: success() || failure()
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-${{ matrix.os }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
 
       # Installed layout: ${prefix}/bin/smash must find ${prefix}/lib/libsmash.*
       # on its own (the ctest launcher tests cover the build-tree layout).
@@ -144,6 +178,17 @@ jobs:
       - name: liburing (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y liburing-dev || true
+      # Facts the regression gate depends on: uffd reclaim needs UFFDIO_MOVE
+      # (Linux 6.8+) and test_futex_rust needs rustc (preinstalled on GitHub's
+      # Ubuntu images; installed here if an image ever drops it).
+      - name: Runner kernel, userfaultfd, rustc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          uname -a
+          echo "vm.unprivileged_userfaultfd=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo n/a)"
+          echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)"
+          command -v rustc >/dev/null || sudo apt-get install -y -qq rustc
+          rustc --version
       - name: Configure + build
         working-directory: smash
         run: |
@@ -154,7 +199,21 @@ jobs:
           cmake --build build -j
       - name: Run tests (SMASH_TRACK_EXTERNAL=1)
         working-directory: smash
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 120
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+      - name: Regression coverage gate (SMASH_TRACK_EXTERNAL=1)
+        if: success() || failure()
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-te-${{ matrix.os }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
       - name: Soak, both modes, SMASH_TRACK_EXTERNAL=1
         working-directory: smash
         run: |
@@ -276,6 +335,13 @@ jobs:
               SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
               timeout 600 build/tests/fork_stress_test 300 6
           done
+      # The loop the #132/#138 fork fixes were validated with, pinned to all
+      # of the runner's CPUs; gating (exits 1 unless every run passes). The
+      # nightly workflow runs it 20x per mode with and without
+      # SMASH_TRACK_EXTERNAL=1.
+      - name: fork_stress_loop.sh, 3 runs per mode (issues #132, #138)
+        working-directory: smash
+        run: bench/fork_stress_loop.sh "$PWD/build" "0-$(($(nproc) - 1))" 3
       - name: Build unit tests with ThreadSanitizer
         working-directory: smash
         # Ubuntu 24.04 kernels default to vm.mmap_rnd_bits=32, which TSan's

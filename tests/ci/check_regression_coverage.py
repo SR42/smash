@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Gate: every bug's regression test must really RUN in this CI job.
+
+ctest only prints a test's output when it fails, so a test that returns 0
+after printing "SKIP: ..." (a platform guard, a capability probe, nothing got
+compressed) looks exactly like a pass in the console log. This reads the
+JUnit file written by
+
+    ctest --output-junit <file> --test-output-size-passed 1048576
+
+and, for every regression test that applies to this platform, fails unless
+the test exists (was built and registered), ran (not 77 / disabled / not
+run), passed, and printed no skip marker.  Tests on another platform's list
+are not checked.
+
+    check_regression_coverage.py <junit.xml> [--table]
+    check_regression_coverage.py --regex     # ctest -R for this platform's set
+
+Add a row to REQUIRED when a bug fix lands with its regression test.
+"""
+import platform
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+# (issue(s), test-name regex, platforms, minimum number of matching tests)
+# platforms: "linux", "macos" or "all". min counts are per platform: a variant
+# that silently stops being registered (e.g. rustc missing) drops below it.
+REQUIRED = [
+    ("#155 PageMap OOB on tagged pointers", r"test_foreign_size(_large_only)?", "macos", 2),
+    ("#158 arm64 TBI fault address", r"test_tagged_fault(_large_only)?", "macos", 2),
+    ("#156 macOS restore lost writes", r"test_restore_race_.*", "macos", 6),
+    ("#167 restore ordering / makeResidentPageWritable", r"test_restore_order_.*", "macos", 14),
+    ("#167 restore ordering / makeResidentPageWritable", r"test_restore_order_.*", "linux", 20),
+    ("#165 fork-child restore race", r"test_fork_restore_.*", "macos", 12),
+    ("#165 fork-child restore race", r"test_fork_restore_.*", "linux", 22),
+    ("#159 uffd double-failure data loss", r"test_uffd_restore_failsafe_.*", "linux", 3),
+    ("#166 declined-fault handler reset", r"test_fault_decline_.*", "macos", 4),
+    ("#166 declined-fault handler reset", r"test_fault_decline_.*", "linux", 8),
+    ("#164 fork-child compressor", r"test_fork_child_compressor_.*", "macos", 4),
+    ("#164 fork-child compressor", r"test_fork_child_compressor_.*", "linux", 8),
+    ("#163 SIGSYS blocked", r"test_seccomp_trap(_large_only)?", "linux", 2),
+    ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
+    ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
+    ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),
+    ("#145 log sinks", r"test_log_sinks(_large_only)?", "all", 2),
+    ("#146/#148 futex waits", r"test_futex_wait(_large_only)?", "all", 2),
+    ("#146/#148 futex waits", r"test_futex_raw.*", "linux", 4),
+    ("#146/#148 futex waits", r"test_futex_internal.*", "linux", 4),
+    ("#146/#148 futex waits (Rust condvar; needs rustc)", r"test_futex_rust.*", "linux", 2),
+    ("#144 RSS_PARTS scan", r"test_rss_parts_external", "all", 1),
+    ("#141 TE auto", r"test_te_auto.*", "macos", 2),
+    ("#141 TE auto", r"test_te_auto.*", "linux", 4),
+    ("soak", r"test_soak(_large_only)?", "all", 2),
+    ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
+]
+
+# A test output line that means "this case did not exercise its subject".
+SKIP_MARK = re.compile(r"\bSKIP\b|\bskipping\b|\(skipped\)")
+
+# Skip lines that are expected on a platform, with the reason. Each entry:
+# (platform-key regex, test-name regex, output-line regex, reason).
+# platform key: "<linux|macos>-<machine>", e.g. linux-aarch64, macos-arm64.
+ALLOWED_SKIPS = [
+]
+
+
+def platform_key():
+    osname = "macos" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else sys.platform
+    mach = platform.machine().lower().replace("amd64", "x86_64").replace("arm64", "arm64")
+    return osname, f"{osname}-{mach}"
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    osname, pkey = platform_key()
+    if sys.argv[1] == "--regex":
+        pats = sorted({pat for _, pat, plat, _ in REQUIRED if plat in ("all", osname)})
+        print("^(" + "|".join(pats) + ")$")
+        return 0
+    tree = ET.parse(sys.argv[1])
+    cases = {}
+    for tc in tree.getroot().iter("testcase"):
+        out = tc.findtext("system-out") or ""
+        status = tc.get("status", "")
+        if tc.find("skipped") is not None:
+            status = "skipped"
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            status = "failed"
+        cases[tc.get("name")] = (status, out)
+
+    problems = []
+    rows = []
+    for issue, pat, plat, need in REQUIRED:
+        if plat != "all" and plat != osname:
+            continue
+        rx = re.compile(pat + r"$")
+        names = sorted(n for n in cases if rx.match(n))
+        if len(names) < need:
+            problems.append(f"{issue}: only {len(names)} test(s) match {pat!r}, need >= {need} "
+                            f"(not built or not registered on {pkey}?)")
+        for n in names:
+            status, out = cases[n]
+            marks = [l.strip() for l in out.splitlines() if SKIP_MARK.search(l)]
+            allowed = []
+            for l in marks:
+                for ap, at, al, why in ALLOWED_SKIPS:
+                    if re.match(ap, pkey) and re.match(at + r"$", n) and re.search(al, l):
+                        allowed.append((l, why))
+                        break
+            bad = [l for l in marks if l not in {a for a, _ in allowed}]
+            if status != "run":
+                verdict = {"skipped": "SKIPPED(77)", "failed": "FAILED"}.get(status, status.upper() or "?")
+                problems.append(f"{issue}: {n} did not run and pass ({verdict})")
+            elif bad:
+                verdict = "SKIP-IN-OUTPUT"
+                problems.append(f"{issue}: {n} exited 0 but skipped: {bad[0][:160]}")
+            elif allowed:
+                verdict = "ran (allowed skip: " + allowed[0][1] + ")"
+            else:
+                verdict = "ran"
+            rows.append((issue, n, verdict))
+
+    if "--table" in sys.argv or problems:
+        w = max((len(r[1]) for r in rows), default=10)
+        print(f"regression coverage on {pkey}:")
+        for issue, n, v in rows:
+            print(f"  {n:<{w}}  {v:<16}  {issue}")
+    if problems:
+        print(f"\n{len(problems)} regression test(s) not exercised on {pkey}:")
+        for p in problems:
+            print("  - " + p)
+        return 1
+    print(f"OK: {len(rows)} regression tests ran and passed on {pkey} with no skip.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
