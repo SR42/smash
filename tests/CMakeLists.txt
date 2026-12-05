@@ -535,6 +535,26 @@ foreach(lo 0 1)
   set_tests_properties(${_tf_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 endforeach()
 
+# smash's threads must not block SIGSYS: a sandbox's seccomp TRAP on a thread
+# with SIGSYS blocked kills the process (Firefox content processes, openat).
+# Installs openat -> SECCOMP_RET_TRAP with an emulating SIGSYS handler, then
+# lets the compressor run. Both modes; Linux only; skips (77) if no thread
+# opened a file or seccomp is unavailable.
+if(NOT APPLE)
+  add_executable(seccomp_trap_test seccomp_trap_test.cpp)
+  set_target_properties(seccomp_trap_test PROPERTIES CXX_STANDARD 20)
+  foreach(lo 0 1)
+    set(_st_name test_seccomp_trap)
+    if(lo)
+      set(_st_name test_seccomp_trap_large_only)
+    endif()
+    add_test(NAME ${_st_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${lo}"
+        "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:seccomp_trap_test>)
+    set_tests_properties(${_st_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endforeach()
+endif()
+
 # Observe (dry-run) mode: SMASH_MODE=observe, ONE executable run in both full
 # and large-only mode. Asserts cold regions are projected, a hot region is not,
 # rewriting a projected region counts refaults, nothing is really compressed

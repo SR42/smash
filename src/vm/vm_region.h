@@ -20,6 +20,7 @@
 #include "../core/bootstrap_alloc.h"
 #include "../util/waker.h"
 #include "../util/spinlock.h"
+#include "../util/thread_signals.h"
 
 #include <atomic>
 #include <cstddef>
@@ -214,21 +215,9 @@ class VmRegion {
     }
 
     static void* decommitThreadEntry(void* arg) {
-        // Block asynchronous signals so a process-directed signal (e.g. an
-        // app's shutdown SIGUSR2/SIGTERM) is never absorbed by this smash
-        // background thread instead of reaching a host application thread.
-        // SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL left unblocked (synchronous /
-        // fatal). Mirrors CompressorThread::blockAsyncSignalsOnSelf().
-        {
-            sigset_t set;
-            sigfillset(&set);
-            sigdelset(&set, SIGSEGV);
-            sigdelset(&set, SIGBUS);
-            sigdelset(&set, SIGABRT);
-            sigdelset(&set, SIGFPE);
-            sigdelset(&set, SIGILL);
-            pthread_sigmask(SIG_BLOCK, &set, nullptr);
-        }
+        // Async signals blocked, synchronous ones (incl. SIGSYS) not: see
+        // util/thread_signals.h.
+        blockAsyncSignalsOnSmashThread();
         auto* self = static_cast<VmRegion*>(arg);
         while (self->decommit_running_.load(std::memory_order_relaxed)) {
             // Drain the queue
