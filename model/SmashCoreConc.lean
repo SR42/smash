@@ -379,3 +379,8 @@ theorem buggy_reachable_violates :
   rw [this]; exact buggyBad_violates
 
 end SmashCoreConc
+
+#print axioms SmashCoreConc.wf_implies_safety
+#print axioms SmashCoreConc.reachable_safe
+#print axioms SmashCoreConc.buggyBad_violates
+#print axioms SmashCoreConc.buggy_reachable_violates

@@ -256,3 +256,8 @@ theorem locked_same_schedule_safe :
   unfold NoUnmappedRead stepWorkerSnapshot stepMunmapUnmap
          stepMunmapClear stepWorkerLock init
   decide
+
+#print axioms locked_inv_implies_safe
+#print axioms locked_mutual_exclusion
+#print axioms unlocked_violates_safe
+#print axioms locked_same_schedule_safe
