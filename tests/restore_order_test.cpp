@@ -21,6 +21,13 @@
 //               (VMA cap) and the page is handed back
 //     storefail SMASH_DEFERRED_RECLAIM=0 SMASH_TEST_FAIL_STORE=1: the blob
 //               store "is full" and the page is handed back
+//     resident  SMASH_TEST_FAIL_RESIDENT_MPROTECT=N: the first N mprotects in
+//               makeResidentPageWritable (a tracking fault on a resident,
+//               monitored or read-armed page) "fail"; incompressible pages
+//               are stored to every 2.5 s. Its old remapPages fallback
+//               replaced the live page with a zero page. No victim stores
+//               here (the page is inaccessible in that window); PASS needs
+//               the hook to have fired and every byte intact.
 // Linux fault mode also runs with SMASH_TEST_NO_SELF_MEM=1 (restore without
 // /proc/self/mem) and SMASH_TEST_FAIL_RESTORE_MPROTECT=1 (the mprotect after
 // the /proc/self/mem write fails), the two restore fallbacks.
@@ -55,6 +62,7 @@ bool g_random;
 std::atomic<void*> g_pending{nullptr};
 std::atomic<uint64_t> g_callbacks{0};
 std::atomic<bool> g_stop{false};
+bool g_no_store = false;  // resident mode: count callbacks, never store
 
 constexpr size_t kMaxMarks = 4096;
 struct Mark { size_t page; uint64_t value; };
@@ -72,7 +80,7 @@ size_t markOff() { return g_pg / 4 + 8; }
 void* victim(void*) {
     while (!g_stop.load(std::memory_order_relaxed)) {
         void* p = g_pending.exchange(nullptr, std::memory_order_acq_rel);
-        if (!p) continue;
+        if (!p || g_no_store) continue;
         const size_t page = (static_cast<unsigned char*>(p) - g_buf) / g_pg;
         const size_t n = g_nmarks.load();
         if (n >= kMaxMarks) continue;
@@ -110,9 +118,10 @@ int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "fault";
     const bool fault = !strcmp(mode, "fault"), drain = !strcmp(mode, "drain"),
                prefetch = !strcmp(mode, "prefetch"), reject = !strcmp(mode, "reject"),
-               protnone = !strcmp(mode, "protnone"), storefail = !strcmp(mode, "storefail");
-    if (!fault && !drain && !prefetch && !reject && !protnone && !storefail) {
-        fprintf(stderr, "usage: %s fault|drain|prefetch|reject|protnone|storefail\n", argv[0]);
+               protnone = !strcmp(mode, "protnone"), storefail = !strcmp(mode, "storefail"),
+               resident = !strcmp(mode, "resident");
+    if (!fault && !drain && !prefetch && !reject && !protnone && !storefail && !resident) {
+        fprintf(stderr, "usage: %s fault|drain|prefetch|reject|protnone|storefail|resident\n", argv[0]);
         return 2;
     }
     auto st = reinterpret_cast<status_fn>(dlsym(RTLD_DEFAULT, "smash_safety_status"));
@@ -122,7 +131,8 @@ int main(int argc, char** argv) {
 
     g_pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     g_pages = (2u << 20) / g_pg;  // 2 MiB: a large allocation, managed in both modes
-    g_random = reject;
+    g_random = reject || resident;
+    g_no_store = resident;
     auto* buf = static_cast<unsigned char*>(malloc(g_pages * g_pg));
     for (size_t pg = 0; pg < g_pages; ++pg)
         for (size_t j = 0; j < g_pg; ++j) buf[pg * g_pg + j] = pat(pg, j);
@@ -134,22 +144,32 @@ int main(int argc, char** argv) {
     auto waitCompressed = [&](unsigned long long want, int secs) {
         for (int i = 0; i < secs * 20; ++i) {
             st(&s);
-            if (s.compressed_pages >= want) return true;
+            if (s.reclaimed_pages >= want) return true;  // COMPRESSED (not shadow)
             usleep(50000);
         }
         return false;
     };
     const unsigned long long want = g_pages / 2;
     if (fault || prefetch) {
-        if (!waitCompressed(want, 60)) { fprintf(stderr, "FAIL: never compressed (%llu)\n", s.compressed_pages); return 1; }
+        if (!waitCompressed(want, 60)) { fprintf(stderr, "FAIL: never reclaimed (%llu)\n", s.reclaimed_pages); return 1; }
         Scan sc{fault ? size_t{7} : size_t{1}, nullptr};
         pthread_t tt;
         pthread_create(&tt, nullptr, toucher, &sc);
         pthread_join(tt, nullptr);
     } else if (drain) {
         for (int k = 0; k < 3; ++k) {
-            if (!waitCompressed(want, 60)) { fprintf(stderr, "FAIL: never compressed (%llu)\n", s.compressed_pages); return 1; }
+            if (!waitCompressed(want, 60)) { fprintf(stderr, "FAIL: never reclaimed (%llu)\n", s.reclaimed_pages); return 1; }
             if (dis() != 0 || ena() != 0) { fprintf(stderr, "FAIL: smash_disable/enable\n"); return 1; }
+        }
+    } else if (resident) {
+        // Rewrite one byte of every page with its own value every 2.5 s: idle
+        // long enough to be monitored / read-armed, then a tracking fault.
+        for (int round = 0; round < 8; ++round) {
+            usleep(2500000);
+            for (size_t pg = 0; pg < g_pages; ++pg) {
+                volatile unsigned char* q = buf + pg * g_pg + 3;
+                *q = *q;
+            }
         }
     } else {  // reject / protnone / storefail: the compressor hands pages back by itself
         for (int i = 0; i < 600 && g_nmarks.load() < 16; ++i) usleep(50000);
@@ -182,10 +202,11 @@ int main(int argc, char** argv) {
         }
     }
     st(&s);
-    const bool ok = n > 0 && lost == 0 && corrupt == 0;
+    const bool ran = resident ? g_callbacks.load() > 0 : n > 0;
+    const bool ok = ran && lost == 0 && corrupt == 0;
     fprintf(stderr, "restore_order_test %s: gap_callbacks=%llu victim_stores=%zu lost_writes=%ld corrupt_bytes=%ld "
             "faults=%llu decompress_faults=%llu -> %s%s\n", mode, (unsigned long long)g_callbacks.load(), n, lost,
             corrupt, s.faults, s.decompress_faults, ok ? "PASS" : "FAIL",
-            n == 0 ? " (the forced path never ran: no gap callback)" : "");
+            ran ? "" : " (the forced path never ran: no gap callback)");
     return ok ? 0 : 1;
 }

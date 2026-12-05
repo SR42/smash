@@ -1190,7 +1190,22 @@ foreach(_ro_lo 0 1)
   # compressPage, non-deferred mode: the blob store is full, page handed back.
   smash_restore_order_test(test_restore_order_storefail${_ro_sfx} storefail
     "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_TEST_FAIL_STORE=1")
+  # makeResidentPageWritable: its mprotect fails (first 40 calls); the page
+  # must keep its data (the old remapPages fallback zeroed it).
+  smash_restore_order_test(test_restore_order_resident${_ro_sfx} resident
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_TEST_FAIL_RESIDENT_MPROTECT=40")
+  # The default restorers (decompress fault, kill-switch drain, adaptive
+  # prefetch): the hook fires right after the page opens, contents in place.
+  smash_restore_order_test(test_restore_order_fault${_ro_sfx} fault
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=off")
+  smash_restore_order_test(test_restore_order_drain${_ro_sfx} drain
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=off")
+  smash_restore_order_test(test_restore_order_prefetch${_ro_sfx} prefetch
+    "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_PREFETCH=adaptive")
   if(NOT APPLE)
+    # Linux /proc/self/mem path explicitly (uffd off).
+    smash_restore_order_test(test_restore_order_fault_selfmem${_ro_sfx} fault
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off")
     # Linux restore fallbacks: no /proc/self/mem; mprotect after the
     # /proc/self/mem write fails (VMA cap).
     smash_restore_order_test(test_restore_order_fault_nomem${_ro_sfx} fault

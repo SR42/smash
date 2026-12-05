@@ -278,6 +278,28 @@ inline bool commitPages(void* addr, size_t size) {
 #endif
 }
 
+#if defined(__linux__)
+// Replace [addr, addr + size) with a new private anonymous page holding
+// `src`, in one step: fill a scratch mapping, then mremap(MREMAP_FIXED) it
+// over the target. The kernel swaps the mappings under mmap_lock, so a
+// thread faulting on the old (PROT_NONE) page waits and then sees the
+// finished page; no thread can observe it accessible-but-unfilled. The
+// fallback for restores when /proc/self/mem is unavailable. Raw syscalls,
+// no allocation (signal-handler safe). Returns false (target untouched) on
+// failure, e.g. ENOMEM at vm.max_map_count.
+inline bool swapInPage(void* addr, const void* src, size_t size) {
+    void* s = rawMmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
+    if (s == MAP_FAILED) return false;
+    __builtin_memcpy(s, src, size);
+    long r = syscall(SYS_mremap, s, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
+    if (r == -1) {
+        rawMunmap(s, size);
+        return false;
+    }
+    return true;
+}
+#endif
+
 #if defined(__APPLE__)
 // Write `size` bytes into [addr, addr + size) WITHOUT making that range
 // accessible: map a second, writable alias of the same memory (mach_vm_remap
