@@ -260,6 +260,7 @@ int main(int argc, char** argv) {
         H->watch_restored.store(0);
         H->watch_page.store(tp);
         H->fork_held.store(0);
+        H->fork_hold_saw_restore.store(0);
         t_done.store(0);
         if (hold) {
             H->fork_hold.store(1);
@@ -295,7 +296,7 @@ int main(int argc, char** argv) {
         // restorer was still parked (not let through by a fork gate).
         // (A stall that timed out before fork() finished its restore first:
         // the uffd fork scan waits for the page lock the stalled restorer holds.)
-        const bool in_window = hold ? H->watch_restored.load() > 0
+        const bool in_window = hold ? H->fork_hold_saw_restore.load() > 0
                                     : H->stall_drained.load() == 0 && H->stall_timed_out.load() == 0;
         windows += in_window;
         H->stall_release.store(1);

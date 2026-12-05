@@ -33,6 +33,7 @@ struct SmashTestHooks {
     // has made it accessible (or 1 s), then 50 ms more, then lets fork() go.
     std::atomic<int> fork_hold{0};
     std::atomic<int> fork_held{0};
+    std::atomic<int> fork_hold_saw_restore{0};  // watch_restored when the hold let fork() go
     // Restores of `watch_page` that made it accessible (handleFault /
     // prefetchPage), counted right after restorePageContents succeeds.
     std::atomic<uintptr_t> watch_page{0};
@@ -86,6 +87,7 @@ inline void testForkHold() {
     for (int i = 0; i < 100000 && !h.watch_restored.load(std::memory_order_seq_cst); ++i)
         usleep(10);  // 1 s cap
     usleep(50000);
+    h.fork_hold_saw_restore.store(h.watch_restored.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
 }
 }  // namespace smash
 #endif
