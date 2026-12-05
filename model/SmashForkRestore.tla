@@ -31,29 +31,34 @@
  *                     COMPRESSED pages whose restore's bytes are in place.
  *   "waitRestores" -- option: prepare waits for in-flight restores before
  *                     the store locks; no restore starts under them.
- *   "gate"         -- THE SHIPPED FIX (fix/fork-restore-window b1ecca3,
- *                     src/util/fork_gate.h): SmashHeap::lock() first CLOSES
- *                     the fork gate (before pauseForFork / the uffd scan /
- *                     any smash lock) and waits for every gated section in
- *                     flight to leave; new entries wait outside holding
- *                     nothing; the gate stays closed until unlock() (parent)
- *                     / resetInChild (child). Gated: handleFault (incl. the
- *                     prefetch it drives), pinWaitIndex (interposer pin and
- *                     the coordinator's futex-waiter scan: Strict), external
- *                     detach, drainAllForShutdown, makeInert (Strict) -- all
- *                     modeled by T (one gated restorer; they share the
- *                     enter-before-page-lock / leave-after-unlock shape).
+ *   "gate"         -- THE SHIPPED FIX (fix/fork-restore-window 00814fb,
+ *                     src/util/fork_gate.h). The fork gate closes before any
+ *                     smash lock is taken; it drains in-flight gated sections
+ *                     and stays closed until unlock() (parent) / resetInChild
+ *                     (child). Gated (app threads WAIT at a closed gate):
+ *                     handleFault incl. prefetch, pinWaitPage, external detach,
+ *                     drainAllForShutdown -- actor T. pauseForFork waits for
+ *                     the compressor tick WITHOUT a cap (PWait). Compressor
+ *                     threads never wait on the gate:
+ *                       - a compressor-thread fault restore (libc reading heap
+ *                         memory) is exempt and drained by that wait (K/R);
+ *                       - makeInert and the waiter-scan pin settle use
+ *                         tryEnter and bail while the gate is closed (K/S).
  *                     Exempt: nested entries (argued: the outer section is
- *                     already counted, so the drain covers it), the forking
- *                     thread (its protectForFork -> restoreCompressedLocked:
- *                     modeled in PLocked), and compressor threads other than
- *                     makeInert / the waiter pin: modeled by R (ExemptComp),
- *                     which checks forkPending() under the page lock and is
- *                     otherwise drained only by pauseForFork's in_tick_ wait,
- *                     which is CAPPED at 50 ms (modeled as no wait).
- *                     Not gated by design: releaseCompressedPages on the large
- *                     free path (large_alloc.h deallocate takes no lock the
- *                     prepare takes before the store locks): actor F (Free).
+ *                     already counted by the drain) and the forking thread's
+ *                     own protectForFork -> restoreCompressedLocked (PLocked).
+ *                     Not gated by design: the large-block free path
+ *                     (releaseCompressedPages from large_alloc deallocate) -- F.
+ *   "gateCapped"   -- b1ecca3: the same gate, but the tick wait capped at
+ *                     50 ms (modeled as no wait) and makeInert/pin entering
+ *                     with a waiting enter(). BUGGY (an exempt compressor
+ *                     restore is split by fork in classic mode).
+ *   "gateStrictWait" -- uncapped tick wait AND a compressor section that
+ *                     waits at the closed gate: DEADLOCK (Linux order).
+ *
+ * Order: "linux" -- SmashHeap::lock(): close gate, drain, pauseForFork (tick
+ *                   wait), uffd scan, store locks, fork.
+ *        "macos" -- pauseForFork (atfork prepare) first, then lock(): gate.
  *
  * Mode: "uffd"    -- uffdPrepareFork scans P under the page lock (serializes
  *                    any restore already holding it) and protects COMPRESSED
@@ -69,32 +74,36 @@
  *)
 EXTENDS Integers, TLC
 
-CONSTANTS Variant, Mode, MaxW, MaxCW, MaxComp, MaxFault, ExemptComp, Free
+CONSTANTS Variant, Mode, Order, MaxW, MaxCW, MaxComp, MaxFault, MaxTick, ExemptComp, Strict, Free
 
 NONE == -1
-IsGate == Variant = "gate"
+IsGate == Variant \in {"gate", "gateCapped", "gateStrictWait"}
+\* pauseForFork waits for the in-flight compressor tick: uncapped since 00814fb;
+\* capped at 50 ms before (modeled as no wait).
+TickWaitUncapped == Variant \in {"gate", "gateStrictWait"}
 \* restore step sequence shared by T (gated app restorer) and R (exempt compressor)
 
 VARIABLES
   st, prot, present, bval, blob, data, lock,
   paused, storeLocked, scanned, gate,
-  pcP, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live,
+  pcP, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live, inTick, nTick,
   forked, cst, cprot, cpresent, cbval, cblob, cdata, clock, nCW, clive
 
 vars == << st, prot, present, bval, blob, data, lock, paused, storeLocked,
            scanned, gate, pcP, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live,
-           forked, cst, cprot, cpresent, cbval, cblob, cdata, clock, nCW, clive >>
+           inTick, nTick, forked, cst, cprot, cpresent, cbval, cblob, cdata, clock, nCW, clive >>
 parentVars == << st, prot, present, bval, blob, data, lock, paused,
                  storeLocked, scanned, gate, pcP, pcB, pcT, pcR, pcF, scratch,
-                 nW, nComp, nFault, live >>
+                 nW, nComp, nFault, live, inTick, nTick >>
 childVars == << forked, cst, cprot, cpresent, cbval, cblob, cdata, clock, nCW, clive >>
 
 Init ==
   /\ st = "ACTIVE" /\ prot = "RW" /\ present = TRUE
   /\ bval = 1 /\ blob = NONE /\ data = 1 /\ lock = "free"
   /\ paused = FALSE /\ storeLocked = FALSE /\ scanned = FALSE /\ gate = "open"
-  /\ pcP = IF IsGate THEN "PGate" ELSE "P0"
-  /\ pcB = "B0" /\ pcT = "T0" /\ pcR = "R0" /\ pcF = "F0" /\ scratch = NONE
+  /\ pcP = IF IsGate /\ Order = "linux" THEN "PGate" ELSE "P0"
+  /\ pcB = "B0" /\ pcT = "T0" /\ pcR = "K0" /\ pcF = "F0" /\ scratch = NONE
+  /\ inTick = FALSE /\ nTick = 0
   /\ nW = 0 /\ nComp = 0 /\ nFault = 0 /\ live = "live"
   /\ forked = FALSE /\ cst = "none" /\ cprot = "NONE" /\ cpresent = FALSE
   /\ cbval = NONE /\ cblob = NONE /\ cdata = NONE /\ clock = "free" /\ nCW = 0
@@ -106,13 +115,13 @@ U(vs) == UNCHANGED vs
 W == /\ ~forked /\ live = "live" /\ nW < MaxW /\ present /\ prot = "RW"
      /\ data' = data + 1 /\ bval' = data + 1 /\ nW' = nW + 1
      /\ U(<< st, prot, present, blob, lock, paused, storeLocked, scanned, gate,
-             pcP, pcB, pcT, pcR, pcF, scratch, nComp, nFault, live >>) /\ U(childVars)
+             pcP, pcB, pcT, pcR, pcF, scratch, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 Comp == /\ ~forked /\ nComp < MaxComp /\ st = "ACTIVE" /\ lock = "free"
         /\ present /\ prot = "RW"
         /\ st' = "SHADOW" /\ blob' = bval /\ nComp' = nComp + 1
         /\ U(<< prot, present, bval, data, lock, paused, storeLocked, scanned, gate,
-                pcP, pcB, pcT, pcR, pcF, scratch, nW, nFault, live >>) /\ U(childVars)
+                pcP, pcB, pcT, pcR, pcF, scratch, nW, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 \* Phase B. uffd: MOVE out after a forkPending() check under the lock.
 \* classic: PROT_READ, compare, PROT_NONE + decommit (no forkPending check:
@@ -121,13 +130,13 @@ B0 == /\ ~forked /\ pcB = "B0" /\ st = "SHADOW"
       /\ (Variant = "buggyB" => ~paused)      \* buggyB: check before the lock
       /\ pcB' = "Block"
       /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-              gate, pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              gate, pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 Block == /\ ~forked /\ pcB = "Block" /\ lock = "free"
          /\ IF st /= "SHADOW"
               THEN /\ pcB' = "B0" /\ UNCHANGED lock
               ELSE /\ lock' = "B" /\ pcB' = IF Mode = "uffd" THEN "BCheck" ELSE "BRO"
          /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-                 pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                 pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 BCheck == /\ ~forked /\ pcB = "BCheck"
           /\ IF Variant /= "buggyB" /\ paused             \* forkPending() under lock
                THEN /\ lock' = "free" /\ pcB' = "B0"
@@ -135,7 +144,7 @@ BCheck == /\ ~forked /\ pcB = "BCheck"
                ELSE /\ present' = FALSE /\ scratch' = bval /\ pcB' = "BCmp"  \* MOVE out
                     /\ UNCHANGED lock
           /\ U(<< st, prot, bval, blob, data, paused, storeLocked, scanned, gate,
-                  pcP, pcT, pcR, pcF, nW, nComp, nFault, live >>) /\ U(childVars)
+                  pcP, pcT, pcR, pcF, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 BCmp == /\ ~forked /\ pcB = "BCmp"
         /\ IF scratch = blob
              THEN /\ st' = "COMPRESSED" /\ UNCHANGED << present, bval, blob >>
@@ -143,11 +152,11 @@ BCmp == /\ ~forked /\ pcB = "BCmp"
                   /\ blob' = NONE
         /\ lock' = "free" /\ pcB' = "B0" /\ scratch' = NONE
         /\ U(<< prot, data, paused, storeLocked, scanned, gate, pcP, pcT, pcR, pcF,
-                nW, nComp, nFault, live >>) /\ U(childVars)
+                nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 BRO == /\ ~forked /\ pcB = "BRO"
        /\ prot' = "RO" /\ pcB' = "BCmpC"
        /\ U(<< st, present, bval, blob, data, lock, paused, storeLocked, scanned, gate,
-               pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+               pcP, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 BCmpC == /\ ~forked /\ pcB = "BCmpC"
          /\ IF bval = blob
               THEN /\ st' = "COMPRESSED" /\ prot' = "NONE" /\ present' = FALSE
@@ -156,7 +165,7 @@ BCmpC == /\ ~forked /\ pcB = "BCmpC"
                    /\ UNCHANGED << present, bval >>
          /\ lock' = "free" /\ pcB' = "B0"
          /\ U(<< data, paused, storeLocked, scanned, gate, pcP, pcT, pcR, pcF, scratch,
-                 nW, nComp, nFault, live >>) /\ U(childVars)
+                 nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 \* ---- restore steps, shared by T (gated) and R (exempt compressor) ----
 \* x = "T" | "R"; pcx is the actor's pc variable value; mk sets it.
@@ -171,96 +180,150 @@ T0 == /\ ~forked /\ pcT = "T0" /\ nFault < MaxFault /\ live = "live"
                                (IsGate => gate = "open"))
       /\ pcT' = "T1" /\ nFault' = nFault + 1
       /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcR, pcF, scratch, nW, nComp, live >>) /\ U(childVars)
+              pcP, pcB, pcR, pcF, scratch, nW, nComp, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 T1 == /\ ~forked /\ pcT = "T1" /\ RestoreCopy /\ pcT' = "T2"
       /\ U(<< st, prot, blob, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 T2 == /\ ~forked /\ pcT = "T2"   \* mprotect RW (no-op if already RW)
       /\ prot' = "RW"
       /\ pcT' = IF Variant = "publishFirst" THEN "TPub" ELSE "T3"
       /\ U(<< st, present, bval, blob, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 \* releaseBlob (shard lock) -> compressed_ = {} -> ACTIVE, unlock, leave gate
 T3 == /\ ~forked /\ pcT = "T3" /\ ~storeLocked
       /\ pcT' = "T3b"
       /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-              gate, pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              gate, pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 T3b == /\ ~forked /\ pcT = "T3b"
        /\ blob' = NONE /\ pcT' = "T4"
        /\ U(<< st, prot, present, bval, data, lock, paused, storeLocked, scanned, gate,
-               pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+               pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 T4 == /\ ~forked /\ pcT = "T4"
       /\ st' = "ACTIVE" /\ lock' = "free" /\ pcT' = "T0"
       /\ U(<< prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 TPub == /\ ~forked /\ pcT = "TPub"
         /\ blob' = NONE /\ st' = "ACTIVE" /\ lock' = "free" /\ pcT' = "TRel"
         /\ U(<< prot, present, bval, data, paused, storeLocked, scanned, gate,
-                pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 TRel == /\ ~forked /\ pcT = "TRel" /\ ~storeLocked
         /\ pcT' = "T0"
         /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-                gate, pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                gate, pcP, pcB, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
-\* Exempt compressor-thread restore (only if ExemptComp): passes a closed
-\* gate; checks forkPending() under the page lock before restoring.
-R0 == /\ ExemptComp /\ ~forked /\ pcR = "R0" /\ nFault < MaxFault /\ live = "live"
-      /\ RestoreStart("R", pcR, TRUE)
-      /\ pcR' = "RCheck" /\ nFault' = nFault + 1
-      /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcF, scratch, nW, nComp, live >>) /\ U(childVars)
-RCheck == /\ ~forked /\ pcR = "RCheck"
-          /\ IF paused THEN /\ lock' = "free" /\ pcR' = "R0"
-                       ELSE /\ pcR' = "R1" /\ UNCHANGED lock
-          /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-                  pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+\* ---- compressor tick K (coordEntry / tick(), 00814fb) ----
+\* Publishes in_tick_ THEN checks paused_ (Dekker, SmashForkPause), then
+\* during the tick either
+\*   R: a compressor thread FAULTS on P (libc reading heap memory: tz state,
+\*      a setenv'd string) -> handleFault's restore, EXEMPT from the gate
+\*      (ExemptComp), drained by pauseForFork's in_tick_ wait; or
+\*   S: makeInert / the futex-waiter scan's pin settle (Strict): tryEnter
+\*      the gate (00814fb: bail if closed, retry a later tick);
+\*      gateCapped/gateStrictWait: enter() waits while closed (b1ecca3).
+KU == << st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
+         gate, pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>
+SSection == {"SLock", "S1", "S2", "S3", "S4", "SLeave"}
+K0 == /\ ~forked /\ pcR = "K0" /\ nTick < MaxTick /\ (ExemptComp \/ Strict)
+      /\ inTick' = TRUE /\ nTick' = nTick + 1 /\ pcR' = "KChk"
+      /\ U(KU) /\ U(childVars)
+KChk == /\ ~forked /\ pcR = "KChk"
+        /\ IF paused THEN /\ inTick' = FALSE /\ pcR' = "K0"
+                     ELSE /\ pcR' = "KAct" /\ UNCHANGED inTick
+        /\ U(KU) /\ U(childVars) /\ U(nTick)
+KAct == /\ ~forked /\ pcR = "KAct"
+        /\ \/ /\ ExemptComp /\ live = "live" /\ st = "COMPRESSED" /\ (prot = "NONE" \/ ~present)
+              /\ pcR' = "RLock"
+           \/ /\ Strict /\ st = "COMPRESSED" /\ pcR' = "SEnter"
+           \/ pcR' = "KEnd"
+        /\ U(KU) /\ U(childVars) /\ U(<< inTick, nTick >>)
+KEnd == /\ ~forked /\ pcR = "KEnd" /\ inTick' = FALSE /\ pcR' = "K0"
+        /\ U(KU) /\ U(childVars) /\ U(nTick)
+\* R: handleFault on a compressor thread (no gate wait).
+RLock == /\ ~forked /\ pcR = "RLock" /\ lock = "free"
+         /\ IF st = "COMPRESSED" THEN /\ lock' = "R" /\ pcR' = "R1"
+                                  ELSE /\ pcR' = "KEnd" /\ UNCHANGED lock
+         /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
+                 pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>)
+         /\ U(childVars) /\ U(<< inTick, nTick >>)
 R1 == /\ ~forked /\ pcR = "R1" /\ RestoreCopy /\ pcR' = "R2"
       /\ U(<< st, prot, blob, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 R2 == /\ ~forked /\ pcR = "R2" /\ prot' = "RW" /\ pcR' = "R3"
       /\ U(<< st, present, bval, blob, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 R3 == /\ ~forked /\ pcR = "R3" /\ ~storeLocked /\ blob' = NONE /\ pcR' = "R4"
       /\ U(<< st, prot, present, bval, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
-R4 == /\ ~forked /\ pcR = "R4" /\ st' = "ACTIVE" /\ lock' = "free" /\ pcR' = "R0"
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+R4 == /\ ~forked /\ pcR = "R4" /\ st' = "ACTIVE" /\ lock' = "free" /\ pcR' = "KEnd"
       /\ U(<< prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+\* S: makeInert / waiter-scan pin settle through the gate.
+SEnter == /\ ~forked /\ pcR = "SEnter"
+          /\ (gate = "open" \/ Variant = "gate")      \* enter() waits; tryEnter() never does
+          /\ pcR' = IF gate = "open" THEN "SLock" ELSE "KEnd"   \* closed: bail, retry later
+          /\ U(KU) /\ U(childVars) /\ U(<< inTick, nTick >>)
+SLock == /\ ~forked /\ pcR = "SLock" /\ lock = "free"
+         /\ IF st = "COMPRESSED" THEN /\ lock' = "S" /\ pcR' = "S1"
+                                  ELSE /\ pcR' = "SLeave" /\ UNCHANGED lock
+         /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
+                 pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>)
+         /\ U(childVars) /\ U(<< inTick, nTick >>)
+S1 == /\ ~forked /\ pcR = "S1" /\ RestoreCopy /\ pcR' = "S2"
+      /\ U(<< st, prot, blob, data, lock, paused, storeLocked, scanned, gate,
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+S2 == /\ ~forked /\ pcR = "S2" /\ prot' = "RW" /\ pcR' = "S3"
+      /\ U(<< st, present, bval, blob, data, lock, paused, storeLocked, scanned, gate,
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+S3 == /\ ~forked /\ pcR = "S3" /\ ~storeLocked /\ blob' = NONE /\ pcR' = "S4"
+      /\ U(<< st, prot, present, bval, data, lock, paused, storeLocked, scanned, gate,
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+S4 == /\ ~forked /\ pcR = "S4" /\ st' = "ACTIVE" /\ lock' = "free" /\ pcR' = "SLeave"
+      /\ U(<< prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
+              pcP, pcB, pcT, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+SLeave == /\ ~forked /\ pcR = "SLeave" /\ pcR' = "KEnd"
+          /\ U(KU) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 \* Large-block free (only if Free): large_alloc.h deallocate clears the
 \* page_map entry (block unreachable), then releaseCompressedPages: page lock,
 \* releaseBlob (shard lock), compressed_ = {}, EMPTY, unlock; then the block
 \* goes to the cache / free list (commitPages + zero-fill): reusable.
-F0 == /\ Free /\ ~forked /\ pcF = "F0" /\ live = "live" /\ pcT = "T0" /\ pcR = "R0"
+F0 == /\ Free /\ ~forked /\ pcF = "F0" /\ live = "live" /\ pcT = "T0"
       /\ live' = "freeing" /\ pcF' = "F1"
       /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-              gate, pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault >>) /\ U(childVars)
+              gate, pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 F1 == /\ ~forked /\ pcF = "F1" /\ lock = "free" /\ lock' = "F" /\ pcF' = "F2"
       /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 F2 == /\ ~forked /\ pcF = "F2" /\ ~storeLocked /\ blob' = NONE /\ pcF' = "F3"
       /\ U(<< st, prot, present, bval, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 F3 == /\ ~forked /\ pcF = "F3" /\ st' = "EMPTY" /\ lock' = "free" /\ pcF' = "F4"
       /\ U(<< prot, present, bval, blob, data, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 F4 == /\ ~forked /\ pcF = "F4"
       /\ prot' = "RW" /\ present' = TRUE /\ bval' = 0 /\ live' = "free" /\ pcF' = "F5"
       /\ U(<< st, blob, data, lock, paused, storeLocked, scanned, gate,
-              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault >>) /\ U(childVars)
+              pcP, pcB, pcT, pcR, scratch, nW, nComp, nFault >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 \* ---------------- forking thread ----------------
 \* gate: close the gate, then wait for every gated section in flight.
 PGate == /\ pcP = "PGate" /\ gate' = "closed" /\ pcP' = "PDrain"
          /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-                 pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
-PDrain == /\ pcP = "PDrain" /\ pcT = "T0" /\ pcP' = "P0"
+                 pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+PDrain == /\ pcP = "PDrain" /\ pcT = "T0" /\ pcR \notin SSection
+          /\ pcP' = IF Order = "macos" THEN "PStore" ELSE "P0"
           /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned,
-                  gate, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                  gate, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 \* pauseForFork: paused_ := TRUE (its in_tick_ wait is capped: modeled as none)
-P0 == /\ pcP = "P0" /\ paused' = TRUE /\ pcP' = IF Mode = "uffd" THEN "PScan" ELSE "PStore"
+P0 == /\ pcP = "P0" /\ paused' = TRUE /\ pcP' = "PWait"
       /\ U(<< st, prot, present, bval, blob, data, lock, storeLocked, scanned, gate,
-              pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+              pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
+\* pauseForFork: wait for the in-flight tick (uncapped since 00814fb).
+PWait == /\ pcP = "PWait" /\ (TickWaitUncapped => ~inTick)
+         /\ pcP' = IF IsGate /\ Order = "macos" THEN "PGate"
+                   ELSE IF Mode = "uffd" THEN "PScan" ELSE "PStore"
+         /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked, scanned, gate,
+                 pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 PScan == /\ pcP = "PScan"
          /\ IF Variant = "buggyScan"
               THEN IF st = "COMPRESSED"
@@ -272,7 +335,7 @@ PScan == /\ pcP = "PScan"
                           /\ UNCHANGED scanned
                      ELSE /\ scanned' = TRUE /\ pcP' = "PStore" /\ UNCHANGED lock
          /\ U(<< st, prot, present, bval, blob, data, paused, storeLocked, gate,
-                 pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                 pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 \* protectForFork: PROT_NONE; if that fails (VMA cap) the FORKING thread
 \* restores the page itself (restoreCompressedLocked, exempt from the gate).
 PLocked == /\ pcP = "PLocked"
@@ -283,12 +346,12 @@ PLocked == /\ pcP = "PLocked"
                  /\ blob' = NONE /\ st' = "ACTIVE"
            /\ lock' = "free" /\ scanned' = TRUE /\ pcP' = "PStore"
            /\ U(<< data, paused, storeLocked, gate, pcB, pcT, pcR, pcF, scratch,
-                   nW, nComp, nFault, live >>) /\ U(childVars)
+                   nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 PStore == /\ pcP = "PStore"
           /\ (Variant = "waitRestores" => pcT = "T0")   \* wait for in-flight restores
           /\ storeLocked' = TRUE /\ pcP' = "PFork"
           /\ U(<< st, prot, present, bval, blob, data, lock, paused, scanned, gate,
-                  pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars)
+                  pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>) /\ U(childVars) /\ U(<< inTick, nTick >>)
 
 \* fork() + resetForFork (releaseForeignForFork [+ reconcile]; gate reset).
 Reconciled(s, b, p, pr) ==
@@ -304,7 +367,8 @@ PForkOK == /\ pcP = "PFork" /\ pcP' = "Done" /\ forked' = TRUE
            /\ cdata' = data /\ clock' = "free" /\ nCW' = 0
            /\ clive' = live                             \* "freeing" = leaked in the child
            /\ U(<< st, prot, present, bval, blob, data, lock, paused, storeLocked,
-                   scanned, gate, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live >>)
+                   scanned, gate, pcB, pcT, pcR, pcF, scratch, nW, nComp, nFault, live,
+                   inTick, nTick >>)
 
 \* ---------------- child ----------------
 \* The child may reuse a block the parent had fully freed (on its free list).
@@ -334,9 +398,15 @@ CSettle == /\ forked /\ clock = "free" /\ cst = "COMPRESSED"
            /\ CRestore(IF cblob = NONE THEN 0 ELSE cblob)
            /\ U(<< cdata, clock, nCW, forked, clive >>) /\ U(parentVars)
 
+\* After fork() the parent and the bounded child actors run out of steps: allow
+\* stuttering there ONLY, so TLC run without -deadlock reports any state before
+\* the fork in which nothing (in particular the forking thread) can move.
+Done == pcP = "Done" /\ UNCHANGED vars
+
 Next == \/ W \/ Comp \/ B0 \/ Block \/ BCheck \/ BCmp \/ BRO \/ BCmpC
         \/ T0 \/ T1 \/ T2 \/ T3 \/ T3b \/ T4 \/ TPub \/ TRel
-        \/ R0 \/ RCheck \/ R1 \/ R2 \/ R3 \/ R4
+        \/ K0 \/ KChk \/ KAct \/ KEnd \/ RLock \/ R1 \/ R2 \/ R3 \/ R4
+        \/ SEnter \/ SLock \/ S1 \/ S2 \/ S3 \/ S4 \/ SLeave \/ PWait \/ Done
         \/ F0 \/ F1 \/ F2 \/ F3 \/ F4
         \/ PGate \/ PDrain \/ P0 \/ PScan \/ PLocked \/ PStore \/ PForkOK
         \/ CAlloc \/ CW \/ CFault \/ CPf \/ CSettle

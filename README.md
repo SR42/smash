@@ -189,7 +189,7 @@ What is *not* proven:
 - syscall EFAULT retry;
 - liveness: no TLC run checks a liveness property.
 
-The TLC runs are bounded, and `SmashCore.cfg` is not exhausted. See [model/README.md](model/README.md).
+The TLC runs are bounded (every configuration is exhausted at its stated bounds, `SmashCore.cfg` at 951M distinct states). See [model/README.md](model/README.md).
 
 ## Options worth knowing
 

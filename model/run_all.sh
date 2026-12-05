@@ -4,7 +4,8 @@
 # TLC runs every *.cfg against its module (module = cfg name up to the first
 # '_'), from a scratch copy so TLC artifacts never land here. Terminating
 # (bounded, run-to-completion) models are run with -deadlock; the others keep
-# deadlock checking on. Then every *.lean is checked with `lean` and its
+# deadlock checking on (a cfg with a "\* CHECK-DEADLOCK" line overrides
+# that: the model then allows stuttering only in its intended final states). Then every *.lean is checked with `lean` and its
 # `#print axioms` lines are reported. Env: TLC_TIMEOUT (s, default 1800),
 # SKIP_TLC=1, SKIP_LEAN=1, ONLY=<Module> (TLC only that module),
 # EXCLUDE="<cfg base names>" (skip those cfgs).
@@ -25,6 +26,8 @@ if [ "${SKIP_TLC:-0}" != 1 ]; then
     [ -n "${ONLY:-}" ] && [ "$mod" != "$ONLY" ] && continue
     case " ${EXCLUDE:-} " in *" $base "*) echo "TLC | $base | skipped (EXCLUDE)"; continue;; esac
     extra=""; case " $TERMINATING " in *" $mod "*) extra=-deadlock;; esac
+    # A cfg containing the line "\* CHECK-DEADLOCK" keeps deadlock checking on.
+    grep -qF "CHECK-DEADLOCK" "$cfg" && extra=""
     t0=$(date +%s)
     ( cd "$WORK" && perl -e 'alarm shift; exec @ARGV' "${TLC_TIMEOUT:-1800}" \
         java -XX:+UseParallelGC -Xmx16g -jar "$JAR" -workers "$W" $extra \
