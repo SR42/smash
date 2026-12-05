@@ -254,3 +254,8 @@ theorem fixed_trace_safe : SafetyInv fixedTrace := by
   apply wf_implies_safety
   -- reachable from init via WF-preserving fixed-mode transitions
   exact allocPop_pres _ (decProcess_fixed_pres _ (appFree_pres _ (compressReclaim_pres _ init_wf)))
+
+#print axioms wf_implies_safety
+#print axioms fixed_mode_safe
+#print axioms buggy_violates_safety
+#print axioms fixed_trace_safe

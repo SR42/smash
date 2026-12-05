@@ -248,3 +248,8 @@ theorem locked_same_schedule_safe :
     NoCorrupt (stepPop Variant.locked (stepPushBegin init)) := by
   unfold NoCorrupt stepPop stepPushBegin init
   decide
+
+#print axioms locked_inv_implies_safe
+#print axioms locked_mutual_exclusion
+#print axioms unlocked_violates_safe
+#print axioms locked_same_schedule_safe

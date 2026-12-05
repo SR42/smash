@@ -267,3 +267,8 @@ theorem fixed_same_schedule_safe :
           (stepEscalate init))) := by
   unfold NoProtNoneRead stepWorkerSnapshot stepWorkerCapture stepEscalate postProt init
   decide
+
+#print axioms fixed_inv_implies_safe
+#print axioms backed_inv_implies_safe
+#print axioms guarded_violates_safe
+#print axioms fixed_same_schedule_safe

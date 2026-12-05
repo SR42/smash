@@ -174,7 +174,22 @@ smash can be switched off inside a running process, by hand or automatically, wi
 
 Details, and what is and isn't covered, are in [agents/safety.md](agents/safety.md).
 
-**Formal models.** `model/` holds TLA+ models and Lean 4 proofs of smash's page state machine and of specific races that caused real bugs. The Lean proofs are machine-checked and use no `sorry`. `SmashCoreConc.lean` proves that, in the model, a page is never marked ACTIVE while still protected, and that a compressed page is always inaccessible, has its compressed copy, and holds no physical memory. This holds for any number of pages and threads and every interleaving. (The code has one known race outside this abstraction: a batched Phase 3 `mprotect` can leave a just-restored ACTIVE page read-only until its next write fault. The kill switch repairs it.) Other proofs cover the decompress-on-fault restore (no reader sees a readable page before its data is in place), the fork-pause handshake (a fork never lands mid-tick), the deferred-reclaim snapshot, the external-mapping munmap race, the free-pool race, and creating worker threads early. Each bug model also has its pre-fix variant, which TLC shows violates the property. What is *not* proven: that the C++ code matches the models (they are hand-written abstractions, with no refinement proof); sequentially consistent memory is assumed; the userfaultfd path, the compression codecs, the kill switch, and liveness under the `vm.max_map_count` limit are not modeled; and the TLC runs of the larger models are bounded. See [model/README.md](model/README.md).
+**Formal models.** `model/` holds TLA+ models and Lean 4 proofs of smash's page state machine and of specific races that caused real bugs. The Lean proofs are machine-checked and use no `sorry`. `SmashCoreConc.lean` proves that, in the model, a page is never marked ACTIVE while still protected, and that a compressed page is always inaccessible, has its compressed copy, and holds no physical memory. This holds for any number of pages and threads and every interleaving. (The code has one known race outside this abstraction: a batched Phase 3 `mprotect` can leave a just-restored ACTIVE page read-only until its next write fault. The kill switch repairs it.) Other proofs cover the decompress-on-fault restore (no reader sees a readable page before its data is in place), the fork-pause handshake (a fork never lands mid-tick), the deferred-reclaim snapshot, the external-mapping munmap race, the free-pool race, and creating worker threads early. Each bug model also has its pre-fix variant, which TLC shows violates the property. The 2026-12 audit added models, each with a buggy and a fixed variant and a Lean proof (propext only):
+- the default deferred-reclaim lifecycle with data, including the userfaultfd MOVE path and the proof that Phase B's content compare is what makes the unprotected snapshot safe;
+- third-party restores (prefetch, the kill-switch drain) on every platform's restore mechanism, including #156's macOS alias write;
+- fork() against an in-flight restore;
+- the non-deferred give-up write-back;
+- the uffd MOVE-back failure path;
+- #153's page-lock token across fork.
+
+What is *not* proven:
+- that the C++ code matches the models (they are hand-written abstractions, with no refinement proof);
+- weak (ARM64) memory ordering: sequentially consistent memory is assumed;
+- the compression codecs;
+- syscall EFAULT retry;
+- liveness: no TLC run checks a liveness property.
+
+The TLC runs are bounded (every configuration is exhausted at its stated bounds, `SmashCore.cfg` at 951M distinct states). See [model/README.md](model/README.md).
 
 ## Options worth knowing
 

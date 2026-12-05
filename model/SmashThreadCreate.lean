@@ -127,3 +127,8 @@ theorem sweep_preserves_inv (s : State) (h : inductiveInv s) (b : Bool) :
   constructor
   · rw [sweep_preserves_wc]; exact h.1
   · simp [stepDeferredSweep]; exact h.2
+
+#print axioms mcw_preserves_safe
+#print axioms safety_after_mcw
+#print axioms init_safe
+#print axioms inv_implies_safe
