@@ -254,7 +254,41 @@ int smashFaultSignal() {
     _exit(4);
 }
 
+#ifdef __linux__
+// Hang diagnostic: a child still alive after 60 s prints where each of its
+// threads is (kernel wait channel, syscall, user pc) and exits 6, instead of
+// the whole test timing out silently.
+void dumpThreadsAndExit(int) {
+    char line[512];
+    DIR* d = opendir("/proc/self/task");
+    while (d) {
+        dirent* e = readdir(d);
+        if (!e) break;
+        if (e->d_name[0] == '.') continue;
+        const char* files[] = {"wchan", "syscall", "stat"};
+        for (const char* f : files) {
+            snprintf(line, sizeof line, "/proc/self/task/%s/%s", e->d_name, f);
+            int fd = open(line, O_RDONLY);
+            if (fd < 0) continue;
+            ssize_t n = read(fd, line, sizeof line - 2);
+            close(fd);
+            if (n <= 0) continue;
+            line[n] = 0;
+            char out[640];
+            int m = snprintf(out, sizeof out, "[hang] tid %s %s: %s%s", e->d_name, f, line,
+                             line[n - 1] == '\n' ? "" : "\n");
+            (void)!write(2, out, static_cast<size_t>(m));
+        }
+    }
+    _exit(6);
+}
+#endif
+
 int runFatalChild(FatalShared* sh) {
+#ifdef __linux__
+    signal(SIGALRM, dumpThreadsAndExit);
+    alarm(60);
+#endif
     struct rlimit no_core{0, 0};
     setrlimit(RLIMIT_CORE, &no_core);  // the expected death needs no core file
     if (!setupCompressed()) { sh->ready.store(-1); return 77; }
@@ -378,7 +412,7 @@ int runFatal(const char* self) {
         if (!strcmp(who, "unknown")) ++unknown;
         const bool ok = WIFSIGNALED(st) && WTERMSIG(st) == a_sig && sh.ready.load() == 1 &&
                         sh.rd.bad.load() == 0 && strcmp(who, "OTHER") != 0;
-        std::printf("child %d: %s %d (expected signal %d) crashed_thread=%s reader_pages=%llu bad=%llu %s\n", k,
+        std::printf("child %d: ready=%d %s %d (expected signal %d) crashed_thread=%s reader_pages=%llu bad=%llu %s\n", k, sh.ready.load(),
                     WIFSIGNALED(st) ? "signal" : "exit", WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st),
                     a_sig, who, sh.rd.pages.load(), sh.rd.bad.load(), ok ? "ok" : "WRONG");
         if (!ok) ++failures;
