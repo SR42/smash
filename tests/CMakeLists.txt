@@ -1482,7 +1482,7 @@ target_link_libraries(uffd_restore_failsafe_test PRIVATE alloc8::headers lz4_sta
 if(APPLE)
   target_compile_options(uffd_restore_failsafe_test PRIVATE -ftls-model=initial-exec)
 endif()
-foreach(_mode single batch fatal)
+foreach(_mode single batch fatal zp-race)
   add_test(NAME test_uffd_restore_failsafe_${_mode} COMMAND uffd_restore_failsafe_test ${_mode})
   set_tests_properties(test_uffd_restore_failsafe_${_mode} PROPERTIES
     ENVIRONMENT "SMASH_NO_ATEXIT=1;SMASH_UFFD=1;SMASH_RECOMPRESS_BACKOFF=0;SMASH_COLD_TIMEOUT_SEC=1;SMASH_FIXAV=0"

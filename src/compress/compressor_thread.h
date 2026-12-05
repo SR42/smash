@@ -976,6 +976,11 @@ private:
     bool selfMemRestore(void* dst, const void* src) {
 #ifdef SMASH_TEST_HOOKS
         if (s_test_restore_fail_.load(std::memory_order_relaxed) & 4) { errno = ENOMEM; return false; }
+        if (s_test_selfmem_fail_n_.load(std::memory_order_relaxed) > 0 &&
+            s_test_selfmem_fail_n_.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            errno = ENOMEM;
+            return false;
+        }
 #endif
 #ifdef __linux__
         if (self_mem_fd_ < 0)
@@ -1016,6 +1021,15 @@ private:
         int copy_err = 0;
         uffd_moveback_fail_.fetch_add(1, std::memory_order_relaxed);
         constexpr int kRounds = 50;  // ~50 ms with the 1 ms backoff: ride out a transient ENOMEM
+        // Set once step 3 has made the page PROT_NONE. From then on it stays
+        // PROT_NONE until the data is back in it: a failed fill can leave the
+        // zero page mapped, and making the page RW between rounds let an app
+        // thread read that zero page, and lose a store to it when a later
+        // round's write overwrote it (formal audit, SmashUffdMoveBack
+        // chain159_buggy). Every step below works on a PROT_NONE page
+        // (UFFDIO_COPY needs no access, /proc/self/mem uses FOLL_FORCE), and
+        // an app access meanwhile faults (SIGSEGV) and waits for our lock.
+        bool none = false;
         for (int round = 0; round < kRounds; ++round) {
             if (round) {
                 struct timespec ts{0, 1000 * 1000};
@@ -1032,23 +1046,18 @@ private:
             //    it): overwrite it in place.
             if (selfMemRestore(page_addr, scratch)) break;
             // 3. Still MISSING: make it PROT_NONE so no thread can read the
-            //    zero page about to be mapped, map the zero page, overwrite
-            //    it through /proc/self/mem (FOLL_FORCE copies it on write),
-            //    then make it RW again. An access meanwhile faults
-            //    (SIGSEGV) and waits for the page lock we hold.
-            if (vm::protectPages(page_addr, kPageSize, false, false)) {
-                const bool ok = uffdResolve(page_addr) && selfMemRestore(page_addr, scratch);
-                if (vm::protectPages(page_addr, kPageSize, true, true)) {
-                    if (ok) break;
-                } else if (ok) {
-                    // Data is in place but the page stays PROT_NONE (VMA
-                    // cap): record it so the fault path unprotects it.
-                    prot_none_[i] = 1;
-                    break;
-                } else {
-                    prot_none_[i] = 1;
-                }
+            //    zero page about to be mapped, map the zero page, and
+            //    overwrite it through /proc/self/mem (FOLL_FORCE copies it
+            //    on write). The page is made RW only after the loop, once
+            //    the data is in place.
+            if (!none && vm::protectPages(page_addr, kPageSize, false, false)) {
+                none = true;
+                prot_none_[i] = 1;
             }
+            if (none && uffdResolve(page_addr) && selfMemRestore(page_addr, scratch)) break;
+#ifdef SMASH_TEST_HOOKS
+            if (auto cb = s_test_round_cb_.load(std::memory_order_relaxed)) cb(page_addr);
+#endif
             if (round == kRounds - 1) {
                 char b[224];
                 const int n = smash::safe_snprintf(
@@ -1060,6 +1069,10 @@ private:
                 abort();
             }
         }
+        // The data is in place: only now make a page step 3 protected
+        // accessible again. If that fails (VMA cap), prot_none_ stays set and
+        // the fault path unprotects it on the next access.
+        if (none && vm::protectPages(page_addr, kPageSize, true, true)) prot_none_[i] = 0;
         if (uffd_restore_fallback_.fetch_add(1, std::memory_order_relaxed) == 0) {
             char b[160];
             const int n = smash::safe_snprintf(b, sizeof(b),
@@ -2055,6 +2068,11 @@ public:
     static inline std::atomic<int> s_test_restore_fail_{0};
     static inline std::atomic<bool> s_test_no_rbatch_{false};
     static inline std::atomic<uint64_t> s_test_mismatch_restores_{0};
+    //   selfmem_fail_n:    the next N /proc/self/mem restore writes "fail"
+    //   round_cb:          called (page lock held) after every restore round
+    //                      that did not put the data back, with the page
+    static inline std::atomic<int> s_test_selfmem_fail_n_{0};
+    static inline std::atomic<void (*)(void*)> s_test_round_cb_{nullptr};
     void testUffdInit() { uffdInit(); }
     bool testUffdMode() const { return uffd_mode_; }
     static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks
