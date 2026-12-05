@@ -117,23 +117,6 @@ jobs:
         working-directory: smash
         run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
 
-      # DIAGNOSTIC (temporary): can makeResidentPageWritable be reached on
-      # arm64 Linux in any configuration? test_restore_order_resident (uffd
-      # off) takes no tracking faults there.
-      - name: "DIAG: restore_order resident variants (arm64)"
-        if: matrix.os == 'ubuntu-24.04-arm' && (success() || failure())
-        continue-on-error: true
-        working-directory: smash
-        run: |
-          for extra in "SMASH_UFFD=0" "SMASH_UFFD=0 SMASH_SOFTDIRTY=0" "SMASH_UFFD=1" "SMASH_UFFD=1 SMASH_SOFTDIRTY=0" "SMASH_UFFD=0 SMASH_SOFTDIRTY=0 SMASH_READ_CHECK=0"; do
-            for lo in 0 1; do
-              echo "=== $extra SMASH_LARGE_ONLY=$lo"
-              env LD_PRELOAD=$PWD/build/libsmash_testhooks.so SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
-                SMASH_TEST_RESTORE_GAP_US=5000 SMASH_LARGE_ONLY=$lo SMASH_TEST_FAIL_RESIDENT_MPROTECT=40 $extra \
-                timeout 170 build/tests/restore_order_test resident 2>&1 | grep -E "restore_order_test|SKIP" ; echo "rc=${PIPESTATUS[0]}"
-            done
-          done
-
       - name: Upload test results
         if: success() || failure()
         uses: actions/upload-artifact@v4

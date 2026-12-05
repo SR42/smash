@@ -1301,6 +1301,11 @@ foreach(_ro_lo 0 1)
       "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_NO_SELF_MEM=1")
     smash_restore_order_test(test_restore_order_fault_mprotfail${_ro_sfx} fault
       "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_PREFETCH=off" "SMASH_TEST_FAIL_RESTORE_MPROTECT=64")
+    # makeResidentPageWritable with soft-dirty off: with soft-dirty on, arm64
+    # Linux takes no tracking faults and the plain _resident case SKIPs there;
+    # this variant reaches the path on both Linux ISAs.
+    smash_restore_order_test(test_restore_order_resident_nosoftdirty${_ro_sfx} resident
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_SOFTDIRTY=0" "SMASH_TEST_FAIL_RESIDENT_MPROTECT=40")
   endif()
 endforeach()
 

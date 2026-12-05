@@ -31,7 +31,9 @@ REQUIRED = [
     ("#158 arm64 TBI fault address", r"test_tagged_fault(_large_only)?", "macos", 2),
     ("#156 macOS restore lost writes", r"test_restore_race_.*", "macos", 6),
     ("#167 restore ordering / makeResidentPageWritable", r"test_restore_order_.*", "macos", 14),
-    ("#167 restore ordering / makeResidentPageWritable", r"test_restore_order_.*", "linux", 20),
+    ("#167 restore ordering / makeResidentPageWritable", r"test_restore_order_.*", "linux", 22),
+    ("#167 makeResidentPageWritable, soft-dirty off", r"test_restore_order_resident_nosoftdirty(_large_only)?",
+     "linux", 2),
     ("#165 fork-child restore race", r"test_fork_restore_.*", "macos", 12),
     ("#165 fork-child restore race", r"test_fork_restore_.*", "linux", 22),
     ("#159 uffd double-failure data loss", r"test_uffd_restore_failsafe_.*", "linux", 3),
@@ -67,6 +69,12 @@ ALLOWED_SKIPS = [
     # three (none, prefetch, killswitch) must still PASS.
     (r"macos-", r"test_fork_restore_.*", r"\[\S+/pin\] SKIP: the futex-wait pin interposers are Linux-only",
      "pin restorer is Linux-only"),
+    # arm64 Linux with soft-dirty on (the default) takes no tracking faults, so
+    # the plain resident case cannot reach makeResidentPageWritable there; the
+    # required test_restore_order_resident_nosoftdirty* variants cover it.
+    (r"linux-aarch64", r"test_restore_order_resident(_large_only)?",
+     r"SKIP: restore_order_test resident: no tracking faults on this platform",
+     "no tracking faults with soft-dirty on (arm64); _nosoftdirty covers it"),
 ]
 
 
