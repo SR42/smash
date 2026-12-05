@@ -330,7 +330,7 @@ stated.
 | SmashRestoreRace: the restorer is the fault handler; readers only | restorers now include prefetch (4214-4330, cross-span, up to 8 pages per direction), makeInert (7062), drainAllForShutdown (8966), waiter scan (10627-10828). Writers matter, not only readers | △ `SmashRestoreThirdParty` |
 | SmashForkPause: NoForkDuringTick | pauseForFork / coordEntry 1802-1960 | ✔, but insufficient: `SmashForkRestore` |
 | uffdPrepareFork (MISSING never reaches the child) | 824-858: COMPRESSED and SHADOW checked under the page lock; every MOVE path checks `forkPending()` under the lock (4473, 4559, 4451) | ✔ `SmashForkRestore` "master" NoMissingLiveInChild (checked) |
-| a fork child with an in-flight restore | handleFault 10954 RW → 10982 `releaseBlob` (shard lock held by atfork prepare) → 10994 ACTIVE | **race**: `SmashForkRestore` |
+| a fork child with an in-flight restore | handleFault 10954 RW → 10982 `releaseBlob` (shard lock held by atfork prepare) → 10994 ACTIVE | **race on master**; fixed by the fork gate (b1ecca3): `SmashForkRestore` "gate" |
 | deferred madvise sweeper | 6633-6753: tryLock, recheck COMPRESSED + pending, PROT_NONE, decommit | ✔ (argued; same per-page pattern as SmashCore DecProcess) |
 | wait pins | checked under the page lock in compressPage (3100), escalate (2918), armReadCheck (991), Phase B (4824). flushPhase3Run mprotects after unlocking (2990-3013) | ✔ for data (argued); #150 and the Phase 3 gap are EFAULT/hang, not corruption |
 | #149 fast recompress of prefetched-untouched pages | `pf_mark_` only lowers floors (2671-2672); reclaim still goes through compressPage + Phase B compare | ✔ (argued); safe *because* of the compare (`SmashShadowReclaim`) |
@@ -345,12 +345,38 @@ stated.
    `SmashRestoreThirdParty`: checked and proven. Residual: the #156 fallback
    and the Linux fallback are still split (`_alias_fallback_buggy`,
    `_split_dropped_buggy`).
-2. **Fork-child restore window** (lost child write, or a zero page in the
-   child). `SmashForkRestore`: checked and proven. "Publish ACTIVE before
-   blocking" does **not** fix it (`_publishFirst_buggy`): fork() can land
-   between UFFDIO_COPY and the publish. Fixes that pass: resetForFork
-   reconciliation, and prepare waits for in-flight restores. No fix branch
-   implements either yet.
+2. **Fork-child restore window** (lost child write, or a zero page in the child).
+   **Fixed by the fork gate** (fix/fork-restore-window b1ecca3, `util/fork_gate.h`).
+   `SmashForkRestore` "gate" models the shipped ordering:
+   - the gate closes at the start of `SmashHeap::lock()`, before
+     `pauseForFork` and the uffd scan;
+   - it drains in-flight gated sections;
+   - it stays closed until `unlock()` / `resetInChild`.
+
+   Results:
+   - **TLC:** `_gate_uffd_fixed` passes exhaustively with an exempt
+     compressor-thread restore, the ungated large-block free and the forking
+     thread's own `protectForFork` restore. `_gate_classic_fixed` also passes.
+   - **Free path:** fork() mid-free is reachable. The child then leaks the
+     block (removed from `page_map`, not yet cached), and a block the parent
+     had fully freed is reusable in the child with coherent data. This
+     confirms the fix's claim.
+   - **Lean:** `gate_safe` (propext) for the gated restorer.
+   - **Residual** (`_gate_classic_exempt_buggy`, violated): in classic
+     (non-uffd) mode a compressor-thread restore that is exempt from the gate
+     is drained only by `pauseForFork`'s 50 ms-capped `in_tick_` wait, so
+     fork() can split it. uffd mode is safe: the scan serializes it
+     (reachability probe: never mid-restore at fork). The strict restorers
+     (makeInert, waiter-scan pin) are gated. Whether such a restore occurs in
+     practice is only argued, not verified. A grep of the restore call sites
+     found no compressor-thread restore of a COMPRESSED page outside
+     makeInert and the waiter pin, other than a compressor thread faulting on
+     app memory. One candidate is macOS `warmStdioBuffers`, but multithreaded
+     fork children are unsupported on macOS.
+   - Nested entries are argued: the outer section is already counted by the
+     drain.
+   - "Publish ACTIVE before blocking" is **not** a fix (`_publishFirst_buggy`);
+     reconciliation and wait-for-restores are alternatives that also pass.
 3. **Default deferred lifecycle with data** (unprotected snapshot + allocation
    on SHADOW pages). No new bug. `SmashShadowReclaim` proves the Phase B
    compare makes it safe for **any** blob, and shows that compare-first or
@@ -389,14 +415,18 @@ stated.
 | `SmashExternalRace_unlocked_buggy` | violated | **NoUnmappedRead is violated.** | 10 (at stop) | 5 | 5 |
 | `SmashForkPause_checkthenset_buggy` | violated | **NoForkDuringTick is violated.** | 20 (at stop) | 8 | 7 |
 | `SmashForkPause_setthencheck_fixed` | pass | No error (exhaustive) | 16 | 6 | - |
-| `SmashForkRestore_buggyB_nomissing_buggy` | violated | **NoMissingLiveInChild is violated.** | 290 (at stop) | 13 | 11 |
-| `SmashForkRestore_buggyScan_nomissing_buggy` | violated | **NoMissingLiveInChild is violated.** | 238 (at stop) | 12 | 9 |
-| `SmashForkRestore_master_coherent_buggy` | violated | **ChildCoherent is violated.** | 516 (at stop) | 19 | 16 |
-| `SmashForkRestore_master_nomissing_fixed` | pass | No error (exhaustive) | 946 | 31 | - |
-| `SmashForkRestore_master_nozero_buggy` | violated | **ChildNoZero is violated.** | 762 (at stop) | 24 | 19 |
-| `SmashForkRestore_publishFirst_buggy` | violated | **ChildCoherent is violated.** | 702 (at stop) | 20 | 16 |
-| `SmashForkRestore_reconcile_fixed` | pass | No error (exhaustive) | 832 | 30 | - |
-| `SmashForkRestore_waitRestores_fixed` | pass | No error (exhaustive) | 654 | 30 | - |
+| `SmashForkRestore_buggyB_nomissing_buggy` | violated | **NoMissingLiveInChild is violated.** | 299 (at stop) | 13 | 11 |
+| `SmashForkRestore_buggyScan_nomissing_buggy` | violated | **NoMissingLiveInChild is violated.** | 262 (at stop) | 12 | 9 |
+| `SmashForkRestore_gate_classic_exempt_buggy` | violated | **ChildCoherent is violated.** | 761 (at stop) | 21 | 19 |
+| `SmashForkRestore_gate_classic_fixed` | pass | No error (exhaustive) | 2182 | 37 | - |
+| `SmashForkRestore_gate_uffd_fixed` | pass | No error (exhaustive) | 3438 | 32 | - |
+| `SmashForkRestore_master_classic_coherent_buggy` | violated | **ChildCoherent is violated.** | 399 (at stop) | 18 | 16 |
+| `SmashForkRestore_master_coherent_buggy` | violated | **ChildCoherent is violated.** | 577 (at stop) | 19 | 16 |
+| `SmashForkRestore_master_nomissing_fixed` | pass | No error (exhaustive) | 994 | 31 | - |
+| `SmashForkRestore_master_nozero_buggy` | violated | **ChildNoZero is violated.** | 814 (at stop) | 24 | 17 |
+| `SmashForkRestore_publishFirst_buggy` | violated | **ChildCoherent is violated.** | 729 (at stop) | 20 | 16 |
+| `SmashForkRestore_reconcile_fixed` | pass | No error (exhaustive) | 880 | 30 | - |
+| `SmashForkRestore_waitRestores_fixed` | pass | No error (exhaustive) | 702 | 30 | - |
 | `SmashFreePoolRace_locked_fixed` | pass | No error (exhaustive) | 5 | 4 | - |
 | `SmashFreePoolRace_unlocked_buggy` | violated | **NoCorrupt is violated.** | 7 (at stop) | 4 | 3 |
 | `SmashLockToken_linux_fixed` | pass | No error (exhaustive) | 864 | 5 | - |
@@ -441,6 +471,8 @@ stated.
 | `SmashUffdMoveBack_park_fixed` | pass | No error (exhaustive) | 115 | 15 | - |
 | `SmashUffdMoveBack_retry_fixed` | pass | No error (exhaustive) | 111 | 15 | - |
 
+With 8 TLC workers the violated runs' stop counts and counterexample lengths vary slightly from run to run; the passes are exhaustive and deterministic.
+
 Lean (`lean` 4.36; each file ends with `#print axioms` for its headline theorems):
 
 | file | headline theorems | axioms |
@@ -448,7 +480,7 @@ Lean (`lean` 4.36; each file ends with `#print axioms` for its headline theorems
 | `SmashShadowReclaim.lean` | `uffd_safe`, `classic_safe` (any slot type σ, any values, any blob); `classicCmpFirst_violates`, `uffdCmpFirst_violates` | propext |
 | `SmashRestoreThirdParty.lean` | `procmem_safe` (= #156 alias, Linux procmem), `swap_safe`; `split_violates` | propext / none |
 | `SmashNonDeferredFail.lean` | `fixed_safe` (any σ); `writeback_violates` | propext / none |
-| `SmashForkRestore.lean` | `reconcile_safe`, `waitRestores_safe`; `master_violates_stale`, `master_violates_zero`, `publishFirst_violates` | propext |
+| `SmashForkRestore.lean` | `gate_safe` (the shipped fork gate), `reconcile_safe`, `waitRestores_safe`; `master_violates_stale`, `master_violates_zero`, `publishFirst_violates` (gated restorer only; the free path and the exempt compressor restore are TLC-only) | propext |
 | `SmashUffdMoveBack.lean` | `retry_safe`, `park_safe`; `master_violates`, `master_m6_no_data` | propext / none |
 | `SmashLockToken.lean` | `fixed_safe` (record_forker, release_all given its premise, linux; any thread/page type, injective nonzero tokens); `macos_violates` | propext / none |
 | existing 8 files | unchanged statements | propext / none (SmashRestoreRace previously also used Classical.choice + Quot.sound via `simp` over `Int` `!=`; now `decide`) |
@@ -457,7 +489,7 @@ No `sorry` anywhere. All 14 files check with zero errors.
 
 TLC bounds: SmashShadowReclaim Slots={s1,s2}, Vals={0,1}, 2 app threads, MaxOps=3, MaxComp=3 ticks;
 SmashRestoreThirdParty MaxCycles=3, MaxOwnerOps=4, 2 restorers; SmashNonDeferredFail Slots={s1,s2}, Vals={1,2}, MaxOps=4, MaxComp=2;
-SmashForkRestore one page, MaxW=2, MaxCW=1, MaxComp=2, MaxFault=2; SmashUffdMoveBack MaxFail=2, MaxW=2, MaxComp=2;
+SmashForkRestore one page, MaxW=2, MaxCW=1, MaxComp=2, MaxFault=2, uffd and classic modes; SmashUffdMoveBack MaxFail=2, MaxW=2, MaxComp=2;
 SmashLockToken 3 threads, 2 pages, Tokens {1,2,3,4}, one fork. `*_lostread_buggy` cfgs check only NoLostWrite, so the trace ends at the app's stale read of its own lost write
 (the plain `_buggy` cfgs stop earlier, at the CoherenceInv precursor: the blob disagrees with the data).
 Violated runs report the distinct states at the point TLC stopped; the trace length is TLC's shortest (BFS) counterexample.

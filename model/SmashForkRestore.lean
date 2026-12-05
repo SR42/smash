@@ -43,7 +43,7 @@ set_option linter.unusedSectionVars false
 namespace SmashForkRestore
 
 inductive Variant where
-  | master | publishFirst | reconcile | waitRestores
+  | master | publishFirst | reconcile | waitRestores | gate
   deriving DecidableEq, Repr
 
 inductive PS where
@@ -116,7 +116,8 @@ inductive Step (v : Variant) : S → S → Prop
       Step v s { s with st := .compressed, blob := some s.bval, present := false }
   | t0 (s : S) (h : s.prep ≠ .forked) (hc : s.st = .compressed)
       (hacc : s.prot = false ∨ s.present = false) (ht : s.tpc = .idle)
-      (hw : v = .waitRestores → s.prep ≠ .storeLocked) :
+      (hw : (v = .waitRestores ∨ v = .gate) → s.prep ≠ .storeLocked)
+      (hg : v = .gate → s.prep = .p0) :
       Step v s { s with tpc := .locked }
   | t1 (s : S) (h : s.prep ≠ .forked) (ht : s.tpc = .locked) :
       Step v s { s with present := true, bval := s.blob.getD 0, tpc := .copied }
@@ -137,7 +138,7 @@ inductive Step (v : Variant) : S → S → Prop
   | scan (s : S) (h : s.prep = .p0) (ht : s.tpc = .idle) :
       Step v s { s with prep := .scanned,
                         prot := if s.st = .compressed then false else s.prot }
-  | storeLock (s : S) (h : s.prep = .scanned) (hw : v = .waitRestores → s.tpc = .idle) :
+  | storeLock (s : S) (h : s.prep = .scanned) (hw : (v = .waitRestores ∨ v = .gate) → s.tpc = .idle) :
       Step v s { s with prep := .storeLocked }
   | fork (s : S) (h : s.prep = .storeLocked) : Step v s (forkChild v s)
   -- child
@@ -162,7 +163,7 @@ structure ChildOK (s : S) : Prop where
   pos  : s.cdata ≠ 0
 
 structure Inv (v : Variant) (s : S) : Prop where
-  fixed  : v = .reconcile ∨ v = .waitRestores
+  fixed  : v = .reconcile ∨ v = .waitRestores ∨ v = .gate
   p1 : s.st = .active → s.present = true ∧ s.prot = true ∧ s.bval = s.data ∧
          (s.tpc = .idle ∨ s.tpc = .releasing)
   p2 : s.tpc.lockHeld = true → s.st = .compressed
@@ -178,11 +179,11 @@ structure Inv (v : Variant) (s : S) : Prop where
   p9 : s.prep ≠ .p0 → s.st = .compressed →
          (s.tpc = .idle ∨ s.tpc = .locked ∨ s.tpc = .copied) → s.prot = false
   p10 : s.data ≠ 0
-  p11 : v = .waitRestores → (s.prep = .storeLocked ∨ s.prep = .forked) → s.tpc = .idle
+  p11 : (v = .waitRestores ∨ v = .gate) → (s.prep = .storeLocked ∨ s.prep = .forked) → s.tpc = .idle
   p12 : s.tpc ≠ .pub ∧ s.tpc ≠ .releasing
   child : s.prep = .forked → ChildOK s
 
-theorem inv_init (v : Variant) (hv : v = .reconcile ∨ v = .waitRestores) : Inv v init := by
+theorem inv_init (v : Variant) (hv : v = .reconcile ∨ v = .waitRestores ∨ v = .gate) : Inv v init := by
   refine ⟨hv, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [init, TPC.lockHeld]
 
@@ -212,25 +213,28 @@ theorem fork_ok (v : Variant) (s : S) (hi : Inv v s) (h : s.prep = .storeLocked)
       refine ⟨?_, ?_, ?_⟩ <;> simp [forkChild, hr, hst, hb, hp, p10]
     · -- rwd: only reconcile can be here (waitRestores: tpc = idle at fork)
       have hv' : v = .reconcile := by
-        rcases hv with hv | hv
+        rcases hv with hv | hv | hv
         · exact hv
-        · have := p11 hv (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inl hv) (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inr hv) (Or.inl h); rw [htp] at this; cases this
       obtain ⟨hpr, hbv⟩ := p6 (Or.inr (Or.inl htp))
       have hp := p7 (Or.inl htp)
       have hr : recon v s = true := by simp [recon, hv', htp, TPC.lockHeld, hst, hp, hpr]
       refine ⟨?_, ?_, ?_⟩ <;> simp [forkChild, hr, hpr, hbv, p10]
     · have hv' : v = .reconcile := by
-        rcases hv with hv | hv
+        rcases hv with hv | hv | hv
         · exact hv
-        · have := p11 hv (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inl hv) (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inr hv) (Or.inl h); rw [htp] at this; cases this
       obtain ⟨hpr, hbv⟩ := p6 (Or.inr (Or.inr (Or.inl htp)))
       have hp := p7 (Or.inr (Or.inl htp))
       have hr : recon v s = true := by simp [recon, hv', htp, TPC.lockHeld, hst, hp, hpr]
       refine ⟨?_, ?_, ?_⟩ <;> simp [forkChild, hr, hpr, hbv, p10]
     · have hv' : v = .reconcile := by
-        rcases hv with hv | hv
+        rcases hv with hv | hv | hv
         · exact hv
-        · have := p11 hv (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inl hv) (Or.inl h); rw [htp] at this; cases this
+        · have := p11 (Or.inr hv) (Or.inl h); rw [htp] at this; cases this
       obtain ⟨hpr, hbv⟩ := p6 (Or.inr (Or.inr (Or.inr htp)))
       have hb := p5 htp
       have hr : recon v s = true := by simp [recon, hv', htp, TPC.lockHeld, hst, hb]
@@ -279,7 +283,7 @@ theorem inv_step (v : Variant) {s t : S} (hi : Inv v s) (hs : Step v s t) : Inv 
   | t2 h ht =>
     have hc := p2 (by rw [ht]; rfl)
     have hv2 : (if v = Variant.publishFirst then TPC.pub else TPC.rwd) = .rwd := by
-      rcases hv with hv | hv <;> simp [hv]
+      rcases hv with hv | hv | hv <;> simp [hv]
     obtain ⟨hpr, hbv⟩ := p6 (Or.inl ht)
     have hbs : s.blob ≠ none := by
       cases hpr' : s.prot
@@ -359,7 +363,7 @@ theorem inv_step (v : Variant) {s t : S} (hi : Inv v s) (hs : Step v s t) : Inv 
     refine ⟨hv, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, fun _ => ?_⟩
     exact ⟨fun _ => ⟨rfl, by simp [cRestore, this]⟩, fun c => by simp [cRestore] at c, cp⟩
 
-theorem reachable_inv (v : Variant) (hv : v = .reconcile ∨ v = .waitRestores) {s : S}
+theorem reachable_inv (v : Variant) (hv : v = .reconcile ∨ v = .waitRestores ∨ v = .gate) {s : S}
     (h : Reachable v s) : Inv v s := by
   induction h with
   | init => exact inv_init v hv
@@ -382,7 +386,15 @@ theorem reconcile_safe {s : S} (h : Reachable .reconcile s) : ChildSafe s :=
   child_safe_of_inv _ s (reachable_inv _ (Or.inl rfl) h)
 
 theorem waitRestores_safe {s : S} (h : Reachable .waitRestores s) : ChildSafe s :=
-  child_safe_of_inv _ s (reachable_inv _ (Or.inr rfl) h)
+  child_safe_of_inv _ s (reachable_inv _ (Or.inr (Or.inl rfl)) h)
+
+/-- The shipped fix (fix/fork-restore-window b1ecca3, util/fork_gate.h): the
+    gate closes before the prepare does anything else, so a gated restore
+    starts only while `prep = p0` (`Step.t0`'s `hg`), and the prepare waits
+    for in-flight sections before taking the store locks (`storeLock`'s
+    `hw`). -/
+theorem gate_safe {s : S} (h : Reachable .gate s) : ChildSafe s :=
+  child_safe_of_inv _ s (reachable_inv _ (Or.inr (Or.inr rfl)) h)
 
 -- ── Counterexamples ────────────────────────────────────────────────────────
 
@@ -393,11 +405,11 @@ def q2 : S := { q1 with prep := .scanned, prot := false }
 def q3 : S := { q2 with tpc := .locked }
 def q4 : S := { q3 with present := true, bval := q3.blob.getD 0, tpc := .copied }
 
-theorem reach_q4 (v : Variant) : Reachable v q4 := by
+theorem reach_q4 (v : Variant) (hng : v ≠ .gate) : Reachable v q4 := by
   have h1 : Reachable v q1 := .step .init (Step.compress _ rfl rfl rfl)
   have h2 : Reachable v q2 := .step h1 (Step.scan _ rfl rfl)
   have h3 : Reachable v q3 :=
-    .step h2 (Step.t0 _ (by decide) rfl (Or.inl rfl) rfl (fun _ => by decide))
+    .step h2 (Step.t0 _ (by decide) rfl (Or.inl rfl) rfl (fun _ => by decide) (fun e => absurd e hng))
   exact .step h3 (Step.t1 _ (by decide) rfl)
 
 /-- master / publishFirst: T is past mprotect RW (blocked on the shard lock /
@@ -412,7 +424,7 @@ def staleTrace (v : Variant) : S :=
 
 theorem stale_reachable (v : Variant) (hv : v = .master ∨ v = .publishFirst) :
     Reachable v (staleTrace v) := by
-  have h5 := Reachable.step (reach_q4 v) (Step.t2 _ (by decide) rfl)
+  have h5 := Reachable.step (reach_q4 v (by rcases hv with rfl | rfl <;> decide)) (Step.t2 _ (by decide) rfl)
   have h6 := Reachable.step h5 (Step.storeLock _ rfl (by rcases hv with hv | hv <;> simp [hv]))
   have h7 := Reachable.step h6 (Step.fork _ rfl)
   rcases hv with rfl | rfl
@@ -449,7 +461,7 @@ def zeroTrace : S :=
 
 theorem master_violates_zero : ∃ s, Reachable .master s ∧ ¬ ChildSafe s := by
   refine ⟨zeroTrace, ?_, ?_⟩
-  · have h5 := Reachable.step (reach_q4 .master) (Step.t2 _ (by decide) rfl)
+  · have h5 := Reachable.step (reach_q4 .master (by decide)) (Step.t2 _ (by decide) rfl)
     have h6 := Reachable.step h5 (Step.t3 _ (by decide) rfl (by decide))
     have h7 := Reachable.step h6 (Step.t3b _ (by decide) rfl)
     have h8 := Reachable.step h7 (Step.storeLock _ rfl (by decide))
@@ -463,6 +475,7 @@ end SmashForkRestore
 
 #print axioms SmashForkRestore.reconcile_safe
 #print axioms SmashForkRestore.waitRestores_safe
+#print axioms SmashForkRestore.gate_safe
 #print axioms SmashForkRestore.master_violates_stale
 #print axioms SmashForkRestore.master_violates_zero
 #print axioms SmashForkRestore.publishFirst_violates
