@@ -374,6 +374,24 @@ if(APPLE)
   )
 endif()
 
+# ── libsmash_testhooks: libsmash + SMASH_TEST_HOOKS fault injection ─────────
+# Same sources and flags as libsmash (copied from the target, so it tracks
+# every option above), plus -DSMASH_TEST_HOOKS. Only preload tests that need
+# deterministic fault injection use it (tests/restore_race_test.cpp); the
+# shipped library never contains the hooks.
+if(NOT DEFINED SMASH_BUILD_TESTS OR SMASH_BUILD_TESTS)  # option() is declared below
+  get_target_property(_smash_srcs smash SOURCES)
+  add_library(smash_testhooks SHARED ${_smash_srcs})
+  foreach(_prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS
+                CXX_STANDARD PREFIX SUFFIX)
+    get_target_property(_v smash ${_prop})
+    if(_v)
+      set_target_properties(smash_testhooks PROPERTIES ${_prop} "${_v}")
+    endif()
+  endforeach()
+  target_compile_definitions(smash_testhooks PRIVATE SMASH_TEST_HOOKS=1)
+endif()
+
 # ── libsmash_noopt: compression without allocation optimizations ─────────────
 # Same code, but arenas=1, no zero-on-free (eager or deferred).
 # Used to isolate the contribution of Smash's allocation design.

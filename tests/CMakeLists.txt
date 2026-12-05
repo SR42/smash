@@ -1094,6 +1094,40 @@ endforeach()
 # randomized idle gaps (so pages compress) and read a reclaimed cold set
 # (concurrent decompress faults), with the kill switch flipped underneath.
 # Short in ctest; the CI "stress" job runs it for minutes (SMASH_SOAK_SEC).
+# Restore atomicity (macOS; SKIPs elsewhere): a page restored from its
+# compressed blob must not become accessible before its contents are in
+# place. Preloads libsmash_testhooks, whose SMASH_TEST_RESTORE_GAP_US widens
+# the old commit-then-copy window; a victim thread that writes the page the
+# moment it turns writable must not lose the write. Restorers: another
+# thread's fault, the kill-switch drain, and an adaptive-prefetch stream.
+add_executable(restore_race_test restore_race_test.cpp)
+set_target_properties(restore_race_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(restore_race_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+foreach(_rr_mode fault drain prefetch)
+  foreach(_rr_lo 0 1)
+    set(_rr_name test_restore_race_${_rr_mode})
+    if(_rr_lo)
+      set(_rr_name ${_rr_name}_large_only)
+    endif()
+    if(_rr_mode STREQUAL "prefetch")
+      set(_rr_pf adaptive)
+    else()
+      set(_rr_pf off)
+    endif()
+    if(APPLE)
+      set(_rr_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+    else()
+      set(_rr_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+    endif()
+    add_test(NAME ${_rr_name}
+      COMMAND ${CMAKE_COMMAND} -E env ${_rr_pre}
+        "SMASH_LARGE_ONLY=${_rr_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_PREFETCH=${_rr_pf}" "SMASH_TEST_RESTORE_GAP_US=5000"
+        $<TARGET_FILE:restore_race_test> ${_rr_mode} 6)
+    set_tests_properties(${_rr_name} PROPERTIES TIMEOUT 240)
+  endforeach()
+endforeach()
+
 add_executable(soak_test soak_test.cpp)
 set_target_properties(soak_test PROPERTIES CXX_STANDARD 20)
 target_link_libraries(soak_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)

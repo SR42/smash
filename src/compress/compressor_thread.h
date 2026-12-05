@@ -1795,6 +1795,11 @@ public:
     static inline std::atomic<bool> s_test_fail_helper_create_{false};
     static inline std::atomic<uint64_t> s_test_dispatch_waits_{0};
     static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks
+    // restore_gap_us (SMASH_TEST_RESTORE_GAP_US, read in init): sleep this
+    // long inside restorePageContents' non-atomic window (tests/
+    // restore_race_test.cpp); restore_gaps counts restores that took it.
+    static inline std::atomic<uint32_t> s_test_restore_gap_us_{0};
+    static inline std::atomic<uint64_t> s_test_restore_gaps_{0};
 #endif
     // Pause the coordinator (called from a pthread_atfork prepare handler in
     // the parent before fork()). Wait briefly for any in-flight tick to
@@ -5371,6 +5376,30 @@ private:
             }
         }
 #endif
+#if defined(__APPLE__)
+        // macOS: same ordering as the Linux fast path. Write the bytes through
+        // a temporary writable alias of the page while the page itself stays
+        // PROT_NONE, then flip it. Commit-then-copy (below) let any thread
+        // that was not itself faulting on this page (a slab neighbour, the
+        // owner while the kill-switch drain or a prefetch restores it) store
+        // into the page between the mprotect and the copy, and the copy then
+        // overwrote that store: tests/restore_race_test.cpp lost 36 of 36
+        // such writes (fault, drain and prefetch restorers) with the window
+        // widened. If the mprotect fails (should not happen on macOS) the
+        // page stays inaccessible with its contents already in place; report
+        // failure so the caller leaves it COMPRESSED and the access re-faults.
+        if (vm::writeViaAlias(page_addr, src, kPageSize))
+            return vm::protectPages(page_addr, kPageSize, true, true);
+        {
+            static std::atomic<uint64_t> alias_warned{0};
+            if (alias_warned.fetch_add(1, std::memory_order_relaxed) == 0) {
+                static const char msg[] =
+                    "[smash WARN] restorePageContents: mach_vm_remap alias failed; "
+                    "falling back to commit-then-copy (not atomic for other threads)\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
+        }
+#endif
         // Fallback: legacy commit-then-copy (has a small readable-but-empty
         // window; only reached off the Linux fast path).
         //
@@ -5399,6 +5428,12 @@ private:
             }
             return false;  // caller keeps the page COMPRESSED; access re-faults
         }
+#ifdef SMASH_TEST_HOOKS
+        if (const uint32_t gap = s_test_restore_gap_us_.load(std::memory_order_relaxed)) {
+            s_test_restore_gaps_.fetch_add(1, std::memory_order_relaxed);
+            usleep(gap);
+        }
+#endif
         __builtin_memcpy(page_addr, src, kPageSize);
         return true;
     }
@@ -8016,6 +8051,10 @@ public:
             probe_skip_ = bootstrapArray<uint8_t>(max_pages);
             probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         }
+#ifdef SMASH_TEST_HOOKS
+        if (const char* e = std::getenv("SMASH_TEST_RESTORE_GAP_US"))
+            s_test_restore_gap_us_.store(static_cast<uint32_t>(std::atoi(e)), std::memory_order_relaxed);
+#endif
         if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
             const int v = std::atoi(e);
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
