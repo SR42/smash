@@ -369,6 +369,43 @@ void ownCrashReports() {
 void ownCrashReports() {}
 #endif
 
+// waitpid, bounded: a child not reaped 80 s after the first wait is described (Linux: each
+// thread's state, wait channel and syscall from /proc) and killed, so a hang
+// shows up as a diagnosable failure rather than a ctest timeout.
+void waitChild(pid_t pid, int* st) {
+    static const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(80);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (waitpid(pid, st, WNOHANG) == pid) return;
+        usleep(10000);
+    }
+    std::printf("child pid %d not reaped in time\n", pid);
+#ifdef __linux__
+    char path[128], buf[512];
+    snprintf(path, sizeof path, "/proc/%d/task", pid);
+    if (DIR* d = opendir(path)) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            const char* files[] = {"stat", "wchan", "syscall"};
+            for (const char* f : files) {
+                snprintf(path, sizeof path, "/proc/%d/task/%s/%s", pid, e->d_name, f);
+                int fd = open(path, O_RDONLY);
+                if (fd < 0) continue;
+                ssize_t n = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if (n <= 0) continue;
+                buf[n] = 0;
+                if (buf[n - 1] == '\n') buf[n - 1] = 0;
+                std::printf("  tid %s %s: %s\n", e->d_name, f, buf);
+            }
+        }
+        closedir(d);
+    }
+#endif
+    std::fflush(stdout);
+    kill(pid, SIGKILL);
+    waitpid(pid, st, 0);
+}
+
 int runFatal(const char* self) {
     ownCrashReports();
     // Shared with the children (a file each maps by path): reader progress,
@@ -395,7 +432,7 @@ int runFatal(const char* self) {
     int failures = 0, skipped = 0, unknown = 0;
     for (int k = 0; k < kChildren; ++k) {
         int st = 0;
-        waitpid(pids[k], &st, 0);
+        waitChild(pids[k], &st);
         FatalShared& sh = shs[k];
         if (sh.ready.load() < 0) { ++skipped; continue; }
         const int a_sig = sh.a_sig.load();
