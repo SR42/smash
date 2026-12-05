@@ -48,6 +48,9 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -309,6 +312,12 @@ int runFatalChild(FatalShared* sh) {
     // Fault while the readers are mid-stream (a smash fault on every page).
     const unsigned long long total = kFatalReaders * kChunks * (kChunk / kPage);
     while (sh->rd.pages.load() < total / 8) std::this_thread::yield();
+#ifdef __linux__
+    // No core dump: RLIMIT_CORE does not stop a piped core_pattern (apport,
+    // systemd-coredump), which on CI runners took minutes per 17 GB-VSZ
+    // child. Set last: it changes /proc/self ownership.
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
     sh->ready.store(1);
     fatalFault(a_sig, prot_none);
 }
