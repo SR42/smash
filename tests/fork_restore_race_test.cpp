@@ -44,6 +44,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -60,13 +61,14 @@ toggle_fn g_disable;
 size_t g_pg;
 unsigned char* g_buf;
 size_t g_pages;
-size_t g_off_mutex;  // 64 zero bytes: a PTHREAD_MUTEX_INITIALIZER-compatible mutex
+size_t g_off_mutex;  // kZone zero bytes: an initializer-compatible cond + mutex
+constexpr size_t kZone = 128;
 size_t g_off_w;      // marker offset
 
 constexpr int kCompressed = 2;  // PageState::COMPRESSED
 
 unsigned char pat(size_t page, size_t off) {
-    if (off >= g_off_mutex && off < g_off_mutex + 64) return 0;
+    if (off >= g_off_mutex && off < g_off_mutex + kZone) return 0;
     return static_cast<unsigned char>(0x11 + page * 7 + off / 64) | 1;  // never 0
 }
 unsigned char* pageAt(size_t pg) { return g_buf + pg * g_pg; }
@@ -132,23 +134,41 @@ const char* resultName(int r) {
         for (size_t pg = target - 5; pg < target; ++pg) s = s + pageAt(pg)[1];
         (void)s;
     } else if (!strcmp(restorer, "pin")) {
-        auto* m = reinterpret_cast<pthread_mutex_t*>(p + g_off_mutex);
+        // A condition wait pins (and so settles) the pages under the cond
+        // and the mutex unconditionally; an uncontended mutex_lock does not.
+        // Both live in the page's zero zone: all-zero is their initializer,
+        // whichever contents a restore puts back.
+        static_assert(sizeof(pthread_cond_t) + sizeof(pthread_mutex_t) <= kZone, "zone");
+        auto* c = reinterpret_cast<pthread_cond_t*>(p + g_off_mutex);
+        auto* m = reinterpret_cast<pthread_mutex_t*>(p + g_off_mutex + sizeof(pthread_cond_t));
         pthread_mutex_lock(m);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 10 * 1000 * 1000;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
+        (void)pthread_cond_timedwait(c, m, &ts);
         pthread_mutex_unlock(m);
     } else if (!strcmp(restorer, "killswitch")) {
         pthread_t t;  // the child's compressor restarts on its first thread creation
         if (pthread_create(&t, nullptr, noop, nullptr) == 0) pthread_join(t, nullptr);
-        if (g_disable() != 0) rc = kRestorerFail;
+        // The new coordinator comes up asynchronously; smash_disable() returns
+        // 1 until it has drained every compressed page (makeInert).
+        int d = 1;
+        for (int i = 0; i < 300 && d != 0; ++i) {
+            d = g_disable();
+            if (d != 0) usleep(10000);
+        }
+        if (d != 0) rc = kRestorerFail;
     }
     const uint64_t got = *reinterpret_cast<volatile uint64_t*>(p + g_off_w);
     size_t zero = 0, bad = 0;
     for (size_t j = 0; j < g_pg; ++j) {
         if (j >= g_off_w && j < g_off_w + 8) continue;
-        if (j >= g_off_mutex && j < g_off_mutex + 64) continue;
+        if (j >= g_off_mutex && j < g_off_mutex + kZone) continue;
         if (p[j] == 0) ++zero;
         if (p[j] != pat(target, j)) ++bad;
     }
-    const size_t checked = g_pg - 8 - 64;
+    const size_t checked = g_pg - 8 - kZone;
     if (rc == kOk) {
         if (got == mark && bad == 0) rc = kOk;
         else if (zero == checked) rc = kZero;
@@ -236,6 +256,7 @@ int main(int argc, char** argv) {
         H->stall_release.store(0);
         H->stall_reached.store(0);
         H->stall_drained.store(0);
+        H->stall_timed_out.store(0);
         H->watch_restored.store(0);
         H->watch_page.store(tp);
         H->fork_held.store(0);
@@ -272,7 +293,10 @@ int main(int argc, char** argv) {
         // Parent. In the window at fork: the hold scenario's restore made the
         // page accessible before the forker let go; a stall scenario's
         // restorer was still parked (not let through by a fork gate).
-        const bool in_window = hold ? H->watch_restored.load() > 0 : H->stall_drained.load() == 0;
+        // (A stall that timed out before fork() finished its restore first:
+        // the uffd fork scan waits for the page lock the stalled restorer holds.)
+        const bool in_window = hold ? H->watch_restored.load() > 0
+                                    : H->stall_drained.load() == 0 && H->stall_timed_out.load() == 0;
         windows += in_window;
         H->stall_release.store(1);
         H->fork_hold.store(0);

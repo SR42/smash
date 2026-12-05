@@ -26,7 +26,8 @@ struct SmashTestHooks {
     std::atomic<int> stall_point{0};
     std::atomic<int> stall_reached{0};
     std::atomic<int> stall_release{0};
-    std::atomic<int> stall_drained{0};  // stalls the fork gate let through
+    std::atomic<int> stall_drained{0};    // stalls the fork gate let through
+    std::atomic<int> stall_timed_out{0};  // stalls that hit the 10 s cap
     // Forker hold: the next SmashHeap::lock() (fork prepare, every allocator
     // lock taken) sets fork_held and parks until a restore of `watch_page`
     // has made it accessible (or 1 s), then 50 ms more, then lets fork() go.
@@ -64,10 +65,14 @@ inline void testStall(int where, int point, uintptr_t page) {
     uintptr_t expect = page;
     if (!h.stall_page.compare_exchange_strong(expect, 0)) return;  // one stall per arm
     h.stall_reached.fetch_add(1, std::memory_order_seq_cst);
-    for (int i = 0; i < 1000000; ++i) {  // 10 s cap
+    for (int i = 0;; ++i) {
         if (h.stall_release.load(std::memory_order_seq_cst)) break;
         if (h.gate_draining.load(std::memory_order_seq_cst)) {
             h.stall_drained.fetch_add(1, std::memory_order_seq_cst);
+            break;
+        }
+        if (i >= 1000000) {  // 10 s cap
+            h.stall_timed_out.fetch_add(1, std::memory_order_seq_cst);
             break;
         }
         usleep(10);
