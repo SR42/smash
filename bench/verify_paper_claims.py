@@ -85,7 +85,7 @@ class AppSpec:
     peak_metric: str = "peak_rss_mb"
     min_metric: str = "min_rss_mb"
     timeout: int = 240
-    # bench_rss links smash statically (no preload); the apps interpose.
+    # Every in-process bench runs under the preloaded libsmash.
     needs_preload: bool = True
     # runner_app: external-service workloads (redis, memcached) are not
     # standalone METRIC-emitting binaries — they need a live server plus a
@@ -103,11 +103,16 @@ class AppSpec:
 APPS: dict[str, AppSpec] = {
     "rss": AppSpec(
         name="bench_rss (64 MiB compressible micro-bench)",
-        binary="bench_rss", args=[],
+        # bench_rss uses the standard malloc API (no static smash link since
+        # #48), so it must run with libsmash preloaded like the other apps;
+        # without it this measured the system allocator (0%). It samples RSS
+        # for cold timeout + 5 s by default -- 7 s under MODE_ENV's 2 s --
+        # so --wait 15 keeps the t=10s line parse_bench_rss_pct reads.
+        binary="bench_rss", args=["--wait", "15"],
         # bench_rss prints its own reduction line, parsed specially below.
         # 4 KiB chunks → no large allocations, so large-only is not run.
         expect={"full": ModeExpect(paper_pct=97.0, hard_pct=30.0)},
-        timeout=60, needs_preload=False,
+        timeout=90,
     ),
     "sqlite": AppSpec(
         name="sqlite (in-memory DB)",
