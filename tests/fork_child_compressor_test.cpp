@@ -81,7 +81,7 @@ double nowSec() {
 // Threads in this process. Raw syscalls and a stack buffer: no allocation.
 int taskCount() {
 #if defined(__linux__)
-    const int fd = static_cast<int>(syscall(SYS_open, "/proc/self/task", O_RDONLY | O_DIRECTORY));
+    const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/task", O_RDONLY | O_DIRECTORY));
     if (fd < 0) return -1;
     alignas(8) char buf[4096];
     int n = 0;
