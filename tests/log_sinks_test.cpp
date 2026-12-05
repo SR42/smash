@@ -120,9 +120,11 @@ int main(int argc, char** argv) {
     pid_t fk = fork();
     if (fk < 0) { perror("fork"); return 3; }
     if (fk == 0) {
-        // Like a BGSAVE child: single-threaded, so smash doesn't restart its
-        // compressor here (no periodic ticks); its records are the meta line
-        // written at fork, the exit-time tick + hist lines and the report.
+        // Like a BGSAVE child, but it allocates only in its first
+        // milliseconds and creates no thread, so smash doesn't restart its
+        // compressor here (that waits for an allocation 100 ms after fork):
+        // no periodic ticks; its records are the meta line written at fork,
+        // the exit-time tick + hist lines and the report.
         writePid("fork");
         touchHeap(5);
         sleep(2);
