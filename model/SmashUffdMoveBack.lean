@@ -202,9 +202,257 @@ theorem master_m6_no_data : ¬ DataExists m6 := by
   · cases hs
   · cases hm
 
+
+/-!
+## #159's restoreScratchLocked chain (merged 36e52015)
+
+After the mismatch the frame is MOVEd back; if that fails, rounds of
+  1. UFFDIO_COPY (fills a MISSING page),
+  2. pwrite(/proc/self/mem) (works only on a present page),
+  3. mprotect(NONE); UFFDIO_ZEROPAGE; pwrite; mprotect(RW),
+and abort() after the last round. Every syscall may fail (unbounded here, and
+rounds are unbounded; `abort` may happen at any round end).
+
+`shipped`: step 3 makes the page RW even when the ZEROPAGE succeeded and the
+pwrite failed, exposing the zero page to unlocked app threads (compressor_thread.h
+`if (vm::protectPages(RW)) { if (ok) break; }`). `fix`: RW only once ok.
+
+`fix_safe`: every load from an accessible page returns the app's last store,
+and the data is never lost. `shipped_violates`: a concrete trace to an
+accessible page holding 0 where the app stored 1.
+-/
+namespace Chain159
+
+inductive V where
+  | shipped | fix
+  deriving DecidableEq, Repr
+
+inductive CM where
+  | active | shadow | moved | cc | cs | p3 | p3res | p3self | p3unprot | next
+  | aborted | finish | compressed
+  deriving DecidableEq, Repr
+
+/-- The compressor holds the page (lock held, frame out in `scratch`). -/
+def chainMode : CM → Bool
+  | .moved | .cc | .cs | .p3 | .p3res | .p3self | .p3unprot | .next | .aborted => true
+  | _ => false
+
+def step3 : CM → Bool
+  | .p3res | .p3self | .p3unprot => true
+  | _ => false
+
+structure S where
+  mode : CM
+  present : Bool
+  rw : Bool
+  arena : Int
+  scratch : Option Int
+  blob : Option Int
+  logical : Int
+  ok : Bool
+
+def init : S :=
+  { mode := .active, present := true, rw := true, arena := 0, scratch := none,
+    blob := none, logical := 0, ok := false }
+
+inductive Step (v : V) : S → S → Prop
+  -- app (plain stores; no page lock)
+  | write (s : S) (n : Int) (hp : s.present = true) (hr : s.rw = true) :
+      Step v s { s with arena := n, logical := n }
+  | faultCompressed (s : S) (b : Int) (h : s.mode = .compressed) (hb : s.blob = some b) :
+      Step v s { s with mode := .active, present := true, rw := true, arena := b, blob := none }
+  | faultZero (s : S) (h : s.mode = .active) (hp : s.present = false) :
+      Step v s { s with present := true, rw := true, arena := 0 }
+  | faultUnprot (s : S) (h : s.mode = .active) (hp : s.present = true) (hr : s.rw = false) :
+      Step v s { s with rw := true }
+  -- compressor
+  | compress (s : S) (b : Int) (h : s.mode = .active) (hp : s.present = true) (hr : s.rw = true) :
+      Step v s { s with mode := .shadow, blob := some b }
+  | bMove (s : S) (h : s.mode = .shadow) (hp : s.present = true) :
+      Step v s { s with mode := .moved, scratch := some s.arena, present := false }
+  | bMatch (s : S) (h : s.mode = .moved) (hm : s.scratch = s.blob) :
+      Step v s { s with mode := .compressed, scratch := none }
+  | moveBackOk (s : S) (x : Int) (h : s.mode = .moved) (hx : s.scratch = some x) :
+      Step v s { s with mode := .finish, present := true, arena := x }
+  | moveBackFail (s : S) (h : s.mode = .moved) : Step v s { s with mode := .cc }
+  | copyOk (s : S) (x : Int) (h : s.mode = .cc) (hp : s.present = false) (hx : s.scratch = some x) :
+      Step v s { s with mode := .finish, present := true, arena := x }
+  | copyFail (s : S) (h : s.mode = .cc) : Step v s { s with mode := .cs }
+  | selfOk (s : S) (x : Int) (h : s.mode = .cs) (hp : s.present = true) (hx : s.scratch = some x) :
+      Step v s { s with mode := .finish, arena := x }
+  | selfFail (s : S) (h : s.mode = .cs) : Step v s { s with mode := .p3 }
+  | protNoneOk (s : S) (h : s.mode = .p3) : Step v s { s with mode := .p3res, rw := false }
+  | protNoneFail (s : S) (h : s.mode = .p3) : Step v s { s with mode := .next }
+  | resolveOk (s : S) (h : s.mode = .p3res) (hp : s.present = false) :
+      Step v s { s with mode := .p3self, present := true, arena := 0 }
+  | resolveExists (s : S) (h : s.mode = .p3res) (hp : s.present = true) :
+      Step v s { s with mode := .p3self }
+  | resolveFail (s : S) (h : s.mode = .p3res) : Step v s { s with mode := .p3unprot, ok := false }
+  | p3selfOk (s : S) (x : Int) (h : s.mode = .p3self) (hx : s.scratch = some x) :
+      Step v s { s with mode := .p3unprot, arena := x, ok := true }
+  | p3selfFail (s : S) (h : s.mode = .p3self) : Step v s { s with mode := .p3unprot, ok := false }
+  | unprotOk (s : S) (h : s.mode = .p3unprot) (hv : v = .fix → s.ok = true) :
+      Step v s { s with rw := true, mode := if s.ok then .finish else .next }
+  | unprotSkip (s : S) (h : s.mode = .p3unprot) :   -- mprotect(RW) failed, or (fix) skipped
+      Step v s { s with mode := if s.ok then .finish else .next }
+  | nextRound (s : S) (h : s.mode = .next) : Step v s { s with mode := .cc }
+  | abort (s : S) (h : s.mode = .next) : Step v s { s with mode := .aborted }
+  | finish (s : S) (h : s.mode = .finish) :
+      Step v s { s with mode := .active, blob := none, scratch := none }
+
+inductive Reachable (v : V) : S → Prop
+  | init : Reachable v init
+  | step {s t : S} : Reachable v s → Step v s t → Reachable v t
+
+/-- Global: an accessible page holds the last store. Per mode: where the data
+    lives, and the protection facts that make writes impossible meanwhile. -/
+@[reducible] def ModeInv (s : S) : Prop :=
+  match s.mode with
+  | .active | .shadow | .finish => s.present = true ∧ s.arena = s.logical
+  | .compressed => s.blob = some s.logical ∧ s.present = false
+  | .moved => s.scratch = some s.logical ∧ s.present = false
+  | .cc | .cs | .p3 | .next | .aborted =>
+      s.scratch = some s.logical ∧ (s.present = false ∨ s.rw = false)
+  | .p3res => s.scratch = some s.logical ∧ s.rw = false
+  | .p3self => s.scratch = some s.logical ∧ s.rw = false ∧ s.present = true
+  | .p3unprot => s.scratch = some s.logical ∧ s.rw = false ∧
+      (s.ok = true → s.present = true ∧ s.arena = s.logical)
+
+@[reducible] def Inv (s : S) : Prop :=
+  (s.present = true → s.rw = true → s.arena = s.logical) ∧ ModeInv s
+
+theorem inv_init : Inv init := ⟨fun _ _ => rfl, ⟨rfl, rfl⟩⟩
+
+theorem nf {b : Bool} (h1 : b = true) (h2 : b = false) : False := by rw [h1] at h2; cases h2
+theorem orNF {p r : Bool} (h : p = false ∨ r = false) (hp : p = true) (hr : r = true) : False := by
+  rcases h with x | x
+  · exact nf hp x
+  · exact nf hr x
+
+/-- In a compressor-held mode the page is never accessible. -/
+theorem held_inacc {s : S} (hm : ModeInv s) (hp : s.present = true) (hr : s.rw = true) :
+    s.mode = .active ∨ s.mode = .shadow ∨ s.mode = .finish := by
+  unfold ModeInv at hm
+  cases h : s.mode <;> simp only [h] at hm
+  · exact Or.inl rfl
+  · exact Or.inr (Or.inl rfl)
+  · exact (nf hp hm.2).elim
+  all_goals first
+    | exact Or.inr (Or.inr rfl)
+    | exact (orNF hm.2 hp hr).elim
+    | exact (nf hr hm.2).elim
+    | exact (nf hr hm.2.1).elim
+    | exact (nf hr hm.2.1).elim
+    | exact (nf hp hm.2).elim
+
+set_option hygiene false in
+macro "mi" h:ident : tactic => `(tactic| (unfold ModeInv at hm; simp only [$h:ident] at hm))
+
+theorem inv_step {s t : S} (hi : Inv s) (hs : Step .fix s t) : Inv t := by
+  obtain ⟨g, hm⟩ := hi
+  cases hs with
+  | write n hp hr =>
+    rcases held_inacc hm hp hr with h | h | h
+    · exact ⟨fun _ _ => rfl, by unfold ModeInv; rw [h]; exact ⟨hp, rfl⟩⟩
+    · exact ⟨fun _ _ => rfl, by unfold ModeInv; rw [h]; exact ⟨hp, rfl⟩⟩
+    · exact ⟨fun _ _ => rfl, by unfold ModeInv; rw [h]; exact ⟨hp, rfl⟩⟩
+  | faultCompressed b h hb =>
+    mi h
+    have e : b = s.logical := by rw [hb] at hm; injection hm.1
+    exact ⟨fun _ _ => e, ⟨rfl, e⟩⟩
+  | faultZero h hp => mi h; exact (nf hm.1 hp).elim
+  | faultUnprot h hp hr =>
+    mi h; exact ⟨fun _ _ => hm.2, by unfold ModeInv; rw [h]; exact hm⟩
+  | compress b h hp hr => mi h; exact ⟨g, hm⟩
+  | bMove h hp =>
+    mi h; exact ⟨(fun hp' => nomatch hp'), ⟨by rw [hm.2], rfl⟩⟩
+  | bMatch h hmt =>
+    mi h; obtain ⟨e, hpr⟩ := hm
+    exact ⟨fun hp _ => (nf hp hpr).elim, ⟨by rw [← hmt]; exact e, hpr⟩⟩
+  | moveBackOk x h hx =>
+    mi h; rw [hx] at hm; injection hm.1 with e
+    exact ⟨fun _ _ => e, ⟨rfl, e⟩⟩
+  | moveBackFail h => mi h; exact ⟨g, ⟨hm.1, Or.inl hm.2⟩⟩
+  | copyOk x h hp hx =>
+    mi h; rw [hx] at hm; injection hm.1 with e
+    exact ⟨fun _ _ => e, ⟨rfl, e⟩⟩
+  | copyFail h => mi h; exact ⟨g, hm⟩
+  | selfOk x h hp hx =>
+    mi h; rw [hx] at hm; injection hm.1 with e
+    exact ⟨fun _ _ => e, ⟨hp, e⟩⟩
+  | selfFail h => mi h; exact ⟨g, hm⟩
+  | protNoneOk h => mi h; exact ⟨(fun _ hr => nomatch hr), ⟨hm.1, rfl⟩⟩
+  | protNoneFail h => mi h; exact ⟨g, hm⟩
+  | resolveOk h hp => mi h; exact ⟨fun _ hr => (nf hr hm.2).elim, ⟨hm.1, hm.2, rfl⟩⟩
+  | resolveExists h hp => mi h; exact ⟨g, ⟨hm.1, hm.2, hp⟩⟩
+  | resolveFail h => mi h; exact ⟨g, ⟨hm.1, hm.2, fun hk => nomatch hk⟩⟩
+  | p3selfOk x h hx =>
+    mi h
+    have e : x = s.logical := by rw [hx] at hm; injection hm.1
+    -- p3self is reached only from p3res, which made the page present
+    -- (resolveOk / resolveExists); record that in the invariant below.
+    exact ⟨fun _ hr => (nf hr hm.2.1).elim, ⟨hm.1, hm.2.1, fun _ => ⟨hm.2.2, e⟩⟩⟩
+  | p3selfFail h => mi h; exact ⟨g, ⟨hm.1, hm.2.1, fun hk => nomatch hk⟩⟩
+  | unprotOk h hv =>
+    mi h
+    have hok := hv rfl
+    obtain ⟨hsc, hr, hk⟩ := hm
+    obtain ⟨hp, e⟩ := hk hok
+    rw [hok]
+    exact ⟨fun _ _ => e, ⟨hp, e⟩⟩
+  | unprotSkip h =>
+    mi h
+    obtain ⟨hsc, hr, hk⟩ := hm
+    cases hok : s.ok
+    · exact ⟨fun _ r => (nf r hr).elim, ⟨hsc, Or.inr hr⟩⟩
+    · obtain ⟨hp, e⟩ := hk hok
+      exact ⟨fun _ r => (nf r hr).elim, ⟨hp, e⟩⟩
+  | nextRound h => mi h; exact ⟨g, hm⟩
+  | abort h => mi h; exact ⟨g, hm⟩
+  | finish h => mi h; exact ⟨g, hm⟩
+
+theorem reachable_inv {s : S} (h : Reachable .fix s) : Inv s := by
+  induction h with
+  | init => exact inv_init
+  | step _ hs ih => exact inv_step ih hs
+
+/-- The fixed chain: every load from an accessible page returns the app's
+    last store; and while the compressor holds the page the data is in the
+    scratch frame (abort() at worst -- never a silent zero-fill). -/
+theorem fix_safe {s : S} (h : Reachable .fix s) :
+    s.present = true → s.rw = true → s.arena = s.logical :=
+  (reachable_inv h).1
+
+/-- #159 as merged: MOVE back fails, COPY fails, /proc/self/mem on the MISSING
+    page fails, PROT_NONE, ZEROPAGE, pwrite fails, mprotect(RW) anyway: the
+    page is accessible and holds 0 where the app last stored 1. -/
+theorem shipped_violates :
+    ∃ s : S, Reachable .shipped s ∧ s.present = true ∧ s.rw = true ∧ s.arena ≠ s.logical := by
+  let a1 : S := { init with arena := 1, logical := 1 }
+  let a2 : S := { a1 with mode := .shadow, blob := some 0 }
+  let a3 : S := { a2 with mode := .moved, scratch := some a2.arena, present := false }
+  let a4 : S := { a3 with mode := .cc }
+  let a5 : S := { a4 with mode := .cs }
+  let a6 : S := { a5 with mode := .p3 }
+  let a7 : S := { a6 with mode := .p3res, rw := false }
+  let a8 : S := { a7 with mode := .p3self, present := true, arena := 0 }
+  let a9 : S := { a8 with mode := .p3unprot, ok := false }
+  let a10 : S := { a9 with rw := true, mode := if a9.ok then .finish else .next }
+  have r : Reachable .shipped a10 :=
+    .step (.step (.step (.step (.step (.step (.step (.step (.step (.step .init
+      (Step.write _ 1 rfl rfl)) (Step.compress _ 0 rfl rfl rfl)) (Step.bMove _ rfl rfl))
+      (Step.moveBackFail _ rfl)) (Step.copyFail _ rfl)) (Step.selfFail _ rfl))
+      (Step.protNoneOk _ rfl)) (Step.resolveOk _ rfl rfl)) (Step.p3selfFail _ rfl))
+      (Step.unprotOk _ rfl (fun h => nomatch h))
+  exact ⟨a10, r, rfl, rfl, by decide⟩
+
+end Chain159
+
 end SmashUffdMoveBack
 
 #print axioms SmashUffdMoveBack.retry_safe
 #print axioms SmashUffdMoveBack.park_safe
 #print axioms SmashUffdMoveBack.master_violates
 #print axioms SmashUffdMoveBack.master_m6_no_data
+#print axioms SmashUffdMoveBack.Chain159.fix_safe
+#print axioms SmashUffdMoveBack.Chain159.shipped_violates
