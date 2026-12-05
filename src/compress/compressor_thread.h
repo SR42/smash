@@ -940,6 +940,29 @@ private:
     std::atomic<bool> fork_unprotect_{false};
     void unprotectAfterFork() { fork_unprotect_.store(false, std::memory_order_relaxed); }
 #endif
+    // Shadow-verify mismatch in a uffd reclaim: the frame now in the
+    // scratch page is the only copy of the live data and must go back.
+    // These wrap the restore steps so tests can inject their failure.
+    bool reclaimVerify(const void* scratch, const void* decompressed, size_t i) {
+        const bool m = shadowMatches(scratch, decompressed, i);
+#ifdef SMASH_TEST_HOOKS
+        if (s_test_shadow_mismatch_.load(std::memory_order_relaxed)) return false;
+#endif
+        return m;
+    }
+    bool moveBack(void* dst, void* src) {
+#ifdef SMASH_TEST_HOOKS
+        s_test_mismatch_restores_.fetch_add(1, std::memory_order_relaxed);
+        if (s_test_restore_fail_.load(std::memory_order_relaxed) & 1) { errno = ENOMEM; return false; }
+#endif
+        return uffdMove(dst, src);
+    }
+    bool copyBack(void* dst, const void* src) {
+#ifdef SMASH_TEST_HOOKS
+        if (s_test_restore_fail_.load(std::memory_order_relaxed) & 2) { errno = ENOMEM; return false; }
+#endif
+        return uffdCopy(dst, src);
+    }
     // uffd mode never splits arena VMAs, so it skips the /proc scan — but
     // EXTERNAL pages always take the classic mprotect path, which splits
     // their VMAs. With external pages tracked the VMA guard must see the
@@ -1849,6 +1872,20 @@ public:
     static inline std::atomic<bool> s_test_hold_helpers_{false};
     static inline std::atomic<bool> s_test_fail_helper_create_{false};
     static inline std::atomic<uint64_t> s_test_dispatch_waits_{0};
+    // Fault injection for tests/uffd_restore_failsafe_test.cpp (uffd
+    // reclaim, shadow-verify mismatch: the frame must go back to the page).
+    //   shadow_mismatch:   the reclaim's shadow verify always reports a write
+    //   restore_fail:      bitmask of restore steps that "fail" (ENOMEM):
+    //                      1 = UFFDIO_MOVE back, 2 = UFFDIO_COPY,
+    //                      4 = the non-uffd fallbacks (/proc/self/mem)
+    //   no_rbatch:         reclaimBatch() takes the per-page uffdReclaim()
+    //   mismatch_restores: mismatch restores attempted
+    static inline std::atomic<bool> s_test_shadow_mismatch_{false};
+    static inline std::atomic<int> s_test_restore_fail_{0};
+    static inline std::atomic<bool> s_test_no_rbatch_{false};
+    static inline std::atomic<uint64_t> s_test_mismatch_restores_{0};
+    void testUffdInit() { uffdInit(); }
+    bool testUffdMode() const { return uffd_mode_; }
     static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks
     // restore_gap_us (SMASH_TEST_RESTORE_GAP_US, read in init): sleep this
     // long inside restorePageContents' non-atomic window (tests/
@@ -4613,15 +4650,15 @@ private:
         engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
                                     fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                     kPageSize, algo, sc);
-        if (shadowMatches(scratch, fault_slots_[slot].buf, i)) {
+        if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
             uffdDrop(scratch);
             shadow_tick_[i] = 0;
             states_->set(i, PageState::COMPRESSED);
         } else {
             // Written since the snapshot: put the frame back, keep it live.
-            if (!uffdMove(page_addr, scratch)) {
+            if (!moveBack(page_addr, scratch)) {
                 // Cannot fail for a MISSING dst in practice; never lose data.
-                uffdCopy(page_addr, scratch);
+                copyBack(page_addr, scratch);
                 uffdDrop(scratch);
             }
             releaseBlob(i);
@@ -4644,7 +4681,12 @@ private:
     void reclaimBatch(const size_t* rb, int n) {
 #ifdef __linux__
         bool expect = false;
-        if (!uffd_rbatch_ || !rbatch_busy_.compare_exchange_strong(expect, true, std::memory_order_acquire)) {
+        bool per_page = false;
+#ifdef SMASH_TEST_HOOKS
+        per_page = s_test_no_rbatch_.load(std::memory_order_relaxed);
+#endif
+        if (per_page || !uffd_rbatch_ ||
+            !rbatch_busy_.compare_exchange_strong(expect, true, std::memory_order_acquire)) {
             for (int k = 0; k < n; ++k)
                 if (!uffdReclaim(rb[k], vm_->pageAddress(rb[k]))) locks_->unlock(rb[k]);
             return;
@@ -4696,11 +4738,11 @@ private:
             engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[i].data,
                                         fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                         kPageSize, compressed_[i].algorithm(), lookupSizeClass(i));
-            if (shadowMatches(scratch, fault_slots_[slot].buf, i)) {
+            if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
                 shadow_tick_[i] = 0;
                 states_->set(i, PageState::COMPRESSED);
             } else {
-                if (!uffdMove(page_addr, scratch)) uffdCopy(page_addr, scratch);
+                if (!moveBack(page_addr, scratch)) copyBack(page_addr, scratch);
                 releaseBlob(i);
                 compressed_[i] = {};
                 shadow_tick_[i] = 0;

@@ -1244,3 +1244,22 @@ foreach(_mode exit-race no-helpers)
   set_tests_properties(test_compressor_shutdown_${_mode} PROPERTIES
     ENVIRONMENT "SMASH_NO_ATEXIT=1" TIMEOUT 90)
 endforeach()
+
+# uffd shadow reclaim, verify mismatch: when every way of putting the frame
+# back into the page fails, smash must never drop the last copy of the data
+# (it used to leave the page MISSING, zero-filled on the next access). Same
+# SMASH_TEST_HOOKS fault injection as above; exits 77 where smash does not
+# reclaim through userfaultfd (non-Linux, Linux < 6.8).
+add_executable(uffd_restore_failsafe_test uffd_restore_failsafe_test.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(uffd_restore_failsafe_test PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_compile_definitions(uffd_restore_failsafe_test PRIVATE SMASH_TEST_HOOKS=1)
+target_link_libraries(uffd_restore_failsafe_test PRIVATE alloc8::headers lz4_static libzstd_static)
+if(APPLE)
+  target_compile_options(uffd_restore_failsafe_test PRIVATE -ftls-model=initial-exec)
+endif()
+foreach(_mode single batch fatal)
+  add_test(NAME test_uffd_restore_failsafe_${_mode} COMMAND uffd_restore_failsafe_test ${_mode})
+  set_tests_properties(test_uffd_restore_failsafe_${_mode} PROPERTIES
+    ENVIRONMENT "SMASH_NO_ATEXIT=1;SMASH_UFFD=1;SMASH_RECOMPRESS_BACKOFF=0;SMASH_COLD_TIMEOUT_SEC=1;SMASH_FIXAV=0"
+    TIMEOUT 90 SKIP_RETURN_CODE 77)
+endforeach()
