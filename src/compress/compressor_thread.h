@@ -963,6 +963,106 @@ private:
 #endif
         return uffdCopy(dst, src);
     }
+    // Write one page through /proc/self/mem (FOLL_FORCE: lands whatever the
+    // page's protection). Only for a PRESENT page: on a MISSING uffd page the
+    // kernel's fault takes the SIGBUS feature path and pwrite fails with
+    // EFAULT; it never blocks.
+    bool selfMemRestore(void* dst, const void* src) {
+#ifdef SMASH_TEST_HOOKS
+        if (s_test_restore_fail_.load(std::memory_order_relaxed) & 4) { errno = ENOMEM; return false; }
+#endif
+#ifdef __linux__
+        if (self_mem_fd_ < 0)
+            self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        if (self_mem_fd_ < 0) return false;
+        const char* p = static_cast<const char*>(src);
+        size_t left = kPageSize;
+        off_t off = static_cast<off_t>(reinterpret_cast<uintptr_t>(dst));
+        while (left > 0) {
+            const ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, left, off);
+            if (w <= 0) return false;
+            p += w; off += w; left -= static_cast<size_t>(w);
+        }
+        return true;
+#else
+        (void)dst; (void)src;
+        return false;
+#endif
+    }
+    // Shadow mismatch restore events: the MOVE back failed (uffd_moveback_
+    // fail_), and of those the page was restored another way (uffd_restore_
+    // fallback_). A failure of every way aborts, so the two are equal unless
+    // the process is about to die.
+    std::atomic<uint64_t> uffd_moveback_fail_{0}, uffd_restore_fallback_{0};
+    // Put the live frame in `scratch` back into the MISSING uffd page
+    // `page_addr` after a shadow-verify mismatch (page lock held). The scratch
+    // frame is then the ONLY copy of the page's data (the blob is stale), so
+    // this never gives up silently: it returns only once the data is back in
+    // the page, and aborts with a diagnostic if every way of restoring it
+    // keeps failing. Returns true if the frame was MOVEd (the scratch page is
+    // MISSING again), false if it was copied (the caller drops the scratch).
+    // The old code tried MOVE then COPY, ignored the COPY result and dropped
+    // the scratch: on a double failure the page stayed MISSING and ACTIVE and
+    // the next access zero-filled it (formal audit, #157).
+    bool restoreScratchLocked(size_t i, void* page_addr, void* scratch) {
+        if (moveBack(page_addr, scratch)) return true;
+        const int move_err = errno;
+        int copy_err = 0;
+        uffd_moveback_fail_.fetch_add(1, std::memory_order_relaxed);
+        constexpr int kRounds = 50;  // ~50 ms with the 1 ms backoff: ride out a transient ENOMEM
+        for (int round = 0; round < kRounds; ++round) {
+            if (round) {
+                struct timespec ts{0, 1000 * 1000};
+#ifdef __linux__
+                syscall(SYS_nanosleep, &ts, nullptr);
+#else
+                nanosleep(&ts, nullptr);
+#endif
+            }
+            // 1. UFFDIO_COPY: the normal way to fill a MISSING page.
+            if (copyBack(page_addr, scratch)) break;
+            copy_err = errno;
+            // 2. The page is present after all (EEXIST: something mapped
+            //    it): overwrite it in place.
+            if (selfMemRestore(page_addr, scratch)) break;
+            // 3. Still MISSING: make it PROT_NONE so no thread can read the
+            //    zero page about to be mapped, map the zero page, overwrite
+            //    it through /proc/self/mem (FOLL_FORCE copies it on write),
+            //    then make it RW again. An access meanwhile faults
+            //    (SIGSEGV) and waits for the page lock we hold.
+            if (vm::protectPages(page_addr, kPageSize, false, false)) {
+                const bool ok = uffdResolve(page_addr) && selfMemRestore(page_addr, scratch);
+                if (vm::protectPages(page_addr, kPageSize, true, true)) {
+                    if (ok) break;
+                } else if (ok) {
+                    // Data is in place but the page stays PROT_NONE (VMA
+                    // cap): record it so the fault path unprotects it.
+                    prot_none_[i] = 1;
+                    break;
+                } else {
+                    prot_none_[i] = 1;
+                }
+            }
+            if (round == kRounds - 1) {
+                char b[224];
+                const int n = smash::safe_snprintf(
+                    b, sizeof(b),
+                    "[smash] FATAL: uffd reclaim could not put page %lld back (MOVE errno %d, COPY errno %d, "
+                    "/proc/self/mem failed); aborting rather than zero-filling its live data\n",
+                    static_cast<long long>(i), move_err, copy_err);
+                if (n > 0) (void)!write(2, b, static_cast<size_t>(n));
+                abort();
+            }
+        }
+        if (uffd_restore_fallback_.fetch_add(1, std::memory_order_relaxed) == 0) {
+            char b[160];
+            const int n = smash::safe_snprintf(b, sizeof(b),
+                                               "[smash] uffd MOVE back failed (errno %d); page %lld restored by fallback\n",
+                                               move_err, static_cast<long long>(i));
+            if (n > 0) (void)!write(2, b, static_cast<size_t>(n));
+        }
+        return false;
+    }
     // uffd mode never splits arena VMAs, so it skips the /proc scan — but
     // EXTERNAL pages always take the classic mprotect path, which splits
     // their VMAs. With external pages tracked the VMA guard must see the
@@ -4656,11 +4756,8 @@ private:
             states_->set(i, PageState::COMPRESSED);
         } else {
             // Written since the snapshot: put the frame back, keep it live.
-            if (!moveBack(page_addr, scratch)) {
-                // Cannot fail for a MISSING dst in practice; never lose data.
-                copyBack(page_addr, scratch);
-                uffdDrop(scratch);
-            }
+            // Returns only once the data is back (copied: drop the scratch).
+            if (!restoreScratchLocked(i, page_addr, scratch)) uffdDrop(scratch);
             releaseBlob(i);
             compressed_[i] = {};
             shadow_tick_[i] = 0;
@@ -4742,7 +4839,9 @@ private:
                 shadow_tick_[i] = 0;
                 states_->set(i, PageState::COMPRESSED);
             } else {
-                if (!moveBack(page_addr, scratch)) copyBack(page_addr, scratch);
+                // Returns only once the data is back in the page, so the
+                // batch madvise below never drops the last copy.
+                (void)restoreScratchLocked(i, page_addr, scratch);
                 releaseBlob(i);
                 compressed_[i] = {};
                 shadow_tick_[i] = 0;
@@ -9018,6 +9117,20 @@ public:
                                  (unsigned long long)(self->scans_ ? self->scan_ns_total_ / self->scans_ / 1000 : 0),
                                  self->scan_pin_n_);
         if (n > 0) (void)!write(2, buf, (size_t)n);
+        if (self->uffd_mode_) {
+            // uffd reclaim: MOVEs out ok / refused, UFFDIO_COPY failures,
+            // shadow-mismatch MOVE-backs that failed and how many of those
+            // were restored by a fallback (UFFDIO_COPY, /proc/self/mem).
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                                     "[smash stats] uffd move_ok=%llu move_fail=%llu copy_fail=%llu "
+                                     "moveback_fail=%llu restore_fallback=%llu\n",
+                                     (unsigned long long)self->uffd_move_ok_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->uffd_move_fail_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->uffd_copy_fail_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->uffd_moveback_fail_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->uffd_restore_fallback_.load(std::memory_order_relaxed));
+            if (n > 0) (void)!write(2, buf, (size_t)n);
+        }
 #endif
         {
             // External (SMASH_TRACK_EXTERNAL) pages: live tracked pages,
@@ -10704,6 +10817,15 @@ public:
             char b[128];
             int n = smash::safe_snprintf(b, sizeof(b), "[smash] UFFDIO_COPY failures: %llu while running, %llu in shutdown drain\n",
                                          (unsigned long long)copy_fail_run, (unsigned long long)(all - copy_fail_run));
+            if (n > 0) (void)!write(2, b, (size_t)n);
+        }
+        const uint64_t mb = uffd_moveback_fail_.load(std::memory_order_relaxed);
+        if (uffd_mode_ && mb > 0) {
+            char b[128];
+            int n = smash::safe_snprintf(b, sizeof(b),
+                                         "[smash] uffd MOVE-back failures: %llu, restored by fallback: %llu\n",
+                                         (unsigned long long)mb,
+                                         (unsigned long long)uffd_restore_fallback_.load(std::memory_order_relaxed));
             if (n > 0) (void)!write(2, b, (size_t)n);
         }
         // P3: write the profile file so future runs benefit from this

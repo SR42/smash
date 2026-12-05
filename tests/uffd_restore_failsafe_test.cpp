@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -140,7 +141,11 @@ int main(int argc, char** argv) {
     // The expected outcome is an abort: run it in a child.
     const pid_t pid = fork();
     if (pid < 0) { perror("fork"); return 2; }
-    if (pid == 0) _exit(scenario(argv[1]));
+    if (pid == 0) {
+        struct rlimit no_core{0, 0};  // the abort is expected: no core file
+        setrlimit(RLIMIT_CORE, &no_core);
+        _exit(scenario(argv[1]));
+    }
     int st = 0;
     if (waitpid(pid, &st, 0) != pid) { perror("waitpid"); return 2; }
     if (WIFEXITED(st) && WEXITSTATUS(st) == 77) return 77;
