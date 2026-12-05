@@ -976,6 +976,11 @@ private:
     bool selfMemRestore(void* dst, const void* src) {
 #ifdef SMASH_TEST_HOOKS
         if (s_test_restore_fail_.load(std::memory_order_relaxed) & 4) { errno = ENOMEM; return false; }
+        if (s_test_selfmem_fail_n_.load(std::memory_order_relaxed) > 0 &&
+            s_test_selfmem_fail_n_.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            errno = ENOMEM;
+            return false;
+        }
 #endif
 #ifdef __linux__
         if (self_mem_fd_ < 0)
@@ -1049,6 +1054,9 @@ private:
                     prot_none_[i] = 1;
                 }
             }
+#ifdef SMASH_TEST_HOOKS
+            if (auto cb = s_test_round_cb_.load(std::memory_order_relaxed)) cb(page_addr);
+#endif
             if (round == kRounds - 1) {
                 char b[224];
                 const int n = smash::safe_snprintf(
@@ -2055,6 +2063,11 @@ public:
     static inline std::atomic<int> s_test_restore_fail_{0};
     static inline std::atomic<bool> s_test_no_rbatch_{false};
     static inline std::atomic<uint64_t> s_test_mismatch_restores_{0};
+    //   selfmem_fail_n:    the next N /proc/self/mem restore writes "fail"
+    //   round_cb:          called (page lock held) after every restore round
+    //                      that did not put the data back, with the page
+    static inline std::atomic<int> s_test_selfmem_fail_n_{0};
+    static inline std::atomic<void (*)(void*)> s_test_round_cb_{nullptr};
     void testUffdInit() { uffdInit(); }
     bool testUffdMode() const { return uffd_mode_; }
     static inline std::atomic<uint64_t> s_test_ticks_{0};  // completed ticks

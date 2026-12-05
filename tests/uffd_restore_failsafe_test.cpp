@@ -17,7 +17,15 @@
 //   batch   MOVE back + COPY fail, batched path (reclaimBatch)
 //   fatal   MOVE back + COPY + every fallback fail: the process must abort
 //           loudly (SIGABRT) instead of zero-filling the page
-// single/batch then read every page back byte for byte.
+//   zp-race MOVE back + COPY fail, and the first two /proc/self/mem writes
+//           fail, so the first round maps the zero page and cannot fill it.
+//           Between rounds (page lock held) an app reader and an app writer
+//           touch the page. The page must stay inaccessible until the data
+//           is back: the reader must never see the zero page, and the
+//           writer's store must not be overwritten by the next round's
+//           restore. (#159 made the page RW after a failed fill, exposing
+//           the zero page; formal audit, SmashUffdMoveBack chain159_buggy.)
+// single/batch/zp-race then read every page back byte for byte.
 // Exits 77 (skipped) where smash does not reclaim through userfaultfd
 // (non-Linux, Linux < 6.8, userfaultfd disabled).
 #include "vm/vm_region.h"
@@ -30,11 +38,13 @@
 #include "core/span.h"
 #include "smash/config.h"
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,10 +64,42 @@ bool faultCallback(uintptr_t addr, void*) { return g_ct->handleFault(addr); }
 
 uint8_t pattern(size_t p, size_t k) { return static_cast<uint8_t>((k / 64 + p * 31 + 7) & 0xFF); }
 
+// zp-race: app threads touching the page between restore rounds.
+constexpr size_t kRaceOff = 100;
+constexpr uint8_t kRaceVal = 0xA5;  // never a pattern() byte at kRaceOff for kPages pages
+std::atomic<uint8_t*> g_race_page{nullptr};
+std::atomic<int> g_race_go{0}, g_read_done{0}, g_write_done{0}, g_read_val{-1};
+
+void waitGo() { while (!g_race_go.load()) usleep(100); }
+void* raceReader(void*) {
+    waitGo();
+    g_read_val.store(*static_cast<volatile uint8_t*>(g_race_page.load()));  // byte 0: never 0 in pattern()
+    g_read_done.store(1);
+    return nullptr;
+}
+void* raceWriter(void*) {
+    waitGo();
+    static_cast<volatile uint8_t*>(g_race_page.load())[kRaceOff] = kRaceVal;
+    g_write_done.store(1);
+    return nullptr;
+}
+// Runs in the compressor (this) thread with the page lock held, after a
+// restore round that left the data out of the page. Never touches the page
+// itself (a fault here would wait for its own lock). An accessible page lets
+// both threads finish at once; an inaccessible one makes them fault and wait
+// for the lock, so give up waiting after 100 ms.
+void roundCb(void* page) {
+    if (g_race_go.load()) return;  // the first failed round only
+    g_race_page.store(static_cast<uint8_t*>(page));
+    g_race_go.store(1);
+    for (int k = 0; k < 1000 && !(g_read_done.load() && g_write_done.load()); ++k) usleep(100);
+}
+
 // Runs the scenario in this process. Returns 0 pass, 1 fail, 77 skip.
 int scenario(const char* mode) {
     const bool batch = strcmp(mode, "batch") == 0;
     const bool fatal = strcmp(mode, "fatal") == 0;
+    const bool race = strcmp(mode, "zp-race") == 0;
     VmRegion vm;
     if (!vm.init(256 * kPageSize)) { fprintf(stderr, "FAIL: vm init\n"); return 1; }
     PageStateTable states; states.init(vm.totalPages());
@@ -92,14 +134,46 @@ int scenario(const char* mode) {
     CompressorThread::s_test_no_rbatch_.store(!batch);
     CompressorThread::s_test_shadow_mismatch_.store(true);
     CompressorThread::s_test_restore_fail_.store(fatal ? 7 : 3);
+    pthread_t rd{}, wr{};
+    if (race) {
+        CompressorThread::s_test_selfmem_fail_n_.store(2);
+        CompressorThread::s_test_round_cb_.store(roundCb);
+        pthread_create(&rd, nullptr, raceReader, nullptr);
+        pthread_create(&wr, nullptr, raceWriter, nullptr);
+    }
     for (int t = 0; t < kMaxTicks && CompressorThread::s_test_mismatch_restores_.load() < kPages; ++t)
         ct.compressTick();
     const uint64_t restores = CompressorThread::s_test_mismatch_restores_.load();
     CompressorThread::s_test_restore_fail_.store(0);
     CompressorThread::s_test_shadow_mismatch_.store(false);
+    CompressorThread::s_test_round_cb_.store(nullptr);
     if (restores == 0) {
         fprintf(stderr, "FAIL [%s]: no shadow reclaim reached the mismatch restore in %d ticks\n", mode, kMaxTicks);
         return 1;
+    }
+    int race_fail = 0;
+    size_t race_p = kPages;
+    if (race) {
+        if (!g_race_go.load()) {
+            fprintf(stderr, "FAIL [%s]: no restore round failed (the injected /proc/self/mem failures were not reached)\n", mode);
+            g_race_page.store(const_cast<uint8_t*>(base));  // release the threads
+            g_race_go.store(1);
+            ++race_fail;
+        }
+        pthread_join(rd, nullptr);
+        pthread_join(wr, nullptr);
+        race_p = (reinterpret_cast<uintptr_t>(g_race_page.load()) - reinterpret_cast<uintptr_t>(base)) / kPageSize;
+        const int rv = g_read_val.load();
+        if (rv != pattern(race_p, 0)) {
+            fprintf(stderr, "FAIL [%s]: an app read of page %zu between restore rounds returned %d (expected %d)%s\n",
+                    mode, race_p, rv, pattern(race_p, 0), rv == 0 ? ": it saw the zero page" : "");
+            ++race_fail;
+        }
+        if (base[race_p * kPageSize + kRaceOff] != kRaceVal) {
+            fprintf(stderr, "FAIL [%s]: an app store to page %zu between restore rounds was lost (byte is %d, stored %d)\n",
+                    mode, race_p, base[race_p * kPageSize + kRaceOff], kRaceVal);
+            ++race_fail;
+        }
     }
     if (fatal) {
         fprintf(stderr, "FAIL [%s]: %llu restores failed every step and the process did not abort\n", mode,
@@ -111,7 +185,8 @@ int scenario(const char* mode) {
         size_t bad = 0, zero = 0;
         for (size_t k = 0; k < kPageSize; ++k) {
             const uint8_t v = base[p * kPageSize + k];  // a MISSING page faults in here
-            if (v != pattern(p, k)) { ++bad; if (v == 0) ++zero; }
+            const uint8_t want = (p == race_p && k == kRaceOff) ? kRaceVal : pattern(p, k);
+            if (v != want) { ++bad; if (v == 0) ++zero; }
         }
         if (bad) {
             ++bad_pages;
@@ -121,7 +196,7 @@ int scenario(const char* mode) {
     }
     fh.stop();
     g_ct = nullptr;
-    if (bad_pages || fatal) return 1;
+    if (bad_pages || fatal || race_fail) return 1;
     fprintf(stderr, "uffd_restore_failsafe [%s]: OK (%llu mismatch restores, all %zu pages intact)\n", mode,
             (unsigned long long)restores, kPages);
     return 0;
@@ -129,8 +204,9 @@ int scenario(const char* mode) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2 || (strcmp(argv[1], "single") && strcmp(argv[1], "batch") && strcmp(argv[1], "fatal"))) {
-        fprintf(stderr, "usage: %s single|batch|fatal\n", argv[0]);
+    if (argc < 2 || (strcmp(argv[1], "single") && strcmp(argv[1], "batch") && strcmp(argv[1], "fatal") &&
+                     strcmp(argv[1], "zp-race"))) {
+        fprintf(stderr, "usage: %s single|batch|fatal|zp-race\n", argv[0]);
         return 2;
     }
 #ifndef __linux__
