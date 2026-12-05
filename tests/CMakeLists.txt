@@ -439,6 +439,33 @@ if(APPLE)
   endforeach()
 endif()
 
+# Thrash classification for the recompression back-off (config.h "Thrash
+# classification"): a refault right after reclaim is thrash, one long after is
+# not. Asserted via the SIGUSR2 refault_thrash=T/N field, in both modes.
+add_executable(thrash_classify_test thrash_classify_test.cpp)
+set_target_properties(thrash_classify_test PROPERTIES CXX_STANDARD 20)
+foreach(_tc_mode 0 1)
+  if(_tc_mode)
+    set(_tc_name test_thrash_classify_large_only)
+  else()
+    set(_tc_name test_thrash_classify)
+  endif()
+  if(APPLE)
+    set(_tc_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_tc_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${_tc_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_tc_pre}
+      "SMASH_LARGE_ONLY=${_tc_mode}"
+      "SMASH_DEFER_PHASES_MS=0"
+      "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_THRASH_WINDOW_TICKS=3"
+      "SMASH_STATS_SIGNAL=1"
+      $<TARGET_FILE:thrash_classify_test>)
+  set_tests_properties(${_tc_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 # Observe (dry-run) mode: SMASH_MODE=observe, ONE executable run in both full
 # and large-only mode. Asserts cold regions are projected, a hot region is not,
 # rewriting a projected region counts refaults, nothing is really compressed

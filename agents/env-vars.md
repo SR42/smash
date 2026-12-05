@@ -122,6 +122,9 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_NO_THREAD_HOOKS` | Disable thread lifecycle hooks. |
 | `SMASH_P2_CHUNK`, `SMASH_PROTECT_CHUNK_PAGES`, `SMASH_PHASE3_SKIP_THRESHOLD` | Batched-mprotect / Phase 3 sweeps. |
 | `SMASH_PROFILE_THRASH_BACKOFF`, `SMASH_RECOMPRESS_BACKOFF` | Thrash back-off ablations. |
+| `SMASH_THRASH_WINDOW_TICKS=N` | A refault counts as thrash (bumps the page's back-off count and its bucket's thrash rate) only if the page had been COMPRESSED for fewer than N ticks. Default: the cold floor (min 1). `0` = every refault is thrash. |
+| `SMASH_BUCKET_THRASH_PCT=P`, `SMASH_BUCKET_THRASH_MIN=N` | Bucket back-off bias fires only when the (arena, size class) bucket's recent thrash refaults are >= P % (default 50) of its recent demand refaults and >= N (default 8). Both counts halve every 16 ticks. |
+| `SMASH_THRASH_BACKOFF_LEGACY=1` | Pre-rate back-off for A/B: every refault is thrash, and one refault latches the bucket bias for the rest of the run. |
 | `SMASH_PROT_READ_BARRIER` | membarrier after PROT_READ arming (experiment). |
 | `SMASH_READ_CHECK` | Toggle the read-check window itself. |
 | `SMASH_SAFE_MEMCPY`, `SMASH_SNAPSHOT_VERIFY` | Compressor snapshot safety checks. |

@@ -1288,6 +1288,61 @@ private:
     // [kNumClasses, kTotalBucketsPerArena) for large-alloc page-count buckets.
     std::atomic<uint16_t>* bucket_rc_ema_x256_ = nullptr;  // ×256 fixed-point
     std::atomic<uint8_t>*  bucket_rc_count_ = nullptr;     // sample count, capped 64
+    // Rate-based bucket bias (config.h "Thrash classification"): decaying
+    // counts of demand refaults and of the THRASH ones among them, per
+    // (arena, bucket). Both halve every kBucketThrashHalfLifeTicks
+    // (thrashTick). Demand refaults, not compressions: fault prefetch
+    // restores neighbours that then recompress, which would dilute a
+    // compression count with pages that were never touched.
+    std::atomic<uint32_t>* bucket_refault_win_ = nullptr;
+    std::atomic<uint32_t>* bucket_thrash_win_ = nullptr;
+    // Per-page ticks spent COMPRESSED since the last reclaim (phase1 counts,
+    // saturating; reset whenever phase1 sees the page in any other state).
+    // Read at refault time to tell thrash (came back soon) from a cold page
+    // that was touched once.
+    Relaxed<uint8_t>* comp_age_ = nullptr;
+    // Refaults within this many COMPRESSED ticks are thrash. 0 = every
+    // refault is thrash (legacy / SMASH_THRASH_WINDOW_TICKS=0). Set per tick.
+    std::atomic<uint32_t> thrash_window_{0};
+    std::atomic<uint64_t> refaults_thrash_{0};   // refaults classified thrash
+    std::atomic<uint64_t> refaults_benign_{0};   // refaults past the window
+
+    bool thrashRefault(size_t page_idx) const {
+        const uint32_t w = thrash_window_.load(std::memory_order_relaxed);
+        return w == 0 || !comp_age_ || comp_age_[page_idx] < w;
+    }
+    // Bucket bias under the rate rule: enough recent thrash refaults AND
+    // they are a large enough share of the bucket's recent refaults.
+    bool bucketThrashy(size_t bidx) const {
+        const ROIConfig& cfg = ROIConfig::instance();
+        const uint32_t t = bucket_thrash_win_[bidx].load(std::memory_order_relaxed);
+        if (t < cfg.bucket_thrash_min) return false;
+        const uint32_t c = bucket_refault_win_[bidx].load(std::memory_order_relaxed);
+        return static_cast<uint64_t>(t) * 100 >=
+               static_cast<uint64_t>(c) * cfg.bucket_thrash_pct;
+    }
+    // Once per tick (coordinator): refresh the thrash window and decay the
+    // bucket counters so the bias reflects the bucket's RECENT rate.
+    void thrashTick() {
+        const ROIConfig& cfg = ROIConfig::instance();
+        uint32_t w;
+        if (cfg.thrash_backoff_legacy || cfg.thrash_window_ticks == 0) {
+            w = 0;
+        } else if (cfg.thrash_window_ticks > 0) {
+            w = static_cast<uint32_t>(cfg.thrash_window_ticks);
+        } else {
+            const uint32_t f = effectiveColdFloor(cfg.cold_ticks_floor);
+            w = f ? f : 1;
+        }
+        thrash_window_.store(w, std::memory_order_relaxed);
+        if (!bucket_refault_win_ || (tick_counter_ % kBucketThrashHalfLifeTicks) != 0) return;
+        for (size_t b = 0; b < kBucketTableLen; ++b) {
+            uint32_t c = bucket_refault_win_[b].load(std::memory_order_relaxed);
+            uint32_t t = bucket_thrash_win_[b].load(std::memory_order_relaxed);
+            if (c) bucket_refault_win_[b].store(c / 2, std::memory_order_relaxed);
+            if (t) bucket_thrash_win_[b].store(t / 2, std::memory_order_relaxed);
+        }
+    }
     static constexpr size_t kBucketTableLen = kNumArenas * kTotalBucketsPerArena;
 
     // Cohort measurement (kMeasureCohorts).  Points to SmashHeap's CohortPage
@@ -2372,6 +2427,13 @@ private:
                     migBitSet(i);
             }
             PageState st = states_->get(i);
+            if (comp_age_) {
+                if (st == PageState::COMPRESSED) {
+                    if (comp_age_[i] < 255) ++comp_age_[i];
+                } else if (comp_age_[i]) {
+                    comp_age_[i] = 0;
+                }
+            }
             if (obs_stage_ && st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING &&
                 obs_stage_[i].load(std::memory_order_relaxed) != kObsNone)
                 obsClear(i, 1);  // retired without passing through the release hook
@@ -2436,14 +2498,14 @@ private:
                     // nothing about reads: don't let them erase its refault
                     // history (that made read-hot pages recompress on a cycle).
                     if (!(read_armed_ && softdirty_now_ && st == PageState::ACTIVE && !read_armed_[i]))
-                        decayRecompressCount(i);
+                        decayResidentRecompressCount(i);
                 }
             } else if (st == PageState::COMPRESSED) {
                 if (read_armed_) read_armed_[i] = 0;  // a restore re-arms from scratch
                 if (idle_armed_) idle_armed_[i] = 0;
                 // Keep counting for compressed pages so zstd upgrade can trigger
                 if (cold_count_[i] < 255) cold_count_[i]++;
-                decayRecompressCount(i);
+                decayCompressedRecompressCount(i);
             }
             if (g_tag_density && page_map_) {
                 // Density mode: frees on a dense page of an aged span must not
@@ -2475,6 +2537,46 @@ private:
     // ticks of inactivity (edge-detect on cold_count_), and a hard reset
     // when cold_count_ saturates — by that point the page has been quiet
     // for ~255 ticks and any prior thrash history is stale.
+    // Rate rule (default): a RESIDENT page's quiet ticks do not erase its
+    // thrash history; only surviving compression does (below). Quiet ticks
+    // shorter than the backed-off floor are exactly what a thrashing page
+    // shows between touches: with the old 8-tick edge decay below a 10-tick
+    // cold floor, rc=1 decayed before the page could reach its doubled
+    // floor, so per-page back-off was a no-op and only the latching bucket
+    // bias protected thrashing pages. External pages keep the edge decay:
+    // phase2 skips any external page with rc > 0 outright, so for them the
+    // edge decay is the only way back. Saturated cold streak still resets.
+    inline void decayResidentRecompressCount(size_t i) {
+        if (ROIConfig::instance().thrash_backoff_legacy || i >= vm_->contigPages()) {
+            decayRecompressCount(i);
+        } else if (cold_count_[i] == 255) {
+            recompress_count_[i] = 0;
+        }
+    }
+    // A COMPRESSED page earns back one unit of back-off once it has stayed
+    // compressed for half the backed-off cold wait that admitted it
+    // (window << rc, window = half the base floor), and one more every
+    // kRcDecayColdTicks after that. Scaling with rc matters where reads are
+    // invisible (uffd-wp without the idle bitmap: refaults are the only read
+    // signal): a read-periodic page then compresses at its backed-off floor
+    // and comes back a fixed time later, and a fixed survival threshold
+    // decayed it right back into the thrash.
+    inline void decayCompressedRecompressCount(size_t i) {
+        const uint32_t w = thrash_window_.load(std::memory_order_relaxed);
+        if (ROIConfig::instance().thrash_backoff_legacy || !comp_age_) {
+            decayRecompressCount(i);
+            return;
+        }
+        if (cold_count_[i] == 255) { recompress_count_[i] = 0; return; }
+        const uint32_t rc = recompress_count_[i];
+        if (rc == 0) return;
+        const uint32_t base = w ? w : kRcDecayColdTicks;
+        uint32_t start = base << (rc < 8 ? rc : 8);
+        if (start > kMaxEffectiveFloorTicks / 2) start = kMaxEffectiveFloorTicks / 2;
+        const uint32_t a = comp_age_[i];
+        if (a >= start && (a - start) % kRcDecayColdTicks == 0)
+            recompress_count_[i] = static_cast<uint8_t>(rc - 1);
+    }
     inline void decayRecompressCount(size_t i) {
         uint8_t cc = cold_count_[i];
         if (cc == 255) {
@@ -2730,15 +2832,23 @@ private:
                         if (sc_b < kTotalBucketsPerArena) {
                             size_t bidx = statsIndex(sp->arena_id, sc_b);
                             if (bidx < kBucketTableLen) {
-                                // Bucket bias: a single recompress event in this
-                                // (arena, bucket) gives bias=1 to fresh pages in
-                                // the same bucket — they get a longer initial
-                                // cold window without needing to thrash themselves
-                                // first. Threshold=256 ≈ "one full rc sample"
-                                // with α=1/4 EMA.
-                                uint16_t ema = bucket_rc_ema_x256_[bidx].load(
-                                    std::memory_order_relaxed);
-                                if (ema >= kBucketRcBiasThreshold_x256) bucket_bias = 1;
+                                // Bucket bias: fresh pages from a thrashing
+                                // (arena, bucket) get a longer initial cold
+                                // window without needing to thrash themselves
+                                // first.
+                                //
+                                // Default: a rate, not an event (bucketThrashy):
+                                // the bucket's recent thrash refaults must be a
+                                // large share of its recent compressions. The
+                                // legacy EMA only ever rose, so one refault
+                                // latched bias=1 for the whole bucket forever.
+                                if (cfg.thrash_backoff_legacy) {
+                                    uint16_t ema = bucket_rc_ema_x256_[bidx].load(
+                                        std::memory_order_relaxed);
+                                    if (ema >= kBucketRcBiasThreshold_x256) bucket_bias = 1;
+                                } else if (bucketThrashy(bidx)) {
+                                    bucket_bias = 1;
+                                }
                             }
                         }
                     }
@@ -4216,11 +4326,12 @@ private:
         return "?";
     }
 
-    void prefetchAfterFault(size_t page_idx) {
-        if (pf_mode_ == PrefetchMode::kOff || !page_map_) return;
+    // Returns whether the fault joined a sequential stream (adaptive mode).
+    bool prefetchAfterFault(size_t page_idx) {
+        if (pf_mode_ == PrefetchMode::kOff || !page_map_) return false;
         // External (SMASH_TRACK_EXTERNAL) pages never prefetch.
         const size_t contig = vm_->contigPages();
-        if (page_idx >= contig) return;
+        if (page_idx >= contig) return false;
         // Null for an interior page of a large allocation: LargeAlloc
         // registers only a span's first page in the page map.
         const Span* span = page_map_->get(reinterpret_cast<uintptr_t>(vm_->pageAddress(page_idx)));
@@ -4244,7 +4355,7 @@ private:
             back = fwd = kPrefetchWindow;
             rstats::g.pf_speculative.fetch_add(1, std::memory_order_relaxed);
         }
-        if (back == 0 && fwd == 0) return;
+        if (back == 0 && fwd == 0) return stream;
         // Fixed mode and speculative prefetch: only pages of the faulting
         // page's span (same allocation, likely related data), and none
         // without a span (as before: the interior of a large allocation
@@ -4252,7 +4363,7 @@ private:
         // smash-managed pages, large interiors and neighbouring spans
         // included, unless SMASH_PREFETCH_SPAN_ONLY=1.
         const bool any = stream && pf_cross_span_;
-        if (!any && !span) return;
+        if (!any && !span) return stream;
         if (any) span = nullptr;
         const size_t committed = vm_->committedPages() < contig ? vm_->committedPages() : contig;
         uint64_t n = 0;
@@ -4274,6 +4385,7 @@ private:
             rstats::g.pf_faults.fetch_add(1, std::memory_order_relaxed);
             rstats::g.pf_pages.fetch_add(n, std::memory_order_relaxed);
         }
+        return stream;
     }
 
     // Decompress one neighbour if it is COMPRESSED and in `span` (null: any
@@ -7408,6 +7520,7 @@ private:
         // SMASH_CGROUP: sample the container's memory limit / PSI and pick
         // this tick's pressure policy before phase 2 dispatches.
         cgroupTick();
+        thrashTick();
 
         // SMASH_DEBUG=1: print a stats line every 5 ticks (~5s at the
         // 1000ms compressor cadence — kCompressIntervalMs). Mirrors the
@@ -8112,6 +8225,9 @@ public:
         // Per-bucket recompression EMA table (kNumArenas × kNumClasses entries).
         bucket_rc_ema_x256_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen);
         bucket_rc_count_    = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+        bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
+        bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen);
+        comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages);
 
         // Chunk bitmap
         num_chunks_ = (max_pages + kChunkSize - 1) / kChunkSize;
@@ -8810,14 +8926,14 @@ public:
         uint64_t tier_success = self->tier_upgrade_success_.load(
             std::memory_order_relaxed);
         size_t spilled = self->spilled_count_.load(std::memory_order_relaxed);
-        char buf[680];
+        char buf[760];
         int n = smash::safe_snprintf(buf, sizeof(buf),
             "[smash stats] [%s] pid=%d committed=%zu  active=%zu  monitor=%zu"
             "  compressing=%zu  compressed=%zu  shadow=%zu  empty=%zu"
             "  tier_up=%llu/%llu  spilled=%zu  zero=%llu  bump=%zu"
             "  reheat=%llu  cold_floor=%u  slo_x256=%u  fault_rate=%llu"
             "  fault_p99_us=%llu  faults=%llu  decomp_fail=%llu  disabled=%d"
-            "  inert=%d  trips=%llu"
+            "  inert=%d  trips=%llu  refault_thrash=%llu/%llu"
             "  cg=%d/%lld/%llu/%llu/%llu/%llu\n",
             ts, (int)getpid(), total, active, monitor, compressing, compressed,
             shadow, empty,
@@ -8836,6 +8952,10 @@ public:
             self->ks_disabled_.load(std::memory_order_relaxed) ? 1 : 0,
             self->ks_inert_.load(std::memory_order_relaxed) ? 1 : 0,
             (unsigned long long)self->ks_trips_.load(std::memory_order_relaxed),
+            // Refaults classified thrash / all decompress refaults.
+            (unsigned long long)self->refaults_thrash_.load(std::memory_order_relaxed),
+            (unsigned long long)(self->refaults_thrash_.load(std::memory_order_relaxed) +
+                                 self->refaults_benign_.load(std::memory_order_relaxed)),
             // cgroup policy: level / headroom MiB / pressure ticks / skipped
             // non-resident pages / store pages kept warm / store pages read
             // back from swap (level -1 = inactive).
@@ -9413,7 +9533,10 @@ public:
     }
     // Whether the projection assumes refault backoff. A real run doubles the
     // cold wait of a page, and of fresh pages from the same (arena, size
-    // class), once one of them refaults (bucket_rc_ema_x256_). Observe mode
+    // class), once it (or enough of the bucket's pages) refault soon after
+    // reclaim (config.h "Thrash classification"; before that rule, once ANY
+    // page of the bucket refaulted, which is what this hold was fitted to —
+    // it is now a pessimistic bound). Observe mode
     // does not simulate that; it assumes the backoff once a refault is
     // projected, and always when it cannot see reads, the usual trigger
     // (bench_sqlite: ~600 read refaults right after the first cold wave, no
@@ -11045,8 +11168,17 @@ public:
             // thought; bump the per-page count and feed the per-bucket EMA
             // so phase2 backs off on this page (and on fresh pages from the
             // same allocation site) the next round.
+            //
+            // Only a refault that comes SOON after reclaim is thrash (within
+            // thrash_window_ ticks spent COMPRESSED; see config.h "Thrash
+            // classification"). A page that stayed compressed past the
+            // window paid for its compression; one random touch of it must
+            // not lengthen its next cold wait, nor its bucket's. Nor is a
+            // refault that is part of a sequential stream (a scan reads each
+            // page once): decided after prefetch, below.
+            const bool soon = thrashRefault(page_idx);
+            size_t thrash_bidx = SIZE_MAX;
             uint8_t prev_rc = recompress_count_[page_idx];
-            if (prev_rc < 255) recompress_count_[page_idx] = prev_rc + 1;
 
             // Soft-dirty ROI: classify this decompress as a WRITE re-dirty (the
             // blob was genuinely invalidated → real churn) vs a READ fault (the
@@ -11097,9 +11229,15 @@ public:
                     const bool eager_page = fill_mark_ && fill_mark_[page_idx] == kFillEagerDone;
                     if (sc_b < kTotalBucketsPerArena && !eager_page) {
                         size_t bidx = statsIndex(sp->arena_id, sc_b);
+                        if (bidx < kBucketTableLen &&
+                            !ROIConfig::instance().thrash_backoff_legacy) {
+                            bucket_refault_win_[bidx].fetch_add(1, std::memory_order_relaxed);
+                            thrash_bidx = bidx;
+                        }
                         if (bidx < kBucketTableLen) {
                             // EMA α=1/4, ×256 fixed-point. Relaxed atomics; tearing
-                            // on the EMA is acceptable.
+                            // on the EMA is acceptable. Drives the bucket bias
+                            // only under SMASH_THRASH_BACKOFF_LEGACY=1.
                             uint16_t old = bucket_rc_ema_x256_[bidx].load(std::memory_order_relaxed);
                             uint16_t sample_x256 = static_cast<uint16_t>(prev_rc + 1) * 256;
                             uint8_t cnt = bucket_rc_count_[bidx].load(std::memory_order_relaxed);
@@ -11127,7 +11265,26 @@ public:
             }
 
             // Prefetch compressed neighbours (policy: prefetchWindow)
-            prefetchAfterFault(page_idx);
+            const bool stream = prefetchAfterFault(page_idx);
+
+            // Thrash = soon after reclaim AND not a sequential stream. The
+            // adaptive prefetcher's stream table decides streams; without it
+            // (SMASH_PREFETCH=off/fixed) a neighbour restored this very tick
+            // stands in (a scan's previous page, or its prefetch window).
+            bool in_stream = stream;
+            if (!in_stream && pf_mode_ != PrefetchMode::kAdaptive && restore_mark_) {
+                const uint8_t now_mark = restoreMarkTicks();
+                in_stream = (page_idx > 0 && restore_mark_[page_idx - 1] == now_mark) ||
+                            (page_idx + 1 < vm_->totalPages() && restore_mark_[page_idx + 1] == now_mark);
+            }
+            const bool thrash = soon && (!in_stream || ROIConfig::instance().thrash_backoff_legacy);
+            (thrash ? refaults_thrash_ : refaults_benign_)
+                .fetch_add(1, std::memory_order_relaxed);
+            if (thrash) {
+                if (prev_rc < 255) recompress_count_[page_idx] = static_cast<uint8_t>(prev_rc + 1);
+                if (thrash_bidx != SIZE_MAX)
+                    bucket_thrash_win_[thrash_bidx].fetch_add(1, std::memory_order_relaxed);
+            }
 
             rstats::recordDecompressFault(rstats::monoNs() - rs_t0);
             return true;
