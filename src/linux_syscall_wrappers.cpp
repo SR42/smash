@@ -1905,18 +1905,10 @@ SMASH_VISIBLE int sem_timedwait_234(sem_t* s, const struct timespec* t) { return
 SMASH_VISIBLE int sem_clockwait_234(sem_t* s, clockid_t k, const struct timespec* t) {
     return sem_clockwait(s, k, t);
 }
-// pthread_create moved into libc in glibc 2.34 too, so binaries built since
-// reference pthread_create@GLIBC_2.34. alloc8's interposer is exported only at
-// the base version, and ld.so does not bind a reference to a different
-// version: without this alias, application threads bypassed the interposer and
-// never ran xxthread_init/xxthread_cleanup (no alternate signal stack, no
-// thread-cache drain at exit, and a fork child never restarted its compressor
-// on thread creation). Forwards to the interposer (the base-version
-// definition in this library).
-SMASH_VISIBLE int pthread_create_234(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*),
-                                     void* arg) {
-    return pthread_create(t, a, fn, arg);
-}
+// pthread_create@GLIBC_2.34 is exported by alloc8 (linux_threads_glibc234.cpp,
+// enabled by ALLOC8_GLIBC_SYMVER_DEFINITIONS in CMakeLists.txt): glibc >= 2.34
+// binaries reference that version, and without it application threads
+// bypassed the interposer (no xxthread_init/xxthread_cleanup).
 
 // ── syscall(): raw futex waits (#147) ──────────────────────────────────────
 // Rust std (Mutex / Condvar / Once / park), libstdc++ and libc++
@@ -2042,7 +2034,6 @@ __asm__(".symver pthread_barrier_wait_234,pthread_barrier_wait@GLIBC_2.34");
 __asm__(".symver sem_wait_234,sem_wait@GLIBC_2.34");
 __asm__(".symver sem_timedwait_234,sem_timedwait@GLIBC_2.34");
 __asm__(".symver sem_clockwait_234,sem_clockwait@GLIBC_2.34");
-__asm__(".symver pthread_create_234,pthread_create@GLIBC_2.34");
 __asm__(".symver fstat64_233,fstat64@GLIBC_2.33");
 __asm__(".symver stat_233,stat@GLIBC_2.33");
 __asm__(".symver stat64_233,stat64@GLIBC_2.33");

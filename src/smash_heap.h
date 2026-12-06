@@ -1312,8 +1312,8 @@ public:
     //
     // On Linux the threadInit route needs pthread_create interposed at the
     // version binaries reference: glibc >= 2.34 binaries call
-    // pthread_create@GLIBC_2.34 (see pthread_create_234 in
-    // linux_syscall_wrappers.cpp). Without it the child never restarted.
+    // pthread_create@GLIBC_2.34 (exported by alloc8's
+    // linux_threads_glibc234.cpp). Without it the child never restarted.
     void preparePauseForFork() {
         if (!compression_inited_) return;
         compressor_.pauseForFork();
