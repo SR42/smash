@@ -335,6 +335,8 @@ GLIBC_2.26 {
     pwritev2;
     preadv2_226;
     pwritev2_226;
+    # alloc8's reallocarray@GLIBC_2.26 export (glibc_versions.cpp)
+    alloc8_reallocarray_glibc226;
 } GLIBC_2.10;
 
 GLIBC_2.30 {
@@ -439,7 +441,8 @@ LIBURING_2.0 {
 
 # libpthread merged into libc in glibc 2.34, which re-exported its wait
 # functions and pthread_create at GLIBC_2.34; binaries built since reference
-# that version.
+# that version. pthread_create@GLIBC_2.34 is alloc8's export
+# (linux_threads_glibc234.cpp, enabled by ALLOC8_GLIBC_SYMVER_DEFINITIONS).
 GLIBC_2.34 {
   global:
     pthread_cond_clockwait_234;
@@ -455,8 +458,16 @@ GLIBC_2.34 {
     sem_wait_234;
     sem_timedwait_234;
     sem_clockwait_234;
-    pthread_create_234;
+    alloc8_pthread_create_glibc234;
 } GLIBC_2.33;
+
+# C23 free_sized / free_aligned_sized were added in glibc 2.43; alloc8 exports
+# them at that version too (glibc_versions.cpp).
+GLIBC_2.43 {
+  global:
+    alloc8_free_sized_glibc243;
+    alloc8_free_aligned_sized_glibc243;
+} GLIBC_2.34;
 
 LIBURING_2.1 {
   global:

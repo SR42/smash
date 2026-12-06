@@ -327,6 +327,18 @@ endif()
 # On Linux, link against alloc8 components manually instead of alloc8::interpose
 # to avoid the INTERFACE version script and use Smash's instead (includes syscall wrappers)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # alloc8's exports at the newer GLIBC versions glibc-linked binaries
+  # reference (pthread_create@GLIBC_2.34, reallocarray@GLIBC_2.26,
+  # free_sized/free_aligned_sized@GLIBC_2.43). alloc8::interpose would add
+  # these with its own version script; smash uses its own script, which
+  # defines the matching nodes, so it adds the definitions itself.
+  if(NOT ALLOC8_GLIBC_SYMVER_DEFINITIONS)
+    message(FATAL_ERROR
+      "alloc8 does not provide ALLOC8_GLIBC_SYMVER_DEFINITIONS (needs alloc8 >= d60d5e3, "
+      "emeryberger/alloc8#26). Without it, glibc >= 2.34 binaries bypass smash's "
+      "pthread_create interposer. Update ALLOC8_DIR.")
+  endif()
+  target_compile_definitions(smash PRIVATE ${ALLOC8_GLIBC_SYMVER_DEFINITIONS})
   target_link_libraries(smash PRIVATE alloc8::headers pthread dl)
   target_link_options(smash PRIVATE
     "LINKER:--version-script=${SMASH_VERSION_SCRIPT}"
@@ -419,6 +431,7 @@ target_include_directories(smash_noopt PRIVATE
 
 # On Linux, use custom version script (same as smash target)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(smash_noopt PRIVATE ${ALLOC8_GLIBC_SYMVER_DEFINITIONS})
   target_link_libraries(smash_noopt PRIVATE alloc8::headers pthread dl)
   target_link_options(smash_noopt PRIVATE
     "LINKER:--version-script=${SMASH_VERSION_SCRIPT}"
