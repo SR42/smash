@@ -2297,6 +2297,12 @@ public:
         if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
         if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
         if (self_mem_fd_ >= 0)   { close(self_mem_fd_);   self_mem_fd_ = -1; }
+        // Reopen it now, inside fork(), for the child. Opened lazily on the
+        // first restore instead, a fork-server child (Firefox Nightly's
+        // content processes) is already sandboxed: the open is denied, the
+        // restore falls back to swapInPage's mremap, and the content
+        // sandbox kills the process on mremap (SIGSYS, syscall 25).
+        self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }

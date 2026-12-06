@@ -588,7 +588,7 @@ if(NOT APPLE)
   endforeach()
 endif()
 
-# No socket() once the app may have sandboxed itself: the smash-idled probe
+# No socket() / mremap once the app may have sandboxed itself: the smash-idled probe
 # ran lazily in the first compressor tick, after a fork-server child (Firefox
 # Nightly's utility process) had installed a seccomp filter that kills on
 # socket(). Installs socket -> SECCOMP_RET_KILL_PROCESS in a fork child (fork)
@@ -596,14 +596,17 @@ endif()
 if(NOT APPLE)
   add_executable(seccomp_socket_test seccomp_socket_test.cpp)
   set_target_properties(seccomp_socket_test PROPERTIES CXX_STANDARD 20)
-  foreach(_ss_case fork main)
+  target_link_libraries(seccomp_socket_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_ss_case fork main restore)
     foreach(lo 0 1)
       set(_ss_name test_seccomp_socket_${_ss_case})
       if(lo)
         set(_ss_name ${_ss_name}_large_only)
       endif()
+      # restore: the classic (non-uffd) restore path is the one that opens
+      # /proc/self/mem.
       add_test(NAME ${_ss_name}
-        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${lo}"
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${lo}" "SMASH_UFFD=0"
           "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:seccomp_socket_test> ${_ss_case})
       set_tests_properties(${_ss_name} PROPERTIES TIMEOUT 60)
     endforeach()
