@@ -188,6 +188,8 @@ SMASH_VISIBLE ssize_t recvfrom(int s, void* buf, size_t len, int flags,
     using fn_t = ssize_t(*)(int, void*, size_t, int, struct sockaddr*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, recvfrom);
     if (!real_recvfrom) return syscall(SYS_recvfrom, s, buf, len, flags, from, fromlen);
+    smash::waitpin::KernelGuard kpin;  // source address: written after the datagram is consumed
+    smash::waitpin::pinRecvFrom(kpin, from, fromlen);
     return smash::vm::retryWith1Buf(
         [&] { return real_recvfrom(s, buf, len, flags, from, fromlen); },
         buf, len);
@@ -208,6 +210,10 @@ SMASH_VISIBLE ssize_t recvmsg(int s, struct msghdr* msg, int flags) {
     SMASH_LAZY_RESOLVE(fn_t, recvmsg);
     if (!real_recvmsg) return syscall(SYS_recvmsg, s, msg, flags);
     auto* vm = smash::g_smash_vm_region;
+    // msg_control / msg_name / the msghdr are written after the data and its
+    // descriptors are consumed: a fault there loses both (wait_pin.h).
+    smash::waitpin::KernelGuard kpin;
+    smash::waitpin::pinRecvMsg(kpin, msg);
     bool in_heap = msg && iovecInHeap(msg->msg_iov, static_cast<int>(msg->msg_iovlen), vm);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return real_recvmsg(s, msg, flags); },

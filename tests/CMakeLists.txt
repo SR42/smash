@@ -1342,6 +1342,42 @@ foreach(_ro_lo 0 1)
   endif()
 endforeach()
 
+# Kernel writes after an irreversible step (src/wait_pin.h KernelGuard): a
+# mach_msg receive (its buffer, and libsyscall's malloc'd aux buffer for
+# MACH_RCV_VOUCHER), kevent64's event list and MACH_RCV_MSG buffer, and
+# recvmsg's msg_control. Each case parks the buffer until smash has made it
+# unwritable, then checks the message / event / descriptor was not lost
+# (Firefox full mode: CF run-loop trap, IPC I/O thread hang, lost IPC fds).
+# Under libsmash_testhooks for smash_test_page_state. Heap cases use >= 1 MiB
+# buffers, so they run in both modes; mach_rcv_aux's buffer is a 128-byte
+# malloc, smash memory only in full mode.
+add_executable(kernel_write_pin_test kernel_write_pin_test.cpp)
+set_target_properties(kernel_write_pin_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(kernel_write_pin_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+if(APPLE)
+  set(_kw_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  set(_kw_cases mach_rcv_aux mach_rcv_heap kevent_list kevent_machrcv recvmsg_control)
+else()
+  set(_kw_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  set(_kw_cases recvmsg_control)
+endif()
+foreach(_kw_case ${_kw_cases})
+  foreach(_kw_lo 0 1)
+    if(_kw_lo AND _kw_case STREQUAL "mach_rcv_aux")
+      continue()
+    endif()
+    set(_kw_name test_kernel_write_${_kw_case})
+    if(_kw_lo)
+      set(_kw_name ${_kw_name}_large_only)
+    endif()
+    add_test(NAME ${_kw_name}
+      COMMAND ${CMAKE_COMMAND} -E env ${_kw_pre} "SMASH_LARGE_ONLY=${_kw_lo}" "SMASH_DEFER_PHASES_MS=0"
+        "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_MADVISE_TICKS=5"
+        $<TARGET_FILE:kernel_write_pin_test> ${_kw_case})
+    set_tests_properties(${_kw_name} PROPERTIES TIMEOUT 120)
+  endforeach()
+endforeach()
+
 # fork() vs an in-flight restore: a parent thread that restored a page but
 # had not yet published ACTIVE when fork() ran left the child an accessible
 # page still marked COMPRESSED (blob intact, or released and cleared), so a

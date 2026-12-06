@@ -3466,26 +3466,27 @@ private:
                 locks_->unlock(k);
                 continue;
             }
-            if (waitPinned(k)) {  // futex waiter (pinWaitPage): leave it RW
+            if (waitPinned(k)) {  // futex / kernel-write pin (pinWaitPage): leave it RW
                 states_->set(k, PageState::ACTIVE);
                 locks_->unlock(k);
                 continue;
             }
-            // State is ACTIVE_MONITORING — unlock before mprotect.
-            // If mprotect triggers a write-fault on another thread,
-            // handleFault sees ACTIVE_MONITORING and restores PROT_RW.
-            locks_->unlock(k);
-
+            // mprotect under the page lock, as armReadCheck and
+            // escalateToDeepMonitoring do for PROT_NONE. Dropping the lock
+            // first let a pin (pinWaitPage) settle the page writable in the
+            // gap and then this PROT_READ land on the pinned page: a kernel
+            // write into it (a mach_msg receive, a kevent event list) fails
+            // and loses the message. A thread that write-faults on page k
+            // meanwhile waits for the lock in handleFault and then sees
+            // ACTIVE_MONITORING and restores PROT_RW, as before.
             void* page_addr = vm_->pageAddress(k);
             if (!page_addr || !vm::protectPages(page_addr, kPageSize, true, false)) {
-                // mprotect failed — revert state under lock
-                locks_->lock(k);
-                if (states_->get(k) == PageState::ACTIVE_MONITORING)
-                    states_->set(k, PageState::ACTIVE);
-                locks_->unlock(k);
+                // mprotect failed — revert state
+                states_->set(k, PageState::ACTIVE);
             } else {
                 any_ok = true;
             }
+            locks_->unlock(k);
         }
         if (any_ok) protReadBarrier();
     }

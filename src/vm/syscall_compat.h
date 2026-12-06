@@ -11,9 +11,10 @@
 // retryWithDecompress is the canonical pattern: call the syscall, on EFAULT
 // walk the buffer pages (one byte per page; SEGV → handler → decompress → RW)
 // then retry. Bounded to 8 attempts with µs-scale backoff so unmapped-pointer
-// bugs surface as EFAULT instead of livelocking. retryMachOnInvalidData is
-// the same shape but keyed on MACH_RCV_INVALID_DATA / MACH_SEND_INVALID_DATA
-// since mach_msg uses Mach error codes rather than errno.
+// bugs surface as EFAULT instead of livelocking. Retrying is only correct
+// where the failed call had no effect; calls whose kernel side writes user
+// memory after consuming something (a mach_msg receive, a kevent event list,
+// recvmsg's msg_control) pin those buffers instead (src/wait_pin.h).
 //
 // warmPages is a proactive read-then-write-back over each page in a buffer.
 // Used by buffered-I/O wrappers (fread/fgets/fwrite, …) where libc's internal
@@ -114,27 +115,6 @@ inline auto retryWithDecompress(Syscall syscall, Walk walk)
     return ret;
 }
 
-#ifdef __APPLE__
-// Mach equivalent: mach_msg signals buffer-touch failure via
-// MACH_RCV_INVALID_DATA / MACH_SEND_INVALID_DATA rather than EFAULT.
-template <typename Syscall, typename Walk>
-inline mach_msg_return_t retryMachOnInvalidData(Syscall syscall, Walk walk) {
-    auto ret = syscall();
-    long backoff_ns = 1000;
-    for (int attempt = 0;
-         (ret == MACH_RCV_INVALID_DATA || ret == MACH_SEND_INVALID_DATA) && attempt < 8;
-         ++attempt) {
-        walk();
-        if (attempt > 0) {
-            struct timespec ts = {0, backoff_ns};
-            nanosleep(&ts, nullptr);
-            backoff_ns *= 2;
-        }
-        ret = syscall();
-    }
-    return ret;
-}
-#endif
 
 } // namespace smash::vm
 
