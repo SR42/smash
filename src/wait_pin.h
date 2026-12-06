@@ -107,8 +107,10 @@ using Guard = GuardN<4>;
 // KernelGuard pins every page under the given ranges for the guard's
 // lifetime (the same pin the futex waits use: settled plain resident and
 // writable, never compressed or protected while pinned), so the kernel's
-// write cannot fault. At most Max pages are pinned; pages beyond that are
-// only touched for write (best effort).
+// write cannot fault; each page is then write-touched (a no-op on a settled
+// page). At most Max pages are pinned; pages beyond that are only touched
+// for write (best effort). The protocol is model-checked in
+// model/SmashKernelPin.tla (+ .lean).
 // SMASH_KPIN=0 turns it off (for A/B runs and the regression test's
 // negative control).
 inline bool kpinEnabled() {
@@ -168,11 +170,15 @@ public:
                     if (pin && n_ < Max && pin(at, &idx)) {
                         pages_[n_] = pg;
                         idx_[n_++] = idx;
-                    } else {
-                        // Over the cap: fault it writable now, best effort
-                        // (a later compressor tick can still protect it).
-                        touchForWrite(at);
                     }
+                    // Always write-touch it. Pinned: settlePinnedLocked can
+                    // fail (VMA cap) and leave the page protected, and the
+                    // pin then only keeps it from being protected AGAIN; the
+                    // touch faults it writable in user mode now
+                    // (model/SmashKernelPin.tla, settlefail_notouch_buggy).
+                    // Over the cap: best effort, a later tick can still
+                    // protect it.
+                    touchForWrite(at);
                 }
             }
             if (pg == last) break;

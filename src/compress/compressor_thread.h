@@ -4293,33 +4293,23 @@ private:
                 // Deferred-madvise: mprotect(PROT_NONE) to arm fault-driven
                 // decompression, defer madvise(DONTNEED) to per-tick sweeper.
                 //
-                // Unlock BEFORE mprotect to avoid deadlock: if mprotect's
-                // TLB shootdown IPI lands on a core whose thread faults on
-                // this page (after waking from sleep), the fault handler
-                // needs this lock. Sequence: set COMPRESSED → unlock →
-                // mprotect. Between unlock and mprotect the page is
-                // COMPRESSED+PROT_RW — app accesses succeed without faulting
-                // (no SIGSEGV on RW pages). After mprotect, accesses fault
-                // and the handler decompresses normally.
+                // mprotect under the page lock (the pin was checked at entry
+                // under this lock, so no pin can be taken until it is
+                // dropped). This used to unlock first, check the state
+                // unlocked, mprotect, then repair a pinned page afterwards: a
+                // pin between the check and the mprotect left the pinned page
+                // PROT_NONE until the repair, and a kernel write into it in
+                // that window failed (model/SmashKernelPin.tla,
+                // defermadvise_buggy). A thread faulting on the page spins on
+                // the lock in user mode, where the TLB-shootdown IPI is still
+                // serviced: no deadlock (armReadCheck and the sweeper already
+                // mprotect under page locks).
                 states_->set(page_idx, PageState::COMPRESSED);
                 deferMadvise(page_idx);
+                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
+                    vm::remapPages(page_addr, kPageSize, false, false);
+                }
                 locks_->unlock(page_idx);
-                // Re-check: handleFault may have decompressed between unlock
-                // and here. Skip mprotect if state changed to avoid infinite
-                // SIGSEGV on an ACTIVE page.
-                if (states_->get(page_idx) == PageState::COMPRESSED) {
-                    if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                        vm::remapPages(page_addr, kPageSize, false, false);
-                    }
-                }
-                // A futex waiter pinned and restored the page between the
-                // check and the mprotect: give it back its access.
-                if (waitPinned(page_idx)) {
-                    locks_->lock(page_idx);
-                    if (states_->get(page_idx) != PageState::COMPRESSED)
-                        makeResidentPageWritable(page_idx, page_addr);
-                    locks_->unlock(page_idx);
-                }
                 if (compressed_fn_ && page_map_) {
                     Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(page_addr));
                     if (sp && !sp->is_large && sp->size_class < kNumClasses) {

@@ -102,6 +102,42 @@ machine-checked Lean 4 formalizations of the corresponding safety properties.
   is a fault (`NoStaleRead` still holds). All five headline theorems depend on
   **zero axioms** (no `sorry`, `Classical.choice`, or `native_decide`).
 
+### Page pins vs. the compressor (PR #175)
+Both model the pin protocol (pinWaitIndex: atomic { pins++;
+settlePinnedLocked }, the compressor's pin checks, the page lock), not the
+per-syscall wrappers, so they apply to any caller that pins the pages a
+syscall will write. A step that holds a page lock is one atomic step; the
+places where the code drops the lock are explicit program counters.
+Invariants: `InFlightWritable` (between "kernel consumed" and "kernel wrote"
+every pinned page is PROT_RW and resident) and `NoLostMessage`.
+- `SmashPhase3Pin` — a pin racing Phase 3's PROT_READ arm (flushPhase3Run).
+  `_unlocked_buggy` (pre-#175: checks under the lock, unlock, mprotect):
+  CAS, flush drops the lock, the pin settles the page to RW/ACTIVE, the
+  PROT_READ lands on the pinned page, the kernel write fails.
+  `_locked_fixed` (#175: mprotect under the lock): no error, 13 states.
+  Lean: `reachable_safe`, `buggy_lost`.
+- `SmashKernelPin` — a pin held across a blocking syscall racing every path
+  that makes a page inaccessible: Phase 3, armReadCheck,
+  escalateToDeepMonitoring, compressPage (deferred; non-deferred with
+  SMASH_P2_CHUNK on and off), Phase B shadow reclaim, the deferred sweeper,
+  plus faults from other threads. t1 pins {p1, p2}, t2 pins {p1} (pin counts,
+  `PinCount`); settle may fail (VMA cap).
+  Buggy cfgs, one per hole: `_nopin` (pre-#175 retry path), `_p3unlocked`,
+  `_ndgap` (non-deferred compressPage dropped the lock around its snapshot
+  mprotect(PROT_READ) and never re-checked the pin), `_defermadvise`
+  (unlocked state check, mprotect(PROT_NONE), repair afterwards),
+  `_settlefail_notouch` (the guard did not touch a pinned page, so a failed
+  settle left it protected). The last three were found by this model in #175
+  as first pushed and are fixed in the code.
+  Fixed cfgs (2 compressor actors, 2 syscalls per thread): `_deferred`,
+  `_nondeferred`, `_nondeferred_defermadvise`.
+  Lean (`SmashKernelPin.lean`): arbitrary page type, arbitrary guard page
+  list, any number of other pin holders (an environment that pins/unpins any
+  page), every compressor transition; `reachable_safe` (propext only),
+  `buggy_lost`.
+  Assumption: uffd write-protect tracking is WP_ASYNC (the kernel resolves
+  it itself), so it never blocks a kernel write and is not modeled.
+
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
 - `SmashShadowReclaim` — the DEFAULT deferred-reclaim lifecycle with data
