@@ -50,9 +50,9 @@ static int install(struct sock_filter* filter, unsigned short n) {
     return static_cast<int>(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog));
 }
 
-// openat -> EACCES (a broker denying /proc/self/mem); mremap and pwrite64 ->
-// kill (Firefox's common policy, used by the RDD and utility processes,
-// allows read / write / lseek but neither of those).
+// openat -> EACCES (a broker denying /proc/self/mem); mremap, pwrite64 and
+// prctl(PR_GET_SECCOMP) -> kill (Firefox's RDD / utility policies allow
+// read / write / lseek, none of those).
 static int sandboxRestore() {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
@@ -60,6 +60,12 @@ static int sandboxRestore() {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_pwrite64, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        // prctl(PR_GET_SECCOMP) -> kill (the utility policy omits it)
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 21 /* PR_GET_SECCOMP */, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -112,6 +118,7 @@ int main(int argc, char** argv) {
     if (pid == 0) {
         if (!getenv("SECCOMP_TEST_NO_FILTER") && (restore ? sandboxRestore() : sandbox()) != 0) _exit(2);
         if (!restore) { work(); _exit(0); }
+        std::free(keep);  // only d below may count as compressed
         // Compressible data, left cold long enough to be compressed, then
         // read back (each touch of a compressed page is a restore).
         const size_t n = 8u << 20;
@@ -123,7 +130,7 @@ int main(int argc, char** argv) {
         if (!get) _exit(4);
         // (A fork child's compressor restarts on an allocation once the
         // child is 100 ms old: keep allocating while waiting.)
-        for (int i = 0; i < 150 && (get(&st0) != 0 || st0.v[1] < n / 4096 / 2); ++i) {
+        for (int i = 0; i < 200 && (get(&st0) != 0 || st0.v[1] < n / 4096 * 3 / 4); ++i) {
             usleep(100 * 1000);
             std::free(std::malloc(64));
         }

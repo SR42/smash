@@ -21,9 +21,6 @@
 #include "../core/bootstrap_alloc.h"
 #include "../core/page_map.h"
 #include "../util/waker.h"
-#ifdef __linux__
-#include <sys/prctl.h>  // PR_GET_SECCOMP
-#endif
 #include "../util/spinlock.h"
 #include "../util/relaxed.h"
 #include "../util/safe_printf.h"  // signal-handler-safe snprintf for SIGUSR2 stats
@@ -984,31 +981,56 @@ private:
 #endif
         return uffdCopy(dst, src);
     }
-    // Sandboxes (Firefox's seccomp policies) allow different syscalls per
-    // process type, and kill on the rest: Nightly's RDD and utility processes
-    // allow write + lseek but not pwrite64, and no process allows the
-    // mremap(MREMAP_FIXED) fallback. Once this process is under a seccomp
-    // filter (PR_GET_SECCOMP, which every Firefox policy allows), write
-    // /proc/self/mem with lseek + write under a lock (the fd offset is shared)
-    // and never take the mremap fallback. Sticky: a filter is never removed.
-    std::atomic<bool> seccomp_filtered_{false};
-    smash::Spinlock self_mem_seek_lock_;
-    bool seccompFiltered() {
+    // /proc/self/mem writes use lseek + write, never pwrite64: sandboxes
+    // (Firefox's seccomp policies) allow different syscalls per process type
+    // and kill on the rest. Every Firefox policy allows read / write / lseek;
+    // the RDD and utility policies do not allow pwrite64 (Nightly: "syscall
+    // 18 ... Killing process"), and the utility policy not even
+    // prctl(PR_GET_SECCOMP), so a process cannot ask whether it is
+    // sandboxed. The fd offset is shared, so restores spread over a small
+    // pool of fds, each with its own lock; all are opened before any sandbox
+    // can exist (start(), the fork child handler; openSelfMemFds).
+    static constexpr int kSelfMemFds = 4;
+    int self_mem_fds_[kSelfMemFds] = {-1, -1, -1, -1};
+    smash::Spinlock self_mem_locks_[kSelfMemFds];
+    std::atomic<unsigned> self_mem_rr_{0};
+    void openSelfMemFds() {
 #ifdef __linux__
-        if (seccomp_filtered_.load(std::memory_order_relaxed)) return true;
-        if (syscall(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0) == 2) {
-            seccomp_filtered_.store(true, std::memory_order_relaxed);
-            return true;
+        for (int i = 0; i < kSelfMemFds; ++i)
+            if (self_mem_fds_[i] < 0)
+                self_mem_fds_[i] = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        if (self_mem_fd_ < 0) self_mem_fd_ = self_mem_fds_[0];
+#endif
+    }
+    // Fork child: the inherited fds name the parent's memory.
+    void closeSelfMemFdsForFork() {
+#ifdef __linux__
+        for (int i = 0; i < kSelfMemFds; ++i) {
+            if (self_mem_fds_[i] >= 0 && self_mem_fds_[i] != self_mem_fd_) syscall(SYS_close, self_mem_fds_[i]);
+            self_mem_fds_[i] = -1;
+            new (&self_mem_locks_[i]) smash::Spinlock();  // another thread may have held it across fork
         }
 #endif
-        return false;
     }
     ssize_t selfMemPwrite(const void* p, size_t n, off_t off) {
 #ifdef __linux__
-        if (!seccompFiltered()) return syscall(SYS_pwrite64, self_mem_fd_, p, n, off);
-        smash::LockGuard g(self_mem_seek_lock_);
-        if (syscall(SYS_lseek, self_mem_fd_, off, SEEK_SET) != off) return -1;
-        return syscall(SYS_write, self_mem_fd_, p, n);
+        if (self_mem_fds_[0] < 0) self_mem_fds_[0] = self_mem_fd_;  // opened lazily elsewhere
+        const unsigned start = self_mem_rr_.fetch_add(1, std::memory_order_relaxed);
+        int k = -1;
+        for (int t = 0; t < kSelfMemFds && k < 0; ++t) {
+            const int i = static_cast<int>((start + t) % kSelfMemFds);
+            if (self_mem_fds_[i] >= 0 && self_mem_locks_[i].tryLock()) k = i;
+        }
+        if (k < 0) {
+            k = 0;
+            if (self_mem_fds_[0] < 0) return -1;
+            self_mem_locks_[0].lock();
+        }
+        ssize_t w = -1;
+        if (syscall(SYS_lseek, self_mem_fds_[k], off, SEEK_SET) == off)
+            w = syscall(SYS_write, self_mem_fds_[k], p, n);
+        self_mem_locks_[k].unlock();
+        return w;
 #else
         (void)p; (void)n; (void)off;
         return -1;
@@ -2329,14 +2351,14 @@ public:
 #ifdef __linux__
         if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
         if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
+        closeSelfMemFdsForFork();  // the pool (fds[0] may be self_mem_fd_)
         if (self_mem_fd_ >= 0)   { close(self_mem_fd_);   self_mem_fd_ = -1; }
         // Reopen it now, inside fork(), for the child. Opened lazily on the
         // first restore instead, a fork-server child (Firefox Nightly's
         // content processes) is already sandboxed: the open is denied, the
         // restore falls back to swapInPage's mremap, and the content
         // sandbox kills the process on mremap (SIGSYS, syscall 25).
-        self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
-        new (&self_mem_seek_lock_) smash::Spinlock();  // another thread may have held it across fork
+        openSelfMemFds();
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
@@ -5936,9 +5958,9 @@ private:
         // No /proc/self/mem (or the write failed): build the page in a
         // private scratch mapping and mremap it over the target in one step.
         // Faulting threads wait on mmap_lock and then see the finished page.
-        // (Not in a seccomp-filtered process: sandboxes kill on mremap with
-        // MREMAP_FIXED; the page stays compressed and re-faults instead.)
-        if (!seccompFiltered() && vm::swapInPage(page_addr, src, kPageSize)) {
+        // (Only reached without /proc/self/mem; a sandbox may kill on this
+        // mremap, which is why the fd is opened before any can exist.)
+        if (vm::swapInPage(page_addr, src, kPageSize)) {
             testRestoreGap(page_addr);
             return true;
         }
@@ -8750,8 +8772,7 @@ public:
         // Pre-open /proc/self/mem so the fault handler doesn't need to
         // call open() (which may trigger PLT resolution on a compressed page).
 #ifdef __linux__
-        if (self_mem_fd_ < 0)
-            self_mem_fd_ = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        openSelfMemFds();
 #endif
 
         // Initialize ROI model (auto-calibrate throughput, read env vars)
