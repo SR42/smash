@@ -64,6 +64,13 @@ jobs:
         if: success() || failure()
         working-directory: smash
         run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-${{ matrix.os }}-te${{ matrix.te }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
       - name: fork_stress_loop.sh, 20 runs per mode
         if: success() || failure()
         working-directory: smash
@@ -118,6 +125,13 @@ jobs:
         if: success() || failure()
         working-directory: smash
         run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-macos-te${{ matrix.te }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
       - name: Soak, both modes, 5 min each (kill switch toggling)
         if: success() || failure()
         working-directory: smash

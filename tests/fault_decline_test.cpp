@@ -151,9 +151,11 @@ int runChain() {
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, nullptr);
-    // smash re-claims SIGSEGV on a compressor tick and chains to us.
+    // smash re-claims SIGSEGV at the start of its next compressor tick and
+    // chains to us. Allow 10 s: a tick can outlast 2 s (nightly arm64,
+    // SMASH_TRACK_EXTERNAL=1, a repeat run skipped here).
     void* smash_h = nullptr;
-    for (int t = 0; t < 200 && !smash_h; ++t) {
+    for (int t = 0; t < 1000 && !smash_h; ++t) {
         void* h = currentSegv();
         if (h != reinterpret_cast<void*>(appHandler)) smash_h = h;
         else std::this_thread::sleep_for(std::chrono::milliseconds(10));
