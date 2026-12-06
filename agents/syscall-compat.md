@@ -4,7 +4,44 @@ Smash's mprotect-based monitoring (PROT_READ) and compression (PROT_NONE) can co
 
 ## EFAULT-driven decompress-and-retry (`syscall_compat.h::retryWithDecompress`)
 
-Every buffer-taking syscall wrapper follows the same shape: call the real syscall, on `errno == EFAULT` walk the buffer pages (one byte per page; the SIGSEGV handler decompresses), then retry. Bounded to 8 attempts with us-scale exponential backoff (1, 2, 4, ..., 128 us); the compressor tick fires at ~10 ms intervals so 8 attempts at 128 us is well inside one tick. Bounded so unmapped-pointer bugs surface as EFAULT instead of livelocking. `retryMachOnInvalidData` is the same shape but keyed on `MACH_RCV_INVALID_DATA` / `MACH_SEND_INVALID_DATA` for the mach_msg trio.
+Every buffer-taking syscall wrapper follows the same shape: call the real syscall, on `errno == EFAULT` walk the buffer pages (one byte per page; the SIGSEGV handler decompresses), then retry. Bounded to 8 attempts with us-scale exponential backoff (1, 2, 4, ..., 128 us); the compressor tick fires at ~10 ms intervals so 8 attempts at 128 us is well inside one tick. Bounded so unmapped-pointer bugs surface as EFAULT instead of livelocking. The mach_msg trio retries `MACH_SEND_INVALID_DATA` (nothing was queued) and, on a receive-only call, `MACH_RCV_INVALID_DATA`.
+
+A retry is only correct when the failed call had no effect. Where the kernel writes user memory after consuming something, the wrappers pin the buffers instead (next section).
+
+## Kernel writes after an irreversible step (`wait_pin.h` `KernelGuard`)
+
+Some kernel operations dequeue or consume first and write user memory afterwards. A fault on that write is not delivered to smash's handler: the kernel returns an error and what it consumed is gone. Measured on macOS 26 with plain `mprotect` (both `PROT_NONE` = COMPRESSED and `PROT_READ` = ACTIVE_MONITORING):
+
+| Operation | Result | Lost |
+|---|---|---|
+| `mach_msg` receive | `MACH_RCV_INVALID_DATA` | the message (destroyed in `ipc_kmsg_put_to_user`) |
+| `kevent64` event list | `EFAULT` | the consumed event (an `EV_CLEAR` edge, a mach-port wakeup) |
+| `kevent64` `EVFILT_MACHPORT` + `MACH_RCV_MSG` buffer | event with `fflags=MACH_RCV_INVALID_DATA` | the message |
+| `recvmsg` `msg_control` | `EFAULT` (macOS); data with `MSG_CTRUNC` and the fd dropped (Linux) | the data and its `SCM_RIGHTS` fds (macOS), the fds (Linux) |
+| `recvmsg` msghdr / `recvfrom` source address on a `PROT_READ` page | `EFAULT` | the data / datagram |
+| `recvmsg` with a control buffer, data iov (even one page) | `EFAULT` | the `SCM_RIGHTS` fds (XNU externalizes them before copying the data); the data stays queued |
+| stream `read` / `recv` / `recvmsg` into a buffer whose LATER page faults | `EFAULT` | all the queued data (consumed) |
+| stream `write` / `send` / `sendmsg` from a buffer whose LATER page faults | `EFAULT` after queuing a prefix (with its fds) | nothing, but a retry sends the prefix twice |
+| `read` / `recv` / `recvmsg` (no control) into a one-page buffer | `EFAULT` | nothing (still queued: the retry is correct) |
+
+Linux returns the partial count in the multi-page cases and keeps the fds queued when the data copy fails; only the `msg_control` / msghdr / address cases lose data there (`MSG_CTRUNC`, fd dropped).
+
+The hidden buffer: every `MACH_RCV_VOUCHER` receive (CoreFoundation's run loop passes it on every iteration) becomes a libsyscall vector receive whose 128-byte aux buffer is `malloc`'d once per thread and cached in TSD slot `__TSD_MACH_MSG_AUX` (`libsyscall/mach/mach_msg.c`). Under interposition that is smash memory. The receive buffer itself is on CF's stack.
+
+`KernelGuard` pins every page under those buffers for the call, with the same per-page pin the futex waits use: settled resident and writable, never compressed or protected while pinned. It pins at most 32 pages; pages over the cap are only write-touched. It covers:
+- `mach_msg` / `mach_msg_overwrite` / `mach_msg2_internal`: the receive buffer, the aux buffer, and the send buffer and OOL regions;
+- `kevent` / `kevent64`: the event list;
+- `recvmsg`: the msghdr, `msg_name`, `msg_control`, and the data iov when a control buffer is given;
+- `recvfrom`: the source address;
+- macOS stream I/O (`read`, `write`, `readv`, `writev`, `recv`, `send`, `recvfrom`, `sendto`, `recvmsg`, `sendmsg`): data buffers spanning two or more pages, or several iovecs (`KernelGuardIo`, up to 64 pages). A one-page buffer fails before anything moves, so it keeps the retry; `pread`/`pwrite` retries are idempotent.
+
+`EVFILT_MACHPORT` `MACH_RCV_MSG` buffers stay pinned while they are registered (`EV_ADD` .. `EV_DELETE`, a 64-entry table). Phase 3 holds the page lock across its `PROT_READ` mprotect, so a pin can never be overtaken by an arm already in flight. `SMASH_KPIN=0` turns the pins off.
+
+Firefox full mode hit these: run loops losing messages until CF trapped in `__CFRunLoopServiceMachPort`, the IPC I/O thread losing a wakeup and the parent hanging in `WaitForLaunchSync`, and `IPC::ChannelPosix` losing the fd of each content process's first message ("Message needs unreceived descriptors", child exits). Regression tests: `test_kernel_write_*`.
+
+Measuring this under a debugger is misleading: with lldb attached every SIGSEGV/SIGBUS smash takes goes to debugserver first (~1.5 ms per fault instead of ~4 us), which stalls full mode by itself. Test harnesses should keep crash reports away with a task exception-port launcher (EXC_CRASH / EXC_CORPSE_NOTIFY, inherited by children) instead.
+
+Not covered (measured or expected to fail the same way, not seen in Firefox): `posix_spawn` with argv/envp on a `PROT_NONE` page returns `EFAULT` (retry-safe, not interposed); `accept` address output; `recvmmsg`; libdispatch's intra-libsystem `kevent_qos`/`kevent_id` (not interposable).
 
 The PageState CAS + per-page lock are sufficient for correctness — there is no separate pin counter. The fault handler takes the same per-page lock as the compressor's `transition(ACTIVE -> COMPRESSING)`, so syscall-retry -> walk -> fault -> handler -> decompress -> retry is correct without a pin counter.
 
@@ -23,7 +60,7 @@ For these paths the EFAULT-retry model does not help — those syscalls happen i
 
 ## Interposed functions
 
-- macOS (`smash_heap.cpp`): `read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `recv`, `send`, `recvfrom`, `sendto`, `recvmsg`, `sendmsg`, `poll`, `kevent`, `kevent64`, `mach_msg`, `mach_msg_overwrite`, `mach_msg2_internal`, plus the buffered-I/O carve-out above.
+- macOS (`smash_heap.cpp`): `read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `recv`, `send`, `recvfrom`, `sendto`, `recvmsg`, `sendmsg`, `poll`, `kevent`, `kevent64`, `mach_msg`, `mach_msg_overwrite`, `mach_msg2_internal` (argument layout per libsyscall: `(data, option64, bits|send_size<<32, remote|local<<32, voucher|id<<32, desc_count|rcv_name<<32, rcv_size|priority<<32, timeout)`, `data` a `mach_msg_vector_t[2]` under `MACH64_MSG_VECTOR`), plus the buffered-I/O carve-out above.
 - Linux (`linux_syscall_wrappers.cpp`): everything macOS has minus the Mach trio plus `ppoll`, `select`, `pselect`, `accept`, `accept4`, `recvmmsg`, `sendmmsg`, `getsockopt`, `getsockname`, `getpeername`, `getrandom`, `epoll_wait`, `epoll_pwait`, and `syscall` itself (futex pins, see "Blocked futex waiters").
 - Memory-management wrappers for `SMASH_TRACK_EXTERNAL` (see [external-tracking.md](external-tracking.md)): `mmap`, `mmap64`, `munmap`, `mremap`, `madvise`, `mprotect`, `mlock`, `mlock2`, `mlockall`, `sbrk`, `__sbrk`, `sigaltstack`, `ioctl` (an app's `UFFDIO_REGISTER`; forwarded with a raw `SYS_ioctl`, and smash's own ioctls bypass it), liburing's `io_uring_register_buffers`, `_tags`, `_update_tag` (versioned `LIBURING_2.0`/`2.1`, resolved with `dlvsym`) (Linux); `mmap`, `munmap`, `madvise`, `mprotect`, `mlock`, `mlockall`, `minherit`, `sigaltstack`, `mach_vm_allocate`/`deallocate`, `vm_allocate`/`deallocate` (macOS). smash's own calls use raw syscalls (`vm::rawMmap` / `rawMunmap` / `rawMadvise` / `rawMprotect` / `rawSigaltstack`) so they never re-enter these.
 - Path arguments (the kernel's string copy fails with `EFAULT` on a compressed page, no signal): Linux `open`, `open64`, `openat`, `openat64`, `creat`, `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat`, `rmdir`, `mkdir`, `mkdirat`, `access`, `chdir`, `truncate`, `link`, `symlink`, `chmod`, `fopen`, `fopen64`, `freopen`, plus the existing stat/readlink/xattr wrappers; macOS `open`, `openat`, `rename`, `unlink`, `rmdir`, `mkdir`, `access`, `fopen`, `stat`. Each calls `vm::warmString` (one `VmRegion::contains()` unless the path is smash-managed). Linux path wrappers other than `open*`/`fopen*` issue the raw `*at` syscalls (no `dlsym`); the fault path itself opens `/proc/self/mem` with a raw `openat`.
