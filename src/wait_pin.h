@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include "smash_heap.h"
 
 namespace smash {
@@ -187,15 +188,54 @@ private:
 };
 using KernelGuard = KernelGuardN<32>;
 
+// Stream reads and writes on macOS: a buffer whose later page is unreadable
+// (send) or unwritable (receive) makes XNU move a prefix and then return
+// -1/EFAULT. A send has already queued the prefix (with any SCM_RIGHTS fds),
+// so the wrapper's retry sends it twice; a receive has consumed the queued
+// data (measured: all of it), so the retry loses it. Linux returns the partial
+// count instead. A buffer on one page fails before anything moves, so only
+// buffers spanning two or more pages, or several iovecs, are pinned.
+using KernelGuardIo = KernelGuardN<64>;
+inline bool spansPages(const void* p, size_t len) {
+    if (!p || len < 2) return false;
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    return (a / kPageSize) != ((a + len - 1) / kPageSize);
+}
+inline void pinMultiPage(KernelGuardIo& kpin, const void* p, size_t len) {
+    if (spansPages(p, len)) kpin.add(p, len);
+}
+inline void pinMultiPageIov(KernelGuardIo& kpin, const struct iovec* iov, int n) {
+    if (!iov || n <= 0) return;
+    if (n == 1) { pinMultiPage(kpin, iov[0].iov_base, iov[0].iov_len); return; }
+    for (int i = 0; i < n; ++i) kpin.add(iov[i].iov_base, iov[i].iov_len);
+}
+
 // recvmsg: after the data (and any SCM_RIGHTS descriptors) are consumed the
 // kernel writes msg_control, msg_name and the msghdr's own msg_flags /
-// msg_controllen / msg_namelen. The data iov needs no pin: a fault copying
-// the data out leaves it queued (EFAULT, retried by the wrapper).
-inline void pinRecvMsg(KernelGuard& kpin, struct msghdr* m) {
+// msg_controllen / msg_namelen. Without a control buffer, a data iov on one
+// page needs no pin (a fault copying the data out leaves it queued: EFAULT,
+// retried by the wrapper); multi-page data goes to pinMultiPageIov.
+//
+// With a control buffer the data iov is pinned too, whatever its size: XNU's
+// soreceive externalizes the SCM_RIGHTS descriptors (into msg_control) BEFORE
+// it copies the data, so a fault on the data -- even a single-page iov --
+// returns EFAULT with the data still queued but the descriptors gone
+// (measured; Firefox's IPC::ChannelPosix: "Message needs unreceived
+// descriptors"). io is the larger guard the multi-page pins use.
+inline void pinRecvMsg(KernelGuard& kpin, KernelGuardIo& io, struct msghdr* m) {
     if (!m || !g_smash_vm_region) return;
     kpin.add(m, sizeof(*m));
     if (m->msg_name && m->msg_namelen) kpin.add(m->msg_name, m->msg_namelen);
-    if (m->msg_control && m->msg_controllen) kpin.add(m->msg_control, m->msg_controllen);
+    if (m->msg_control && m->msg_controllen) {
+        kpin.add(m->msg_control, m->msg_controllen);
+        if (m->msg_iov && m->msg_iovlen > 0) {
+            kpin.add(m->msg_iov, static_cast<size_t>(m->msg_iovlen) * sizeof(struct iovec));
+            for (size_t i = 0; i < static_cast<size_t>(m->msg_iovlen); ++i)
+                io.add(m->msg_iov[i].iov_base, m->msg_iov[i].iov_len);
+        }
+    } else {
+        pinMultiPageIov(io, m->msg_iov, static_cast<int>(m->msg_iovlen));
+    }
 }
 
 // recvfrom: the source address is written after the datagram is consumed.

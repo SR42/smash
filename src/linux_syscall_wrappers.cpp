@@ -213,7 +213,8 @@ SMASH_VISIBLE ssize_t recvmsg(int s, struct msghdr* msg, int flags) {
     // msg_control / msg_name / the msghdr are written after the data and its
     // descriptors are consumed: a fault there loses both (wait_pin.h).
     smash::waitpin::KernelGuard kpin;
-    smash::waitpin::pinRecvMsg(kpin, msg);
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinRecvMsg(kpin, kio, msg);
     bool in_heap = msg && iovecInHeap(msg->msg_iov, static_cast<int>(msg->msg_iovlen), vm);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return real_recvmsg(s, msg, flags); },

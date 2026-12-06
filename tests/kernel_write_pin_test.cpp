@@ -22,6 +22,15 @@
 //   kevent_machrcv  (macOS) EVFILT_MACHPORT + MACH_RCV_MSG receiving into a
 //                   heap buffer registered earlier (MessagePumpKqueue's
 //                   wakeup_buffer_).
+//   send_multipage  (macOS) a stream sendmsg (with an fd) from a buffer whose
+//                   last page is compressed: XNU queues a prefix, returns
+//                   EFAULT, and the retry sent it all again. Firefox: the
+//                   first content process got a misframed stream ("Message
+//                   needs unreceived descriptors") and exited.
+//   recv_multipage  (macOS) a stream read into a buffer whose later pages are
+//                   unwritable: XNU consumes the data and returns EFAULT.
+//   recvmsg_data_fd (both) SCM_RIGHTS with a one-page data buffer on the heap:
+//                   XNU hands out the descriptors before copying the data.
 //   recvmsg_control (both) SCM_RIGHTS with msg_control on the heap: the data
 //                   and the descriptor are consumed, then msg_control is
 //                   written. Firefox: "Message needs unreceived descriptors"
@@ -97,6 +106,34 @@ bool waitUnwritable(const void* p, const char* what, int secs = 60) {
     return false;
 }
 
+#ifdef __APPLE__
+int protOf(const void* p) {
+    mach_vm_address_t a = reinterpret_cast<uintptr_t>(p);
+    mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj;
+    if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                       reinterpret_cast<vm_region_info_t>(&info), &cnt, &obj) != KERN_SUCCESS ||
+        a > reinterpret_cast<uintptr_t>(p))
+        return -1;
+    return info.protection;
+}
+// Wait until the kernel cannot even READ the page (compressed, PROT_NONE).
+bool waitUnreadable(const void* p, const char* what, int secs = 60) {
+    const double end = now() + secs;
+    while (now() < end) {
+        if (protOf(p) == VM_PROT_NONE) {
+            printf("  %s: page unreadable (smash state=%d)\n", what, page_state(p));
+            return true;
+        }
+        sleepMs(20);
+    }
+    printf("  %s: page never became unreadable in %d s (prot=%d state=%d)\n", what, secs, protOf(p), page_state(p));
+    return false;
+}
+#endif
+
 void* bigBuffer() {
     auto* p = static_cast<char*>(malloc(kBig));
     if (!p) { perror("malloc"); exit(2); }
@@ -141,6 +178,44 @@ int caseRecvmsgControl() {
         return 1;
     }
     printf("PASS recvmsg_control\n");
+    return 0;
+}
+
+// recvmsg with the control buffer on the stack and a ONE-page data buffer on
+// the heap (Firefox's IPC::ChannelPosix: input_buf_ is 4 KiB): XNU hands the
+// SCM_RIGHTS descriptors out before it copies the data, so a fault on the data
+// lost the descriptors while the data stayed queued for the retry.
+int caseRecvmsgDataFd() {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 2; }
+    char* data = static_cast<char*>(bigBuffer());
+    if (!waitUnwritable(data, "data buffer")) return 3;
+    int pass = dup(1);
+    char payload[100];
+    memset(payload, 'A', sizeof payload);
+    iovec siov{payload, sizeof payload};
+    alignas(cmsghdr) char sc[CMSG_SPACE(sizeof(int))];
+    msghdr sm{};
+    sm.msg_iov = &siov; sm.msg_iovlen = 1; sm.msg_control = sc; sm.msg_controllen = sizeof sc;
+    cmsghdr* c = CMSG_FIRSTHDR(&sm);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pass, sizeof(int));
+    if (sendmsg(sv[0], &sm, 0) != (ssize_t)sizeof payload) { perror("sendmsg"); return 2; }
+    iovec riov{data, 1024};
+    alignas(cmsghdr) char rc[CMSG_SPACE(sizeof(int))];
+    msghdr rm{};
+    rm.msg_iov = &riov; rm.msg_iovlen = 1; rm.msg_control = rc; rm.msg_controllen = sizeof rc;
+    ssize_t r = recvmsg(sv[1], &rm, MSG_DONTWAIT);
+    int e = errno;
+    int fds = 0;
+    if (r > 0 && rm.msg_controllen)
+        for (cmsghdr* cc = CMSG_FIRSTHDR(&rm); cc; cc = CMSG_NXTHDR(&rm, cc)) fds += cc->cmsg_type == SCM_RIGHTS;
+    printf("  recvmsg: ret=%zd errno=%d first='%c' fds=%d\n", r, r < 0 ? e : 0, r > 0 ? data[0] : '?', fds);
+    if (r != (ssize_t)sizeof payload || data[0] != 'A' || fds != 1) {
+        printf("FAIL recvmsg_data_fd: the descriptor was lost\n");
+        return 1;
+    }
+    printf("PASS recvmsg_data_fd\n");
     return 0;
 }
 
@@ -236,6 +311,96 @@ int machRcv(bool heap) {
     return 0;
 }
 
+// A stream sendmsg whose first pages are readable and last page is not: XNU
+// queues a prefix (with the SCM_RIGHTS fd) and returns EFAULT; the retry used
+// to send everything again (Firefox: "Message needs unreceived descriptors").
+int caseSendMultipage() {
+    const size_t pg = getpagesize();
+    const size_t hot_len = 12 * pg, len = hot_len + pg;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 2; }
+    // 1 MiB socket buffers: XNU then copies a send in 64 KiB pieces, so a fault
+    // after the first piece comes once a prefix is queued.
+    int big = 1 << 20;
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    // Two separate large blocks (a fault on one never prefetches the other):
+    // the message is a hot prefix followed by a page smash has compressed.
+    auto* cold = static_cast<unsigned char*>(malloc(kBig));
+    memset(cold, 0xCC, pg);
+    if (!waitUnreadable(cold, "cold tail of the send buffer")) return 3;
+    auto* hot = static_cast<unsigned char*>(malloc(kBig));
+    for (size_t i = 0; i < hot_len; ++i) hot[i] = static_cast<unsigned char>(i / pg + 1);
+    printf("  hot prot=%d, cold prot=%d\n", protOf(hot), protOf(cold));
+    int pass = dup(1);
+    iovec iov[2] = {{hot, hot_len}, {cold, pg}};
+    alignas(cmsghdr) char sc[CMSG_SPACE(sizeof(int))];
+    msghdr m{};
+    m.msg_iov = iov; m.msg_iovlen = 2; m.msg_control = sc; m.msg_controllen = sizeof sc;
+    cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pass, sizeof(int));
+    ssize_t r = sendmsg(sv[0], &m, 0);
+    int e = errno;
+    size_t got = 0; int fds = 0; bool order_ok = true;
+    static unsigned char rb[1 << 16];
+    alignas(cmsghdr) char rc[256];
+    for (;;) {
+        iovec ri{rb, sizeof rb};
+        msghdr rm{};
+        rm.msg_iov = &ri; rm.msg_iovlen = 1; rm.msg_control = rc; rm.msg_controllen = sizeof rc;
+        ssize_t k = recvmsg(sv[1], &rm, MSG_DONTWAIT);
+        if (k <= 0) break;
+        for (ssize_t j = 0; j < k; ++j) {
+            const size_t at = got + j;
+            const unsigned char want = at < hot_len ? static_cast<unsigned char>(at / pg + 1) : 0xCC;
+            if (at >= len || rb[j] != want) order_ok = false;
+        }
+        got += k;
+        if (rm.msg_controllen)
+            for (cmsghdr* cc = CMSG_FIRSTHDR(&rm); cc; cc = CMSG_NXTHDR(&rm, cc)) fds += cc->cmsg_type == SCM_RIGHTS;
+    }
+    printf("  sendmsg: ret=%zd errno=%d; receiver: %zu bytes (sent %zu), %d fd(s), content %s\n", r, r < 0 ? e : 0, got,
+           len, fds, order_ok ? "in order" : "DUPLICATED/OUT OF ORDER");
+    if (r != (ssize_t)len || got != len || fds != 1 || !order_ok) {
+        printf("FAIL send_multipage: the stream was duplicated or truncated\n");
+        return 1;
+    }
+    printf("PASS send_multipage\n");
+    return 0;
+}
+
+// A stream read into a buffer whose first page is writable and later pages are
+// not: XNU consumes the queued data and returns EFAULT; the retry then read
+// whatever came next (the data was gone).
+int caseRecvMultipage() {
+    const size_t pg = getpagesize(), n = 4, len = n * pg;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 2; }
+    int big = 4 << 20;
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    auto* b = static_cast<unsigned char*>(malloc(kBig));
+    memset(b, 0, len);
+    if (!waitUnwritable(b + len - pg, "last page of the receive buffer")) return 3;
+    b[0] = 1;  // first page writable again (a write fault restores it)
+    static unsigned char src[1 << 18];
+    for (size_t i = 0; i < len; ++i) src[i] = static_cast<unsigned char>(i / pg + 1);
+    if (write(sv[0], src, len) != (ssize_t)len) { perror("write"); return 2; }
+    if (write(sv[0], "MARK", 4) != 4) { perror("write"); return 2; }
+    ssize_t r = read(sv[1], b, len);
+    int e = errno;
+    bool ok = r == (ssize_t)len;
+    for (ssize_t j = 0; ok && j < r; ++j) ok = b[j] == static_cast<unsigned char>(j / pg + 1);
+    printf("  read: ret=%zd errno=%d first=%d (expect %zu bytes starting with 1)\n", r, r < 0 ? e : 0, r > 0 ? b[0] : -1, len);
+    if (!ok) {
+        printf("FAIL recv_multipage: queued stream data was lost\n");
+        return 1;
+    }
+    printf("PASS recv_multipage\n");
+    return 0;
+}
+
 int caseKeventList() {
     int kq = kqueue();
     int pp[2];
@@ -318,11 +483,14 @@ int main(int argc, char** argv) {
     const char* c = argv[1];
     printf("case %s (SMASH_KPIN=%s)\n", c, getenv("SMASH_KPIN") ? getenv("SMASH_KPIN") : "default");
     if (!strcmp(c, "recvmsg_control")) return caseRecvmsgControl();
+    if (!strcmp(c, "recvmsg_data_fd")) return caseRecvmsgDataFd();
 #ifdef __APPLE__
     if (!strcmp(c, "mach_rcv_aux")) return machRcv(false);
     if (!strcmp(c, "mach_rcv_heap")) return machRcv(true);
     if (!strcmp(c, "kevent_list")) return caseKeventList();
     if (!strcmp(c, "kevent_machrcv")) return caseKeventMachRcv();
+    if (!strcmp(c, "send_multipage")) return caseSendMultipage();
+    if (!strcmp(c, "recv_multipage")) return caseRecvMultipage();
 #endif
     fprintf(stderr, "unknown case %s\n", c);
     return 2;

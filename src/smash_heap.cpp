@@ -778,6 +778,8 @@ using send_fn = ssize_t(*)(int, const void*, size_t, int);
 extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags);
 SMASH_INTERPOSE(smash_recv, recv);
 extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags) {
+    smash::waitpin::KernelGuardIo kio;  // multi-page: a fault loses the data (wait_pin.h)
+    smash::waitpin::pinMultiPage(kio, buf, len);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<recv_fn>(smash_interpose_smash_recv.original)(s, buf, len, flags); },
         buf, len);
@@ -786,6 +788,8 @@ extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags) {
 extern "C" ssize_t smash_send(int s, const void* buf, size_t len, int flags);
 SMASH_INTERPOSE(smash_send, send);
 extern "C" ssize_t smash_send(int s, const void* buf, size_t len, int flags) {
+    smash::waitpin::KernelGuardIo kio;  // multi-page: a retry would resend a prefix (wait_pin.h)
+    smash::waitpin::pinMultiPage(kio, buf, len);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<send_fn>(smash_interpose_smash_send.original)(s, buf, len, flags); },
         buf, len);
@@ -804,6 +808,8 @@ extern "C" ssize_t smash_recvfrom(int s, void* buf, size_t len, int flags,
     auto* vm = smash::g_smash_vm_region;
     smash::waitpin::KernelGuard kpin;  // source address: written after the datagram is consumed
     smash::waitpin::pinRecvFrom(kpin, from, fromlen);
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinMultiPage(kio, buf, len);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<recvfrom_fn>(smash_interpose_smash_recvfrom.original)(
             s, buf, len, flags, from, fromlen); },
@@ -817,6 +823,8 @@ SMASH_INTERPOSE(smash_sendto, sendto);
 extern "C" ssize_t smash_sendto(int s, const void* buf, size_t len, int flags,
                                  const struct sockaddr* to, socklen_t tolen) {
     auto* vm = smash::g_smash_vm_region;
+    smash::waitpin::KernelGuardIo kio;  // multi-page: a retry would resend a prefix
+    smash::waitpin::pinMultiPage(kio, buf, len);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<sendto_fn>(smash_interpose_smash_sendto.original)(
             s, buf, len, flags, to, tolen); },
@@ -836,7 +844,8 @@ extern "C" ssize_t smash_recvmsg(int s, struct msghdr* msg, int flags) {
     // msg_control / msg_name / the msghdr are written after the data and its
     // descriptors are consumed: a fault there loses both (wait_pin.h).
     smash::waitpin::KernelGuard kpin;
-    smash::waitpin::pinRecvMsg(kpin, msg);
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinRecvMsg(kpin, kio, msg);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<recvmsg_fn>(smash_interpose_smash_recvmsg.original)(s, msg, flags); },
         [&] {
@@ -850,11 +859,18 @@ extern "C" ssize_t smash_sendmsg(int s, const struct msghdr* msg, int flags);
 SMASH_INTERPOSE(smash_sendmsg, sendmsg);
 extern "C" ssize_t smash_sendmsg(int s, const struct msghdr* msg, int flags) {
     auto* vm = smash::g_smash_vm_region;
+    // Multi-page data: XNU queues a prefix (with the SCM_RIGHTS fds) and then
+    // returns EFAULT, and a retry sends it twice (wait_pin.h). The control
+    // buffer is read before anything is queued, so its retry is safe; walk it.
+    smash::waitpin::KernelGuardIo kio;
+    if (msg) smash::waitpin::pinMultiPageIov(kio, msg->msg_iov, static_cast<int>(msg->msg_iovlen));
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<sendmsg_fn>(smash_interpose_smash_sendmsg.original)(s, msg, flags); },
         [&] {
             if (vm && msg && msg->msg_iov && msg->msg_iovlen > 0)
                 smash::vm::walkIovecForFault(msg->msg_iov, static_cast<int>(msg->msg_iovlen), vm);
+            if (vm && msg && msg->msg_control && msg->msg_controllen > 0)
+                smash::vm::walkPagesForFault(msg->msg_control, msg->msg_controllen, vm);
         });
     return ret;
 }
@@ -1083,6 +1099,8 @@ using write_fn = ssize_t(*)(int, const void*, size_t);
 extern "C" ssize_t smash_read(int fd, void* buf, size_t count);
 SMASH_INTERPOSE(smash_read, read);
 extern "C" ssize_t smash_read(int fd, void* buf, size_t count) {
+    smash::waitpin::KernelGuardIo kio;  // multi-page: a fault loses stream data (wait_pin.h)
+    smash::waitpin::pinMultiPage(kio, buf, count);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<read_fn>(smash_interpose_smash_read.original)(fd, buf, count); },
         buf, count);
@@ -1091,6 +1109,8 @@ extern "C" ssize_t smash_read(int fd, void* buf, size_t count) {
 extern "C" ssize_t smash_write(int fd, const void* buf, size_t count);
 SMASH_INTERPOSE(smash_write, write);
 extern "C" ssize_t smash_write(int fd, const void* buf, size_t count) {
+    smash::waitpin::KernelGuardIo kio;  // multi-page: a retry would write a prefix twice (wait_pin.h)
+    smash::waitpin::pinMultiPage(kio, buf, count);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<write_fn>(smash_interpose_smash_write.original)(fd, buf, count); },
         buf, count);
@@ -1125,6 +1145,8 @@ using writev_fn = ssize_t(*)(int, const struct iovec*, int);
 extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt);
 SMASH_INTERPOSE(smash_readv, readv);
 extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt) {
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinMultiPageIov(kio, iov, iovcnt);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<readv_fn>(smash_interpose_smash_readv.original)(fd, iov, iovcnt); },
         iov, iovcnt);
@@ -1133,6 +1155,8 @@ extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt) {
 extern "C" ssize_t smash_writev(int fd, const struct iovec* iov, int iovcnt);
 SMASH_INTERPOSE(smash_writev, writev);
 extern "C" ssize_t smash_writev(int fd, const struct iovec* iov, int iovcnt) {
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinMultiPageIov(kio, iov, iovcnt);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<writev_fn>(smash_interpose_smash_writev.original)(fd, iov, iovcnt); },
         iov, iovcnt);
