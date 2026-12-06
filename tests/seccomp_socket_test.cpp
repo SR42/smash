@@ -16,11 +16,14 @@
 //   main  the filter goes on at the top of main (a sandbox applied at
 //         startup), then the same.
 //   restore  the fork child's filter denies openat (EACCES, as Firefox's
-//         broker does for /proc/self/mem) and kills on mremap; the child then
+//         broker does for /proc/self/mem) and kills on mremap and pwrite64
+//         (Firefox's RDD / utility policy); the child then
 //         lets data compress and reads it back. smash's fork-child reset closed
 //         /proc/self/mem and reopened it lazily on the first restore: denied,
 //         so the restore fell back to mremap(MREMAP_FIXED) and the sandbox
-//         killed the process (Nightly content processes, syscall 25).
+//         killed the process (Nightly content processes, syscall 25); with
+//         the fd open, the pwrite64 restore was killed in RDD / utility
+//         (syscall 18).
 // PASS = the process that installed the filter exits 0. Linux only.
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -47,11 +50,15 @@ static int install(struct sock_filter* filter, unsigned short n) {
     return static_cast<int>(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog));
 }
 
-// openat -> EACCES (a broker denying /proc/self/mem), mremap -> kill.
+// openat -> EACCES (a broker denying /proc/self/mem); mremap and pwrite64 ->
+// kill (Firefox's common policy, used by the RDD and utility processes,
+// allows read / write / lseek but neither of those).
 static int sandboxRestore() {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mremap, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_pwrite64, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),

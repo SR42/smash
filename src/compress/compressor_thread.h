@@ -21,6 +21,9 @@
 #include "../core/bootstrap_alloc.h"
 #include "../core/page_map.h"
 #include "../util/waker.h"
+#ifdef __linux__
+#include <sys/prctl.h>  // PR_GET_SECCOMP
+#endif
 #include "../util/spinlock.h"
 #include "../util/relaxed.h"
 #include "../util/safe_printf.h"  // signal-handler-safe snprintf for SIGUSR2 stats
@@ -981,6 +984,36 @@ private:
 #endif
         return uffdCopy(dst, src);
     }
+    // Sandboxes (Firefox's seccomp policies) allow different syscalls per
+    // process type, and kill on the rest: Nightly's RDD and utility processes
+    // allow write + lseek but not pwrite64, and no process allows the
+    // mremap(MREMAP_FIXED) fallback. Once this process is under a seccomp
+    // filter (PR_GET_SECCOMP, which every Firefox policy allows), write
+    // /proc/self/mem with lseek + write under a lock (the fd offset is shared)
+    // and never take the mremap fallback. Sticky: a filter is never removed.
+    std::atomic<bool> seccomp_filtered_{false};
+    smash::Spinlock self_mem_seek_lock_;
+    bool seccompFiltered() {
+#ifdef __linux__
+        if (seccomp_filtered_.load(std::memory_order_relaxed)) return true;
+        if (syscall(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0) == 2) {
+            seccomp_filtered_.store(true, std::memory_order_relaxed);
+            return true;
+        }
+#endif
+        return false;
+    }
+    ssize_t selfMemPwrite(const void* p, size_t n, off_t off) {
+#ifdef __linux__
+        if (!seccompFiltered()) return syscall(SYS_pwrite64, self_mem_fd_, p, n, off);
+        smash::LockGuard g(self_mem_seek_lock_);
+        if (syscall(SYS_lseek, self_mem_fd_, off, SEEK_SET) != off) return -1;
+        return syscall(SYS_write, self_mem_fd_, p, n);
+#else
+        (void)p; (void)n; (void)off;
+        return -1;
+#endif
+    }
     // Write one page through /proc/self/mem (FOLL_FORCE: lands whatever the
     // page's protection). Only for a PRESENT page: on a MISSING uffd page the
     // kernel's fault takes the SIGBUS feature path and pwrite fails with
@@ -1002,7 +1035,7 @@ private:
         size_t left = kPageSize;
         off_t off = static_cast<off_t>(reinterpret_cast<uintptr_t>(dst));
         while (left > 0) {
-            const ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, left, off);
+            const ssize_t w = selfMemPwrite(p, left, off);
             if (w <= 0) return false;
             p += w; off += w; left -= static_cast<size_t>(w);
         }
@@ -2303,6 +2336,7 @@ public:
         // restore falls back to swapInPage's mremap, and the content
         // sandbox kills the process on mremap (SIGSYS, syscall 25).
         self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        new (&self_mem_seek_lock_) smash::Spinlock();  // another thread may have held it across fork
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
@@ -5868,7 +5902,7 @@ private:
                 // pwrite() because lazy PLT resolution itself accesses
                 // the dynamic linker's hash tables, which may live on
                 // smash-compressed pages — causing infinite SIGSEGV recursion.
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) { ok = false; break; }
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
@@ -5902,7 +5936,9 @@ private:
         // No /proc/self/mem (or the write failed): build the page in a
         // private scratch mapping and mremap it over the target in one step.
         // Faulting threads wait on mmap_lock and then see the finished page.
-        if (vm::swapInPage(page_addr, src, kPageSize)) {
+        // (Not in a seccomp-filtered process: sandboxes kill on mremap with
+        // MREMAP_FIXED; the page stays compressed and re-faults instead.)
+        if (!seccompFiltered() && vm::swapInPage(page_addr, src, kPageSize)) {
             testRestoreGap(page_addr);
             return true;
         }
@@ -6215,7 +6251,7 @@ private:
             size_t remaining = kPageSize;
             off_t off = static_cast<off_t>(at);
             while (remaining > 0) {
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) return false;
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
@@ -6295,7 +6331,7 @@ private:
             size_t remaining = kPageSize;
             off_t off = static_cast<off_t>(base + k * kPageSize);
             while (remaining > 0) {
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) return false;
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
