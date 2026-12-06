@@ -43,6 +43,7 @@ REQUIRED = [
     ("#164 fork-child compressor", r"test_fork_child_compressor_.*", "macos", 4),
     ("#164 fork-child compressor", r"test_fork_child_compressor_.*", "linux", 8),
     ("#163 SIGSYS blocked", r"test_seccomp_trap(_large_only)?", "linux", 2),
+    ("Firefox utility SIGSYS: no socket() after a sandbox", r"test_seccomp_socket_(fork|main)(_large_only)?", "linux", 4),
     ("Firefox lost messages: kernel writes into smash pages", r"test_kernel_write_.*", "macos", 9),
     ("Firefox lost IPC fds: recvmsg msg_control", r"test_kernel_write_recvmsg_control(_large_only)?", "linux", 2),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),

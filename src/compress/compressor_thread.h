@@ -2309,6 +2309,9 @@ public:
         idled_tried_ = false;
         idled_armn_ = 0;
         pthread_mutex_init(&idled_mu_, nullptr);
+        // Probe again now, inside fork(): Firefox's fork server children
+        // install their seccomp sandbox right after fork returns.
+        idledProbeEarly();
         // Spill file: the child inherited the parent's MAP_SHARED mapping of the
         // (unlinked) parent spill file plus the in-memory SpillStore offsets/
         // free-list, which are process-local. Continuing to use them would
@@ -5554,6 +5557,16 @@ private:
         }
         return true;
     }
+    // Before the process can have sandboxed itself: start() (the library
+    // constructor, before main) and resetForFork() (the fork child handler,
+    // inside fork() before the child's own code runs). Only syscalls a fresh
+    // process may make: open() of /proc and /sys files, then the daemon's
+    // socket when in-process read tracking is unavailable.
+    void idledProbeEarly() {
+        if (idled_tried_) return;
+        if (ensureIdleReadFds()) { idled_tried_ = true; return; }
+        idledConnect();
+    }
     void idledConnect() {
         using namespace smash::idled;
         idled_tried_ = true;
@@ -8010,7 +8023,12 @@ private:
         // kernel lacks CONFIG_IDLE_PAGE_TRACKING or we lack CAP_SYS_ADMIN (the
         // common unprivileged/LD_PRELOAD case). When active, phase1 reads the
         // idle bit for ACTIVE_MONITORING pages as the fault-free read signal.
-        if (!ensureIdleReadFds() && !idled_tried_) idledConnect();
+        // The smash-idled probe (a socket(AF_UNIX) + connect) runs once, in
+        // start() and in the fork child (idledProbeEarly), never here: by the
+        // first tick a sandboxed process may already have a seccomp filter
+        // that kills on socket() (Firefox's utility process, forked from the
+        // fork server, died with SIGSYS on this call).
+        (void)ensureIdleReadFds();
         if (idled_) idledQuery(committed);
 #endif
 
@@ -9164,6 +9182,9 @@ public:
         }
         claimKillSwitchSignals();
         cgroupInit();
+#ifdef __linux__
+        idledProbeEarly();  // before main, so before any sandbox (see tick)
+#endif
         running_.store(true, std::memory_order_release);
         start_steady_time_ = std::chrono::steady_clock::now();
 
