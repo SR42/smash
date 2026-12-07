@@ -132,11 +132,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(SMASH_COND_SYMS_BASE "")
     set(SMASH_COND_SYMS_232 "pthread_cond_wait; pthread_cond_timedwait;")
   endif()
+  # Syscall-guard wrapper exports (generated: tools/sysguard/gen_linux_wrappers.py).
+  include(${CMAKE_CURRENT_SOURCE_DIR}/src/sysguard/gen/linux_versions.cmake)
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smash_version_script.map.in
     ${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map
     @ONLY
   )
+  # A node whose only symbols are generated ones can be empty on one
+  # architecture (no aliases above aarch64's GLIBC_2.17 base); GNU ld rejects an
+  # empty "global:" list, but an empty node is fine.
+  file(READ ${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map _sg_map)
+  string(REGEX REPLACE "global:[ \t\r\n]*}" "}" _sg_map "${_sg_map}")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map "${_sg_map}")
   set(SMASH_VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map")
   set(ALLOC8_VERSION_SCRIPT "${SMASH_VERSION_SCRIPT}" CACHE INTERNAL "Version script" FORCE)
 endif()
@@ -265,9 +273,49 @@ if(SMASH_FINE_1K_CLASSES)
   add_compile_definitions(SMASH_FINE_1K_CLASSES=1)
 endif()
 
+# The syscall guard (src/sysguard): its own static library so test binaries
+# that compile smash headers (the fault handler calls probeFixup) can link it
+# without the heap.
+add_library(smash_sysguard STATIC src/sysguard/sysguard.cpp)
+target_include_directories(smash_sysguard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${printf_SOURCE_DIR})
+target_link_libraries(smash_sysguard PRIVATE alloc8::headers ${CMAKE_DL_LIBS})
+
+# macOS: the guard's descriptions are generated from the SDK being compiled
+# against (clang's AST of its headers: prototypes and struct layouts), at
+# build time -- SDKs differ in what they declare (struct aiocb gained
+# aio_iov), so a table generated from one SDK does not compile with another.
+# See agents/syscall-guard.md.
+if(APPLE)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  set(_sg_sdk "${CMAKE_OSX_SYSROOT}")
+  if(NOT _sg_sdk)
+    execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE _sg_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+  endif()
+  set(SMASH_SYSGUARD_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/sysguard_gen)
+  set(_sg_out ${SMASH_SYSGUARD_GEN_DIR}/sysguard/gen)
+  add_custom_command(
+    OUTPUT ${_sg_out}/darwin_table.inc ${_sg_out}/darwin_fns.inc
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${_sg_out}
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/gen_darwin.py --build
+            ${CMAKE_C_COMPILER} ${_sg_sdk} ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/darwin_protos.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/darwin_overrides.txt
+            ${_sg_out}/darwin_table.inc ${_sg_out}/darwin_fns.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/gen_darwin.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/darwin_overrides.txt
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/sysguard/darwin_protos.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/sysguard/darwin_headers.h
+    COMMENT "sysguard: generating the macOS descriptions from ${_sg_sdk}"
+    VERBATIM)
+  add_custom_target(smash_sysguard_gen DEPENDS ${_sg_out}/darwin_table.inc ${_sg_out}/darwin_fns.inc)
+  add_dependencies(smash_sysguard smash_sysguard_gen)
+  target_include_directories(smash_sysguard PRIVATE ${SMASH_SYSGUARD_GEN_DIR})
+endif()
+
 add_library(smash SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  src/sysguard/linux_wrappers.cpp
+  src/sysguard/darwin_wrappers.cpp
   ${printf_SOURCE_DIR}/printf.cpp
   ${ALLOC8_INTERPOSE_SOURCES}
   ${_SMASH_THREAD_SOURCES}
@@ -297,7 +345,7 @@ endif()
 # Linux syscall wrappers need default visibility for LD_PRELOAD interposition.
 # The global -fvisibility=hidden flag hides them otherwise.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set_source_files_properties(src/linux_syscall_wrappers.cpp PROPERTIES
+  set_source_files_properties(src/linux_syscall_wrappers.cpp src/sysguard/linux_wrappers.cpp PROPERTIES
     COMPILE_FLAGS "-fvisibility=default -fno-lto"
   )
 endif()
@@ -306,6 +354,9 @@ target_include_directories(smash PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+if(APPLE)
+  target_include_directories(smash PRIVATE ${SMASH_SYSGUARD_GEN_DIR})  # generated darwin_fns.inc
+endif()
 
 # Clang Thread Safety Analysis (https://clang.llvm.org/docs/ThreadSafetyAnalysis.html).
 # Off by default (annotations in src/util/thread_safety.h are no-ops without it).
@@ -347,7 +398,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else()
   target_link_libraries(smash PRIVATE alloc8::interpose)
 endif()
-target_link_libraries(smash PRIVATE lz4_static libzstd_static Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(smash PRIVATE smash_sysguard lz4_static libzstd_static Threads::Threads ${CMAKE_DL_LIBS})
 
 # Add thread hooks define if disabled
 if(SMASH_NO_THREAD_HOOKS)
@@ -417,6 +468,8 @@ endif()
 add_library(smash_noopt SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  src/sysguard/linux_wrappers.cpp
+  src/sysguard/darwin_wrappers.cpp
   ${printf_SOURCE_DIR}/printf.cpp
   ${ALLOC8_INTERPOSE_SOURCES}
   ${ALLOC8_THREAD_SOURCES}
@@ -428,6 +481,9 @@ target_include_directories(smash_noopt PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${printf_SOURCE_DIR}
 )
+if(APPLE)
+  target_include_directories(smash_noopt PRIVATE ${SMASH_SYSGUARD_GEN_DIR})  # generated darwin_fns.inc
+endif()
 
 # On Linux, use custom version script (same as smash target)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -440,7 +496,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else()
   target_link_libraries(smash_noopt PRIVATE alloc8::interpose)
 endif()
-target_link_libraries(smash_noopt PRIVATE lz4_static libzstd_static Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(smash_noopt PRIVATE smash_sysguard lz4_static libzstd_static Threads::Threads ${CMAKE_DL_LIBS})
 
 set_target_properties(smash_noopt PROPERTIES
   OUTPUT_NAME "smash_noopt"

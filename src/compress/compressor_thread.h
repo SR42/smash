@@ -154,6 +154,18 @@ inline bool g_tag_density = false;
 // include this header directly without linking smash_heap.cpp.
 inline __attribute__((tls_model("initial-exec")))
     thread_local bool g_compressor_thread = false;
+// With the TSD slot (macOS arm64) the flag smash's malloc path reads is a
+// ThreadState field (smash_heap.h, isCompressorThread()), because a Mach-O
+// thread_local read inside malloc can recurse through dyld's TLV allocation.
+// ThreadState is defined after this header, so the compressor threads set it
+// through this hook (installed by smash_heap.cpp).
+inline void (*g_mark_compressor_thread_hook)() = nullptr;
+inline void markCompressorThread() {
+#if defined(SMASH_USE_TSD)
+    if (g_mark_compressor_thread_hook) { g_mark_compressor_thread_hook(); return; }
+#endif
+    g_compressor_thread = true;
+}
 
 // ── Optional remote-core store-drain barrier ───────────────────────────────
 // SMASH_PROT_READ_BARRIER=1 enables a syscall after mprotect(PROT_READ)
@@ -969,6 +981,61 @@ private:
 #endif
         return uffdCopy(dst, src);
     }
+    // /proc/self/mem writes use lseek + write, never pwrite64: sandboxes
+    // (Firefox's seccomp policies) allow different syscalls per process type
+    // and kill on the rest. Every Firefox policy allows read / write / lseek;
+    // the RDD and utility policies do not allow pwrite64 (Nightly: "syscall
+    // 18 ... Killing process"), and the utility policy not even
+    // prctl(PR_GET_SECCOMP), so a process cannot ask whether it is
+    // sandboxed. The fd offset is shared, so restores spread over a small
+    // pool of fds, each with its own lock; all are opened before any sandbox
+    // can exist (start(), the fork child handler; openSelfMemFds).
+    static constexpr int kSelfMemFds = 4;
+    int self_mem_fds_[kSelfMemFds] = {-1, -1, -1, -1};
+    smash::Spinlock self_mem_locks_[kSelfMemFds];
+    std::atomic<unsigned> self_mem_rr_{0};
+    void openSelfMemFds() {
+#ifdef __linux__
+        for (int i = 0; i < kSelfMemFds; ++i)
+            if (self_mem_fds_[i] < 0)
+                self_mem_fds_[i] = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        if (self_mem_fd_ < 0) self_mem_fd_ = self_mem_fds_[0];
+#endif
+    }
+    // Fork child: the inherited fds name the parent's memory.
+    void closeSelfMemFdsForFork() {
+#ifdef __linux__
+        for (int i = 0; i < kSelfMemFds; ++i) {
+            if (self_mem_fds_[i] >= 0 && self_mem_fds_[i] != self_mem_fd_) syscall(SYS_close, self_mem_fds_[i]);
+            self_mem_fds_[i] = -1;
+            new (&self_mem_locks_[i]) smash::Spinlock();  // another thread may have held it across fork
+        }
+#endif
+    }
+    ssize_t selfMemPwrite(const void* p, size_t n, off_t off) {
+#ifdef __linux__
+        if (self_mem_fds_[0] < 0) self_mem_fds_[0] = self_mem_fd_;  // opened lazily elsewhere
+        const unsigned start = self_mem_rr_.fetch_add(1, std::memory_order_relaxed);
+        int k = -1;
+        for (int t = 0; t < kSelfMemFds && k < 0; ++t) {
+            const int i = static_cast<int>((start + t) % kSelfMemFds);
+            if (self_mem_fds_[i] >= 0 && self_mem_locks_[i].tryLock()) k = i;
+        }
+        if (k < 0) {
+            k = 0;
+            if (self_mem_fds_[0] < 0) return -1;
+            self_mem_locks_[0].lock();
+        }
+        ssize_t w = -1;
+        if (syscall(SYS_lseek, self_mem_fds_[k], off, SEEK_SET) == off)
+            w = syscall(SYS_write, self_mem_fds_[k], p, n);
+        self_mem_locks_[k].unlock();
+        return w;
+#else
+        (void)p; (void)n; (void)off;
+        return -1;
+#endif
+    }
     // Write one page through /proc/self/mem (FOLL_FORCE: lands whatever the
     // page's protection). Only for a PRESENT page: on a MISSING uffd page the
     // kernel's fault takes the SIGBUS feature path and pwrite fails with
@@ -990,7 +1057,7 @@ private:
         size_t left = kPageSize;
         off_t off = static_cast<off_t>(reinterpret_cast<uintptr_t>(dst));
         while (left > 0) {
-            const ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, left, off);
+            const ssize_t w = selfMemPwrite(p, left, off);
             if (w <= 0) return false;
             p += w; off += w; left -= static_cast<size_t>(w);
         }
@@ -2284,7 +2351,14 @@ public:
 #ifdef __linux__
         if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
         if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
+        closeSelfMemFdsForFork();  // the pool (fds[0] may be self_mem_fd_)
         if (self_mem_fd_ >= 0)   { close(self_mem_fd_);   self_mem_fd_ = -1; }
+        // Reopen it now, inside fork(), for the child. Opened lazily on the
+        // first restore instead, a fork-server child (Firefox Nightly's
+        // content processes) is already sandboxed: the open is denied, the
+        // restore falls back to swapInPage's mremap, and the content
+        // sandbox kills the process on mremap (SIGSYS, syscall 25).
+        openSelfMemFds();
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
@@ -2297,6 +2371,9 @@ public:
         idled_tried_ = false;
         idled_armn_ = 0;
         pthread_mutex_init(&idled_mu_, nullptr);
+        // Probe again now, inside fork(): Firefox's fork server children
+        // install their seccomp sandbox right after fork returns.
+        idledProbeEarly();
         // Spill file: the child inherited the parent's MAP_SHARED mapping of the
         // (unlinked) parent spill file plus the in-memory SpillStore offsets/
         // free-list, which are process-local. Continuing to use them would
@@ -3454,26 +3531,27 @@ private:
                 locks_->unlock(k);
                 continue;
             }
-            if (waitPinned(k)) {  // futex waiter (pinWaitPage): leave it RW
+            if (waitPinned(k)) {  // futex / kernel-write pin (pinWaitPage): leave it RW
                 states_->set(k, PageState::ACTIVE);
                 locks_->unlock(k);
                 continue;
             }
-            // State is ACTIVE_MONITORING — unlock before mprotect.
-            // If mprotect triggers a write-fault on another thread,
-            // handleFault sees ACTIVE_MONITORING and restores PROT_RW.
-            locks_->unlock(k);
-
+            // mprotect under the page lock, as armReadCheck and
+            // escalateToDeepMonitoring do for PROT_NONE. Dropping the lock
+            // first let a pin (pinWaitPage) settle the page writable in the
+            // gap and then this PROT_READ land on the pinned page: a kernel
+            // write into it (a mach_msg receive, a kevent event list) fails
+            // and loses the message. A thread that write-faults on page k
+            // meanwhile waits for the lock in handleFault and then sees
+            // ACTIVE_MONITORING and restores PROT_RW, as before.
             void* page_addr = vm_->pageAddress(k);
             if (!page_addr || !vm::protectPages(page_addr, kPageSize, true, false)) {
-                // mprotect failed — revert state under lock
-                locks_->lock(k);
-                if (states_->get(k) == PageState::ACTIVE_MONITORING)
-                    states_->set(k, PageState::ACTIVE);
-                locks_->unlock(k);
+                // mprotect failed — revert state
+                states_->set(k, PageState::ACTIVE);
             } else {
                 any_ok = true;
             }
+            locks_->unlock(k);
         }
         if (any_ok) protReadBarrier();
     }
@@ -4215,33 +4293,23 @@ private:
                 // Deferred-madvise: mprotect(PROT_NONE) to arm fault-driven
                 // decompression, defer madvise(DONTNEED) to per-tick sweeper.
                 //
-                // Unlock BEFORE mprotect to avoid deadlock: if mprotect's
-                // TLB shootdown IPI lands on a core whose thread faults on
-                // this page (after waking from sleep), the fault handler
-                // needs this lock. Sequence: set COMPRESSED → unlock →
-                // mprotect. Between unlock and mprotect the page is
-                // COMPRESSED+PROT_RW — app accesses succeed without faulting
-                // (no SIGSEGV on RW pages). After mprotect, accesses fault
-                // and the handler decompresses normally.
+                // mprotect under the page lock (the pin was checked at entry
+                // under this lock, so no pin can be taken until it is
+                // dropped). This used to unlock first, check the state
+                // unlocked, mprotect, then repair a pinned page afterwards: a
+                // pin between the check and the mprotect left the pinned page
+                // PROT_NONE until the repair, and a kernel write into it in
+                // that window failed (model/SmashKernelPin.tla,
+                // defermadvise_buggy). A thread faulting on the page spins on
+                // the lock in user mode, where the TLB-shootdown IPI is still
+                // serviced: no deadlock (armReadCheck and the sweeper already
+                // mprotect under page locks).
                 states_->set(page_idx, PageState::COMPRESSED);
                 deferMadvise(page_idx);
+                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
+                    vm::remapPages(page_addr, kPageSize, false, false);
+                }
                 locks_->unlock(page_idx);
-                // Re-check: handleFault may have decompressed between unlock
-                // and here. Skip mprotect if state changed to avoid infinite
-                // SIGSEGV on an ACTIVE page.
-                if (states_->get(page_idx) == PageState::COMPRESSED) {
-                    if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                        vm::remapPages(page_addr, kPageSize, false, false);
-                    }
-                }
-                // A futex waiter pinned and restored the page between the
-                // check and the mprotect: give it back its access.
-                if (waitPinned(page_idx)) {
-                    locks_->lock(page_idx);
-                    if (states_->get(page_idx) != PageState::COMPRESSED)
-                        makeResidentPageWritable(page_idx, page_addr);
-                    locks_->unlock(page_idx);
-                }
                 if (compressed_fn_ && page_map_) {
                     Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(page_addr));
                     if (sp && !sp->is_large && sp->size_class < kNumClasses) {
@@ -5541,6 +5609,16 @@ private:
         }
         return true;
     }
+    // Before the process can have sandboxed itself: start() (the library
+    // constructor, before main) and resetForFork() (the fork child handler,
+    // inside fork() before the child's own code runs). Only syscalls a fresh
+    // process may make: open() of /proc and /sys files, then the daemon's
+    // socket when in-process read tracking is unavailable.
+    void idledProbeEarly() {
+        if (idled_tried_) return;
+        if (ensureIdleReadFds()) { idled_tried_ = true; return; }
+        idledConnect();
+    }
     void idledConnect() {
         using namespace smash::idled;
         idled_tried_ = true;
@@ -5836,7 +5914,7 @@ private:
                 // pwrite() because lazy PLT resolution itself accesses
                 // the dynamic linker's hash tables, which may live on
                 // smash-compressed pages — causing infinite SIGSEGV recursion.
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) { ok = false; break; }
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
@@ -5870,6 +5948,8 @@ private:
         // No /proc/self/mem (or the write failed): build the page in a
         // private scratch mapping and mremap it over the target in one step.
         // Faulting threads wait on mmap_lock and then see the finished page.
+        // (Only reached without /proc/self/mem; a sandbox may kill on this
+        // mremap, which is why the fd is opened before any can exist.)
         if (vm::swapInPage(page_addr, src, kPageSize)) {
             testRestoreGap(page_addr);
             return true;
@@ -6183,7 +6263,7 @@ private:
             size_t remaining = kPageSize;
             off_t off = static_cast<off_t>(at);
             while (remaining > 0) {
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) return false;
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
@@ -6263,7 +6343,7 @@ private:
             size_t remaining = kPageSize;
             off_t off = static_cast<off_t>(base + k * kPageSize);
             while (remaining > 0) {
-                ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
+                ssize_t w = selfMemPwrite(p, remaining, off);
                 if (w <= 0) return false;
                 p += w; off += w; remaining -= static_cast<size_t>(w);
             }
@@ -7997,7 +8077,12 @@ private:
         // kernel lacks CONFIG_IDLE_PAGE_TRACKING or we lack CAP_SYS_ADMIN (the
         // common unprivileged/LD_PRELOAD case). When active, phase1 reads the
         // idle bit for ACTIVE_MONITORING pages as the fault-free read signal.
-        if (!ensureIdleReadFds() && !idled_tried_) idledConnect();
+        // The smash-idled probe (a socket(AF_UNIX) + connect) runs once, in
+        // start() and in the fork child (idledProbeEarly), never here: by the
+        // first tick a sandboxed process may already have a seccomp filter
+        // that kills on socket() (Firefox's utility process, forked from the
+        // fork server, died with SIGSYS on this call).
+        (void)ensureIdleReadFds();
         if (idled_) idledQuery(committed);
 #endif
 
@@ -8348,7 +8433,7 @@ private:
     }
 
     __attribute__((cold)) static void* coordEntry(void* arg) {
-        g_compressor_thread = true;
+        markCompressorThread();
         blockAsyncSignalsOnSelf();
         maybeIdleSched();
         auto* self = static_cast<CompressorThread*>(arg);
@@ -8464,7 +8549,7 @@ private:
     };
 
     __attribute__((cold)) static void* helperEntry(void* arg) {
-        g_compressor_thread = true;
+        markCompressorThread();
         blockAsyncSignalsOnSelf();
         maybeIdleSched();
         auto* ha = static_cast<HelperArg*>(arg);
@@ -8677,8 +8762,7 @@ public:
         // Pre-open /proc/self/mem so the fault handler doesn't need to
         // call open() (which may trigger PLT resolution on a compressed page).
 #ifdef __linux__
-        if (self_mem_fd_ < 0)
-            self_mem_fd_ = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        openSelfMemFds();
 #endif
 
         // Initialize ROI model (auto-calibrate throughput, read env vars)
@@ -9151,6 +9235,9 @@ public:
         }
         claimKillSwitchSignals();
         cgroupInit();
+#ifdef __linux__
+        idledProbeEarly();  // before main, so before any sandbox (see tick)
+#endif
         running_.store(true, std::memory_order_release);
         start_steady_time_ = std::chrono::steady_clock::now();
 

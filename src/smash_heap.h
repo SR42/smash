@@ -13,6 +13,7 @@
 #include "vm/vm_region.h"
 #include "vm/page_state.h"
 #include "vm/fault_handler.h"
+#include "sysguard/sysguard.h"
 #include "compress/compress_store.h"
 #include "compress/compress_engine.h"
 #include "compress/compressor_thread.h"
@@ -141,6 +142,9 @@ struct ThreadState {
     uintptr_t arena_stack_base = 0;
     uintptr_t arena_entry_frame = 0;    // see g_arena_entry_frame
     int full_mode_cached = -1;
+    bool computing_stack_base = false;  // computeThreadStackBase() reentrancy guard
+    uint32_t arena_tid = 0;             // threadArenaTid() + 1; 0 = not yet assigned
+    bool compressor_thread = false;     // see isCompressorThread()
     uint64_t magic = kThreadStateMagic; // identifies our object in the slot
     ThreadState* next_free = nullptr;   // free-list link after thread exit
     // callsiteArena() memo, read on every small malloc. Last, so the hot
@@ -217,8 +221,20 @@ inline uintptr_t computeThreadStackBase(uintptr_t frame) {
     // the main thread and calls malloc — which re-enters this via callsiteArena.
     // A reentrant call returns its own frame (depth 0 for that allocation) and
     // does NOT cache; the outer call resolves and caches the real base.
+    //
+    // With the TSD slot (macOS arm64) the guard is a ThreadState field, NOT a
+    // thread_local: on Mach-O the first access to a dylib thread_local on a
+    // thread runs dyld's TLV instantiation, which mallocs -- through the
+    // default zone, i.e. back into smash's slow path, which lands here again
+    // before the guard exists. A thread whose first smash TLV touch happened
+    // here recursed until its stack overflowed (SIGBUS/SIGILL in
+    // _tlv_get_addr; measured in Firefox Nightly on a CoreFoundation worker).
+#if defined(SMASH_USE_TSD)
+    bool& computing = ::smash::threadState()->computing_stack_base;
+#else
     static __attribute__((tls_model("initial-exec")))
         thread_local bool computing = false;
+#endif
     if (computing) return frame;
     computing = true;
     uintptr_t base = frame;
@@ -239,6 +255,35 @@ inline uintptr_t computeThreadStackBase(uintptr_t frame) {
     g_arena_stack_base = base;
     computing = false;
     return base;
+}
+
+// True on smash's compressor threads (their allocations bypass the slab).
+// TSD slot: a ThreadState field, set via g_mark_compressor_thread_hook (see
+// compressor_thread.h) -- no thread_local read on the malloc path.
+inline bool isCompressorThread() {
+#if defined(SMASH_USE_TSD)
+    return ::smash::threadState()->compressor_thread;
+#else
+    return g_compressor_thread;
+#endif
+}
+
+// Per-thread monotonic id for thread-hashed arena routing (kThreadArenaHash).
+// With the TSD slot it lives in ThreadState, not a thread_local, for the same
+// reason as computeThreadStackBase()'s guard: a Mach-O TLV's first access on a
+// thread mallocs back into this slow path (measured: unbounded recursion in
+// _tlv_get_addr via callsiteArenaSlow's `tid` in Firefox Nightly).
+inline uint32_t threadArenaTid() {
+    static std::atomic<uint32_t> next_tid{0};
+#if defined(SMASH_USE_TSD)
+    auto* ts = ::smash::threadState();
+    if (ts->arena_tid == 0)
+        ts->arena_tid = next_tid.fetch_add(1, std::memory_order_relaxed) + 1;
+    return ts->arena_tid - 1;
+#else
+    thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+    return tid;
+#endif
 }
 
 [[gnu::always_inline]]
@@ -463,6 +508,11 @@ struct SystemAllocFns {
     ReallocFn realloc = nullptr;
     MemalignFn posix_memalign = nullptr;
     MallocSizeFn malloc_size = nullptr;
+    // Set when a host allocator handed smash its own functions to use as the
+    // "system" allocator (Firefox's mozjemalloc via replace_init, see
+    // integrations/moz_replace_malloc.inc). resolve() must then never
+    // overwrite them: every pointer smash does not own belongs to that host.
+    bool pinned = false;
 
     // Find the pre-interposition original of a function by scanning the
     // __DATA,__interpose section.  Each entry is {replacement, original}.
@@ -493,6 +543,7 @@ struct SystemAllocFns {
 #endif
 
     void resolve() {
+        if (pinned) return;
 #if defined(__APPLE__)
         // On macOS, dlsym returns the interposed wrapper, not the real system
         // function.  Read the original from the __DATA,__interpose section.
@@ -945,9 +996,7 @@ class SmashHeap {
         } else if constexpr (kThreadArenaHash) {
             // Thread-local monotonic id (A2-lite).  Multiplied by a
             // large odd constant so the low bits mix well into h.
-            static std::atomic<uint32_t> next_tid{0};
-            thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
-            h ^= static_cast<uintptr_t>(tid) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<uintptr_t>(threadArenaTid()) * 0x9E3779B97F4A7C15ULL;
         }
         h ^= h >> 16;
 
@@ -1050,9 +1099,7 @@ class SmashHeap {
         // Simple hash of the stable return address
         uintptr_t h = static_cast<uintptr_t>(stable_ra);
         if constexpr (kThreadArenaHash) {
-            static std::atomic<uint32_t> next_tid{0};
-            thread_local uint32_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
-            h ^= static_cast<uintptr_t>(tid) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<uintptr_t>(threadArenaTid()) * 0x9E3779B97F4A7C15ULL;
         }
         h ^= h >> 16;
 
@@ -1523,6 +1570,25 @@ public:
                     return s_external_self_->compressor_.pinWaitPage(addr, *idx);
                 },
                 std::memory_order_release);
+            // Syscall guard (src/sysguard): a pointee with no length is
+            // pinned to the end of its heap object.
+            sysguard::install(sysguard::Hooks{
+                +[](uintptr_t a) -> bool { return s_external_self_->vm_region_.contains(a); },
+                +[](uintptr_t addr, size_t* idx) -> bool {
+                    return s_external_self_->compressor_.pinWaitPage(addr, *idx);
+                },
+                +[](size_t idx) { s_external_self_->compressor_.unpinWaitPage(idx); },
+                +[](uintptr_t a, uintptr_t* lo, uintptr_t* hi) -> bool {
+                    return s_external_self_->objectBounds(a, lo, hi);
+                },
+                +[](uintptr_t a) -> bool {
+                    auto& vm = s_external_self_->vm_region_;
+                    return vm.contains(a) &&
+                           s_external_self_->page_states_.get(vm.pageIndex(a)) == PageState::ACTIVE;
+                },
+                +[]() -> bool { return vm::FaultHandler::ensureOwnedSegv(); },
+                +[]() -> uintptr_t { return threadStackBase(); },
+                +[]() -> bool { return isCompressorThread(); }});
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -1625,7 +1691,7 @@ public:
         // This prevents the compressor from allocating slab pages that it
         // will later compress — which causes SIGSEGV recursion when libc
         // functions on the compressor thread access their own heap data.
-        if (g_compressor_thread) {
+        if (isCompressorThread()) {
             if (!g_system_alloc.malloc) g_system_alloc.resolve();
             if (g_system_alloc.malloc) return g_system_alloc.malloc(size);
             return nullptr;
@@ -2016,6 +2082,32 @@ public:
         return new_ptr;
     }
 
+    // Bounds of the smash heap object containing addr (any interior address).
+    // A slab slot, or a large allocation. False for memory that is not in a
+    // smash object (foreign pointers, externally tracked mappings). The span
+    // descriptor is never freed, so a racing free yields stale but harmless
+    // bounds (the syscall guard only over-pins).
+    bool objectBounds(uintptr_t addr, uintptr_t* lo, uintptr_t* hi) {
+        Span* span;
+        if (vm_region_.inContigArena(addr) && vm_region_.hasSpanTable()) [[likely]] {
+            span = vm_region_.getSpan(vm_region_.contigPageIndex(addr));
+        } else {
+            span = page_map_.get(addr);
+        }
+        if (!span || !span->contains(reinterpret_cast<void*>(addr))) return false;
+        const auto base = reinterpret_cast<uintptr_t>(span->base);
+        if (span->is_large) {
+            *lo = base;
+            *hi = base + span->large_size;
+            return addr < *hi;
+        }
+        if (!span->object_size) return false;
+        const uintptr_t s = base + span->slotOf(addr - base) * span->object_size;
+        *lo = s;
+        *hi = s + span->object_size;
+        return true;
+    }
+
     size_t getSize(void* ptr) {
         if (!ptr) return 0;
         if (BootstrapAlloc::instance().owns(ptr)) return 0;
@@ -2113,7 +2205,7 @@ public:
             return 1;
         }
         safety::post(safety::kDisable, reason);
-        if (g_compressor_thread) return 1;  // never block the coordinator
+        if (isCompressorThread()) return 1;  // never block the coordinator
         for (int waited = 0; waited < timeout_ms; ++waited) {
             if (compressor_.killSwitchDisabled() && compressor_.killSwitchInert() &&
                 !(safety::g_request.load(std::memory_order_acquire) & 0xf))
@@ -2130,7 +2222,7 @@ public:
             return 0;
         }
         safety::post(safety::kEnable, reason);
-        if (g_compressor_thread) return 1;
+        if (isCompressorThread()) return 1;
         for (int waited = 0; waited < timeout_ms; ++waited) {
             if (!compressor_.killSwitchDisabled() &&
                 !(safety::g_request.load(std::memory_order_acquire) & 0xf))

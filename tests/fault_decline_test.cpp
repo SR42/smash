@@ -434,8 +434,8 @@ int runFatal(const char* self) {
         char idx[16];
         snprintf(idx, sizeof idx, "%d", k);
         char* argv[] = {const_cast<char*>(self), const_cast<char*>("fatal-child"), idx, name, nullptr};
-        if (posix_spawn(&pids[k], self, nullptr, nullptr, argv, environ) != 0) {
-            std::puts("FAIL: posix_spawn");
+        if (int e = posix_spawn(&pids[k], self, nullptr, nullptr, argv, environ); e != 0) {
+            std::printf("FAIL: posix_spawn (child %d): %d %s\n", k, e, std::strerror(e));
             return 1;
         }
         shs[k].pid.store(pids[k]);

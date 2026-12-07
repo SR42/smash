@@ -26,6 +26,7 @@
 #include "wait_pin.h"
 
 #include <atomic>
+#include <type_traits>
 #include <dlfcn.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -107,9 +108,356 @@ static inline bool iovecInHeap(const struct iovec* iov, int iovcnt, smash::VmReg
 // Use explicit visibility attribute - pragma doesn't work with -fvisibility=hidden
 #define SMASH_VISIBLE __attribute__((visibility("default")))
 
+// Syscall numbers for the guards below; -1 (the guard's fallback) where this
+// architecture has no such syscall (aarch64 has no stat, open, poll, ...).
+#ifdef SYS_accept
+#define SGNR_accept SYS_accept
+#else
+#define SGNR_accept -1L
+#endif
+#ifdef SYS_accept4
+#define SGNR_accept4 SYS_accept4
+#else
+#define SGNR_accept4 -1L
+#endif
+#ifdef SYS_access
+#define SGNR_access SYS_access
+#else
+#define SGNR_access -1L
+#endif
+#ifdef SYS_chdir
+#define SGNR_chdir SYS_chdir
+#else
+#define SGNR_chdir -1L
+#endif
+#ifdef SYS_chmod
+#define SGNR_chmod SYS_chmod
+#else
+#define SGNR_chmod -1L
+#endif
+#ifdef SYS_creat
+#define SGNR_creat SYS_creat
+#else
+#define SGNR_creat -1L
+#endif
+#ifdef SYS_epoll_pwait
+#define SGNR_epoll_pwait SYS_epoll_pwait
+#else
+#define SGNR_epoll_pwait -1L
+#endif
+#ifdef SYS_epoll_wait
+#define SGNR_epoll_wait SYS_epoll_wait
+#else
+#define SGNR_epoll_wait -1L
+#endif
+#ifdef SYS_fgetxattr
+#define SGNR_fgetxattr SYS_fgetxattr
+#else
+#define SGNR_fgetxattr -1L
+#endif
+#ifdef SYS_flistxattr
+#define SGNR_flistxattr SYS_flistxattr
+#else
+#define SGNR_flistxattr -1L
+#endif
+#ifdef SYS_fstat
+#define SGNR_fstat SYS_fstat
+#else
+#define SGNR_fstat -1L
+#endif
+#ifdef SYS_fstatfs
+#define SGNR_fstatfs SYS_fstatfs
+#else
+#define SGNR_fstatfs -1L
+#endif
+#ifdef SYS_getcwd
+#define SGNR_getcwd SYS_getcwd
+#else
+#define SGNR_getcwd -1L
+#endif
+#ifdef SYS_getdents64
+#define SGNR_getdents64 SYS_getdents64
+#else
+#define SGNR_getdents64 -1L
+#endif
+#ifdef SYS_getpeername
+#define SGNR_getpeername SYS_getpeername
+#else
+#define SGNR_getpeername -1L
+#endif
+#ifdef SYS_getrandom
+#define SGNR_getrandom SYS_getrandom
+#else
+#define SGNR_getrandom -1L
+#endif
+#ifdef SYS_getrusage
+#define SGNR_getrusage SYS_getrusage
+#else
+#define SGNR_getrusage -1L
+#endif
+#ifdef SYS_getsockname
+#define SGNR_getsockname SYS_getsockname
+#else
+#define SGNR_getsockname -1L
+#endif
+#ifdef SYS_getsockopt
+#define SGNR_getsockopt SYS_getsockopt
+#else
+#define SGNR_getsockopt -1L
+#endif
+#ifdef SYS_getxattr
+#define SGNR_getxattr SYS_getxattr
+#else
+#define SGNR_getxattr -1L
+#endif
+#ifdef SYS_lgetxattr
+#define SGNR_lgetxattr SYS_lgetxattr
+#else
+#define SGNR_lgetxattr -1L
+#endif
+#ifdef SYS_link
+#define SGNR_link SYS_link
+#else
+#define SGNR_link -1L
+#endif
+#ifdef SYS_listxattr
+#define SGNR_listxattr SYS_listxattr
+#else
+#define SGNR_listxattr -1L
+#endif
+#ifdef SYS_llistxattr
+#define SGNR_llistxattr SYS_llistxattr
+#else
+#define SGNR_llistxattr -1L
+#endif
+#ifdef SYS_lstat
+#define SGNR_lstat SYS_lstat
+#else
+#define SGNR_lstat -1L
+#endif
+#ifdef SYS_mkdir
+#define SGNR_mkdir SYS_mkdir
+#else
+#define SGNR_mkdir -1L
+#endif
+#ifdef SYS_mkdirat
+#define SGNR_mkdirat SYS_mkdirat
+#else
+#define SGNR_mkdirat -1L
+#endif
+#ifdef SYS_newfstatat
+#define SGNR_newfstatat SYS_newfstatat
+#else
+#define SGNR_newfstatat -1L
+#endif
+#ifdef SYS_open
+#define SGNR_open SYS_open
+#else
+#define SGNR_open -1L
+#endif
+#ifdef SYS_openat
+#define SGNR_openat SYS_openat
+#else
+#define SGNR_openat -1L
+#endif
+#ifdef SYS_poll
+#define SGNR_poll SYS_poll
+#else
+#define SGNR_poll -1L
+#endif
+#ifdef SYS_ppoll
+#define SGNR_ppoll SYS_ppoll
+#else
+#define SGNR_ppoll -1L
+#endif
+#ifdef SYS_pread64
+#define SGNR_pread64 SYS_pread64
+#else
+#define SGNR_pread64 -1L
+#endif
+#ifdef SYS_preadv
+#define SGNR_preadv SYS_preadv
+#else
+#define SGNR_preadv -1L
+#endif
+#ifdef SYS_preadv2
+#define SGNR_preadv2 SYS_preadv2
+#else
+#define SGNR_preadv2 -1L
+#endif
+#ifdef SYS_prlimit64
+#define SGNR_prlimit64 SYS_prlimit64
+#else
+#define SGNR_prlimit64 -1L
+#endif
+#ifdef SYS_pwrite64
+#define SGNR_pwrite64 SYS_pwrite64
+#else
+#define SGNR_pwrite64 -1L
+#endif
+#ifdef SYS_pwritev
+#define SGNR_pwritev SYS_pwritev
+#else
+#define SGNR_pwritev -1L
+#endif
+#ifdef SYS_pwritev2
+#define SGNR_pwritev2 SYS_pwritev2
+#else
+#define SGNR_pwritev2 -1L
+#endif
+#ifdef SYS_read
+#define SGNR_read SYS_read
+#else
+#define SGNR_read -1L
+#endif
+#ifdef SYS_readlink
+#define SGNR_readlink SYS_readlink
+#else
+#define SGNR_readlink -1L
+#endif
+#ifdef SYS_readlinkat
+#define SGNR_readlinkat SYS_readlinkat
+#else
+#define SGNR_readlinkat -1L
+#endif
+#ifdef SYS_readv
+#define SGNR_readv SYS_readv
+#else
+#define SGNR_readv -1L
+#endif
+#ifdef SYS_recvfrom
+#define SGNR_recvfrom SYS_recvfrom
+#else
+#define SGNR_recvfrom -1L
+#endif
+#ifdef SYS_recvmmsg
+#define SGNR_recvmmsg SYS_recvmmsg
+#else
+#define SGNR_recvmmsg -1L
+#endif
+#ifdef SYS_recvmsg
+#define SGNR_recvmsg SYS_recvmsg
+#else
+#define SGNR_recvmsg -1L
+#endif
+#ifdef SYS_rename
+#define SGNR_rename SYS_rename
+#else
+#define SGNR_rename -1L
+#endif
+#ifdef SYS_renameat
+#define SGNR_renameat SYS_renameat
+#else
+#define SGNR_renameat -1L
+#endif
+#ifdef SYS_renameat2
+#define SGNR_renameat2 SYS_renameat2
+#else
+#define SGNR_renameat2 -1L
+#endif
+#ifdef SYS_rmdir
+#define SGNR_rmdir SYS_rmdir
+#else
+#define SGNR_rmdir -1L
+#endif
+#ifdef SYS_select
+#define SGNR_select SYS_select
+#else
+#define SGNR_select -1L
+#endif
+#ifdef SYS_sendmmsg
+#define SGNR_sendmmsg SYS_sendmmsg
+#else
+#define SGNR_sendmmsg -1L
+#endif
+#ifdef SYS_sendmsg
+#define SGNR_sendmsg SYS_sendmsg
+#else
+#define SGNR_sendmsg -1L
+#endif
+#ifdef SYS_sendto
+#define SGNR_sendto SYS_sendto
+#else
+#define SGNR_sendto -1L
+#endif
+#ifdef SYS_stat
+#define SGNR_stat SYS_stat
+#else
+#define SGNR_stat -1L
+#endif
+#ifdef SYS_statx
+#define SGNR_statx SYS_statx
+#else
+#define SGNR_statx -1L
+#endif
+#ifdef SYS_symlink
+#define SGNR_symlink SYS_symlink
+#else
+#define SGNR_symlink -1L
+#endif
+#ifdef SYS_truncate
+#define SGNR_truncate SYS_truncate
+#else
+#define SGNR_truncate -1L
+#endif
+#ifdef SYS_unlink
+#define SGNR_unlink SYS_unlink
+#else
+#define SGNR_unlink -1L
+#endif
+#ifdef SYS_unlinkat
+#define SGNR_unlinkat SYS_unlinkat
+#else
+#define SGNR_unlinkat -1L
+#endif
+#ifdef SYS_wait4
+#define SGNR_wait4 SYS_wait4
+#else
+#define SGNR_wait4 -1L
+#endif
+#ifdef SYS_waitid
+#define SGNR_waitid SYS_waitid
+#else
+#define SGNR_waitid -1L
+#endif
+#ifdef SYS_write
+#define SGNR_write SYS_write
+#else
+#define SGNR_write -1L
+#endif
+#ifdef SYS_writev
+#define SGNR_writev SYS_writev
+#else
+#define SGNR_writev -1L
+#endif
+
+// The syscall guard (src/sysguard) for the hand-written wrappers: pins the
+// user memory the call's description says the kernel touches, for the
+// duration of the wrapper. smash's own calls (return address inside
+// libsmash) are never guarded. errno is preserved.
+namespace {
+template <class T>
+inline uint64_t sgU(T* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
+template <class T, class = std::enable_if_t<std::is_integral_v<T> || std::is_enum_v<T>>>
+inline uint64_t sgU(T v) { return static_cast<uint64_t>(v); }
+template <class... T>
+inline void sgGuard(smash::sysguard::Guard& g, long nr, const void* ra, T... v) {
+    if (!smash::g_smash_vm_region || smash::sysguard::fromSmash(ra)) return;
+    static_assert(sizeof...(T) <= 6, "at most six syscall arguments");
+    uint64_t a[8] = {sgU(v)...};
+    const int saved = errno;
+    g.enter(nr, a);
+    errno = saved;
+}
+}  // namespace
+#define SG_GUARD(nr, ...) \
+    smash::sysguard::Guard sg_guard_; \
+    sgGuard(sg_guard_, (nr), __builtin_return_address(0), ##__VA_ARGS__)
+
 extern "C" {
 
 SMASH_VISIBLE ssize_t read(int fd, void* buf, size_t count) {
+    SG_GUARD(SGNR_read, fd, buf, count);
     using fn_t = ssize_t(*)(int, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, read);
     if (!real_read) return syscall(SYS_read, fd, buf, count);
@@ -120,6 +468,7 @@ SMASH_VISIBLE ssize_t read(int fd, void* buf, size_t count) {
 }
 
 SMASH_VISIBLE ssize_t write(int fd, const void* buf, size_t count) {
+    SG_GUARD(SGNR_write, fd, buf, count);
     using fn_t = ssize_t(*)(int, const void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, write);
     if (!real_write) return syscall(SYS_write, fd, buf, count);
@@ -130,6 +479,7 @@ SMASH_VISIBLE ssize_t write(int fd, const void* buf, size_t count) {
 }
 
 SMASH_VISIBLE ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+    SG_GUARD(SGNR_pread64, fd, buf, count, offset);
     using fn_t = ssize_t(*)(int, void*, size_t, off_t);
     SMASH_LAZY_RESOLVE(fn_t, pread);
     if (!real_pread) return syscall(SYS_pread64, fd, buf, count, offset);
@@ -139,6 +489,7 @@ SMASH_VISIBLE ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
 }
 
 SMASH_VISIBLE ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    SG_GUARD(SGNR_pwrite64, fd, buf, count, offset);
     using fn_t = ssize_t(*)(int, const void*, size_t, off_t);
     SMASH_LAZY_RESOLVE(fn_t, pwrite);
     if (!real_pwrite) return syscall(SYS_pwrite64, fd, buf, count, offset);
@@ -148,6 +499,7 @@ SMASH_VISIBLE ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset
 }
 
 SMASH_VISIBLE ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
+    SG_GUARD(SGNR_readv, fd, iov, iovcnt);
     using fn_t = ssize_t(*)(int, const struct iovec*, int);
     SMASH_LAZY_RESOLVE(fn_t, readv);
     if (!real_readv) return syscall(SYS_readv, fd, iov, iovcnt);
@@ -157,6 +509,7 @@ SMASH_VISIBLE ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
 }
 
 SMASH_VISIBLE ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+    SG_GUARD(SGNR_writev, fd, iov, iovcnt);
     using fn_t = ssize_t(*)(int, const struct iovec*, int);
     SMASH_LAZY_RESOLVE(fn_t, writev);
     if (!real_writev) return syscall(SYS_writev, fd, iov, iovcnt);
@@ -166,6 +519,7 @@ SMASH_VISIBLE ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
 }
 
 SMASH_VISIBLE ssize_t recv(int s, void* buf, size_t len, int flags) {
+    SG_GUARD(SGNR_recvfrom, s, buf, len, flags, 0, 0);
     using fn_t = ssize_t(*)(int, void*, size_t, int);
     SMASH_LAZY_RESOLVE(fn_t, recv);
     if (!real_recv) return syscall(SYS_recvfrom, s, buf, len, flags, nullptr, nullptr);
@@ -175,6 +529,7 @@ SMASH_VISIBLE ssize_t recv(int s, void* buf, size_t len, int flags) {
 }
 
 SMASH_VISIBLE ssize_t send(int s, const void* buf, size_t len, int flags) {
+    SG_GUARD(SGNR_sendto, s, buf, len, flags, 0, 0);
     using fn_t = ssize_t(*)(int, const void*, size_t, int);
     SMASH_LAZY_RESOLVE(fn_t, send);
     if (!real_send) return syscall(SYS_sendto, s, buf, len, flags, nullptr, 0);
@@ -185,9 +540,12 @@ SMASH_VISIBLE ssize_t send(int s, const void* buf, size_t len, int flags) {
 
 SMASH_VISIBLE ssize_t recvfrom(int s, void* buf, size_t len, int flags,
                  struct sockaddr* from, socklen_t* fromlen) {
+    SG_GUARD(SGNR_recvfrom, s, buf, len, flags, from, fromlen);
     using fn_t = ssize_t(*)(int, void*, size_t, int, struct sockaddr*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, recvfrom);
     if (!real_recvfrom) return syscall(SYS_recvfrom, s, buf, len, flags, from, fromlen);
+    smash::waitpin::KernelGuard kpin;  // source address: written after the datagram is consumed
+    smash::waitpin::pinRecvFrom(kpin, from, fromlen);
     return smash::vm::retryWith1Buf(
         [&] { return real_recvfrom(s, buf, len, flags, from, fromlen); },
         buf, len);
@@ -195,6 +553,7 @@ SMASH_VISIBLE ssize_t recvfrom(int s, void* buf, size_t len, int flags,
 
 SMASH_VISIBLE ssize_t sendto(int s, const void* buf, size_t len, int flags,
                const struct sockaddr* to, socklen_t tolen) {
+    SG_GUARD(SGNR_sendto, s, buf, len, flags, to, tolen);
     using fn_t = ssize_t(*)(int, const void*, size_t, int, const struct sockaddr*, socklen_t);
     SMASH_LAZY_RESOLVE(fn_t, sendto);
     if (!real_sendto) return syscall(SYS_sendto, s, buf, len, flags, to, tolen);
@@ -204,10 +563,16 @@ SMASH_VISIBLE ssize_t sendto(int s, const void* buf, size_t len, int flags,
 }
 
 SMASH_VISIBLE ssize_t recvmsg(int s, struct msghdr* msg, int flags) {
+    SG_GUARD(SGNR_recvmsg, s, msg, flags);
     using fn_t = ssize_t(*)(int, struct msghdr*, int);
     SMASH_LAZY_RESOLVE(fn_t, recvmsg);
     if (!real_recvmsg) return syscall(SYS_recvmsg, s, msg, flags);
     auto* vm = smash::g_smash_vm_region;
+    // msg_control / msg_name / the msghdr are written after the data and its
+    // descriptors are consumed: a fault there loses both (wait_pin.h).
+    smash::waitpin::KernelGuard kpin;
+    smash::waitpin::KernelGuardIo kio;
+    smash::waitpin::pinRecvMsg(kpin, kio, msg);
     bool in_heap = msg && iovecInHeap(msg->msg_iov, static_cast<int>(msg->msg_iovlen), vm);
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return real_recvmsg(s, msg, flags); },
@@ -216,6 +581,7 @@ SMASH_VISIBLE ssize_t recvmsg(int s, struct msghdr* msg, int flags) {
 }
 
 SMASH_VISIBLE ssize_t sendmsg(int s, const struct msghdr* msg, int flags) {
+    SG_GUARD(SGNR_sendmsg, s, msg, flags);
     using fn_t = ssize_t(*)(int, const struct msghdr*, int);
     SMASH_LAZY_RESOLVE(fn_t, sendmsg);
     if (!real_sendmsg) return syscall(SYS_sendmsg, s, msg, flags);
@@ -231,6 +597,7 @@ SMASH_VISIBLE ssize_t sendmsg(int s, const struct msghdr* msg, int flags) {
 // main loop. The kernel writes revents back into the array, so if those pages
 // are PROT_NONE or PROT_READ, the kernel returns EFAULT.
 SMASH_VISIBLE int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
+    SG_GUARD(SGNR_poll, fds, nfds, timeout);
     using fn_t = int(*)(struct pollfd*, nfds_t, int);
     SMASH_LAZY_RESOLVE(fn_t, poll);
     if (!real_poll) {
@@ -258,6 +625,7 @@ SMASH_VISIBLE int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
 
 SMASH_VISIBLE int ppoll(struct pollfd* fds, nfds_t nfds,
                         const struct timespec* tmo_p, const sigset_t* sigmask) {
+    SG_GUARD(SGNR_ppoll, fds, nfds, tmo_p, sigmask, 8);
     using fn_t = int(*)(struct pollfd*, nfds_t, const struct timespec*, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, ppoll);
     if (!real_ppoll) return syscall(SYS_ppoll, fds, nfds, tmo_p, sigmask);
@@ -276,6 +644,7 @@ SMASH_VISIBLE int ppoll(struct pollfd* fds, nfds_t nfds,
 // fd_set is typically stack-allocated but may be heap-allocated for large sets.
 SMASH_VISIBLE int select(int nfds, fd_set* readfds, fd_set* writefds,
                          fd_set* exceptfds, struct timeval* timeout) {
+    SG_GUARD(SGNR_select, nfds, readfds, writefds, exceptfds, timeout);
     using fn_t = int(*)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
     SMASH_LAZY_RESOLVE(fn_t, select);
     if (!real_select) {
@@ -311,6 +680,7 @@ SMASH_VISIBLE int select(int nfds, fd_set* readfds, fd_set* writefds,
 SMASH_VISIBLE int pselect(int nfds, fd_set* readfds, fd_set* writefds,
                           fd_set* exceptfds, const struct timespec* timeout,
                           const sigset_t* sigmask) {
+    SG_GUARD(-1L, nfds, readfds, writefds, exceptfds, timeout, sigmask);
     using fn_t = int(*)(int, fd_set*, fd_set*, fd_set*, const struct timespec*, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, pselect);
     if (!real_pselect) return syscall(SYS_pselect6, nfds, readfds, writefds, exceptfds, timeout, sigmask);
@@ -332,6 +702,7 @@ SMASH_VISIBLE int pselect(int nfds, fd_set* readfds, fd_set* writefds,
 // ── accept/accept4 ──────────────────────────────────────────────────────────
 // The kernel writes the peer address into a heap-allocated sockaddr buffer.
 SMASH_VISIBLE int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+    SG_GUARD(SGNR_accept, sockfd, addr, addrlen);
     using fn_t = int(*)(int, struct sockaddr*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, accept);
     if (!real_accept) return syscall(SYS_accept, sockfd, addr, addrlen);
@@ -345,6 +716,7 @@ SMASH_VISIBLE int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) 
 }
 
 SMASH_VISIBLE int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
+    SG_GUARD(SGNR_accept4, sockfd, addr, addrlen, flags);
     using fn_t = int(*)(int, struct sockaddr*, socklen_t*, int);
     SMASH_LAZY_RESOLVE(fn_t, accept4);
     if (!real_accept4) return syscall(SYS_accept4, sockfd, addr, addrlen, flags);
@@ -361,6 +733,7 @@ SMASH_VISIBLE int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen,
 // Batch message I/O. Each mmsghdr contains a msghdr with iovecs.
 SMASH_VISIBLE int recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen,
                            int flags, struct timespec* timeout) {
+    SG_GUARD(SGNR_recvmmsg, sockfd, msgvec, vlen, flags, timeout);
     using fn_t = int(*)(int, struct mmsghdr*, unsigned int, int, struct timespec*);
     SMASH_LAZY_RESOLVE(fn_t, recvmmsg);
     if (!real_recvmmsg) return syscall(SYS_recvmmsg, sockfd, msgvec, vlen, flags, timeout);
@@ -379,6 +752,7 @@ SMASH_VISIBLE int recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen
 
 SMASH_VISIBLE int sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen,
                            int flags) {
+    SG_GUARD(SGNR_sendmmsg, sockfd, msgvec, vlen, flags);
     using fn_t = int(*)(int, struct mmsghdr*, unsigned int, int);
     SMASH_LAZY_RESOLVE(fn_t, sendmmsg);
     if (!real_sendmmsg) return syscall(SYS_sendmmsg, sockfd, msgvec, vlen, flags);
@@ -400,6 +774,7 @@ SMASH_VISIBLE int sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen
 // write into a sockaddr buffer. All can EFAULT on protected pages.
 SMASH_VISIBLE int getsockopt(int sockfd, int level, int optname,
                              void* optval, socklen_t* optlen) {
+    SG_GUARD(SGNR_getsockopt, sockfd, level, optname, optval, optlen);
     using fn_t = int(*)(int, int, int, void*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, getsockopt);
     if (!real_getsockopt) return syscall(SYS_getsockopt, sockfd, level, optname, optval, optlen);
@@ -413,6 +788,7 @@ SMASH_VISIBLE int getsockopt(int sockfd, int level, int optname,
 }
 
 SMASH_VISIBLE int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+    SG_GUARD(SGNR_getsockname, sockfd, addr, addrlen);
     using fn_t = int(*)(int, struct sockaddr*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, getsockname);
     if (!real_getsockname) return syscall(SYS_getsockname, sockfd, addr, addrlen);
@@ -426,6 +802,7 @@ SMASH_VISIBLE int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addr
 }
 
 SMASH_VISIBLE int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+    SG_GUARD(SGNR_getpeername, sockfd, addr, addrlen);
     using fn_t = int(*)(int, struct sockaddr*, socklen_t*);
     SMASH_LAZY_RESOLVE(fn_t, getpeername);
     if (!real_getpeername) return syscall(SYS_getpeername, sockfd, addr, addrlen);
@@ -450,6 +827,7 @@ SMASH_VISIBLE int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addr
 // is a one-line shell over retryWith1Buf with the appropriate struct size.
 
 SMASH_VISIBLE int fstat(int fd, struct stat* st) {
+    SG_GUARD(SGNR_fstat, fd, st);
     using fn_t = int(*)(int, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, fstat);
     if (!real_fstat) return syscall(SYS_fstat, fd, st);
@@ -463,6 +841,7 @@ SMASH_VISIBLE int fstat(int fd, struct stat* st) {
 // glibc's declaration in <sys/stat.h>; struct stat64 has the same layout
 // as struct stat on x86_64 modern glibc.
 SMASH_VISIBLE int fstat64(int fd, struct stat64* st) {
+    SG_GUARD(SGNR_fstat, fd, st);
     using fn_t = int(*)(int, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, fstat64);
     if (!real_fstat64) return syscall(SYS_fstat, fd, st);
@@ -475,6 +854,7 @@ SMASH_VISIBLE int fstat64(int fd, struct stat64* st) {
 // inline `fstat` calls into. Modern glibc still exports a deprecated stub
 // for ABI compatibility.
 SMASH_VISIBLE int __fxstat(int ver, int fd, struct stat* st) {
+    SG_GUARD(SGNR_fstat, fd, st);
     using fn_t = int(*)(int, int, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, __fxstat);
     if (!real___fxstat) return syscall(SYS_fstat, fd, st);
@@ -484,6 +864,7 @@ SMASH_VISIBLE int __fxstat(int ver, int fd, struct stat* st) {
 }
 
 SMASH_VISIBLE int __fxstat64(int ver, int fd, struct stat64* st) {
+    SG_GUARD(SGNR_fstat, fd, st);
     using fn_t = int(*)(int, int, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, __fxstat64);
     if (!real___fxstat64) return syscall(SYS_fstat, fd, st);
@@ -493,6 +874,7 @@ SMASH_VISIBLE int __fxstat64(int ver, int fd, struct stat64* st) {
 }
 
 SMASH_VISIBLE int fstatfs(int fd, struct statfs* st) {
+    SG_GUARD(SGNR_fstatfs, fd, st);
     using fn_t = int(*)(int, struct statfs*);
     SMASH_LAZY_RESOLVE(fn_t, fstatfs);
     if (!real_fstatfs) return syscall(SYS_fstatfs, fd, st);
@@ -510,6 +892,7 @@ SMASH_VISIBLE int fstatfs(int fd, struct statfs* st) {
 // Fall back via SYS_newfstatat (works on every modern arch including
 // arm64/riscv where SYS_stat doesn't exist).
 SMASH_VISIBLE int stat(const char* path, struct stat* st) {
+    SG_GUARD(SGNR_stat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, stat);
@@ -520,6 +903,7 @@ SMASH_VISIBLE int stat(const char* path, struct stat* st) {
 }
 
 SMASH_VISIBLE int lstat(const char* path, struct stat* st) {
+    SG_GUARD(SGNR_lstat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, lstat);
@@ -530,6 +914,7 @@ SMASH_VISIBLE int lstat(const char* path, struct stat* st) {
 }
 
 SMASH_VISIBLE int fstatat(int dirfd, const char* path, struct stat* st, int flags) {
+    SG_GUARD(SGNR_newfstatat, dirfd, path, st, flags);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat*, int);
     SMASH_LAZY_RESOLVE(fn_t, fstatat);
@@ -540,6 +925,7 @@ SMASH_VISIBLE int fstatat(int dirfd, const char* path, struct stat* st, int flag
 }
 
 SMASH_VISIBLE int stat64(const char* path, struct stat64* st) {
+    SG_GUARD(SGNR_stat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, stat64);
@@ -550,6 +936,7 @@ SMASH_VISIBLE int stat64(const char* path, struct stat64* st) {
 }
 
 SMASH_VISIBLE int lstat64(const char* path, struct stat64* st) {
+    SG_GUARD(SGNR_lstat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, lstat64);
@@ -560,6 +947,7 @@ SMASH_VISIBLE int lstat64(const char* path, struct stat64* st) {
 }
 
 SMASH_VISIBLE int fstatat64(int dirfd, const char* path, struct stat64* st, int flags) {
+    SG_GUARD(SGNR_newfstatat, dirfd, path, st, flags);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat64*, int);
     SMASH_LAZY_RESOLVE(fn_t, fstatat64);
@@ -572,6 +960,7 @@ SMASH_VISIBLE int fstatat64(int dirfd, const char* path, struct stat64* st, int 
 // __xstat / __lxstat / __fxstatat (and _64 variants): glibc < 2.33 internal
 // symbols that the old stat / lstat / fstatat inlines forwarded to.
 SMASH_VISIBLE int __xstat(int ver, const char* path, struct stat* st) {
+    SG_GUARD(SGNR_stat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, __xstat);
@@ -582,6 +971,7 @@ SMASH_VISIBLE int __xstat(int ver, const char* path, struct stat* st) {
 }
 
 SMASH_VISIBLE int __lxstat(int ver, const char* path, struct stat* st) {
+    SG_GUARD(SGNR_lstat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, __lxstat);
@@ -592,6 +982,7 @@ SMASH_VISIBLE int __lxstat(int ver, const char* path, struct stat* st) {
 }
 
 SMASH_VISIBLE int __fxstatat(int ver, int dirfd, const char* path, struct stat* st, int flags) {
+    SG_GUARD(SGNR_newfstatat, dirfd, path, st, flags);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, int, const char*, struct stat*, int);
     SMASH_LAZY_RESOLVE(fn_t, __fxstatat);
@@ -602,6 +993,7 @@ SMASH_VISIBLE int __fxstatat(int ver, int dirfd, const char* path, struct stat* 
 }
 
 SMASH_VISIBLE int __xstat64(int ver, const char* path, struct stat64* st) {
+    SG_GUARD(SGNR_stat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, __xstat64);
@@ -612,6 +1004,7 @@ SMASH_VISIBLE int __xstat64(int ver, const char* path, struct stat64* st) {
 }
 
 SMASH_VISIBLE int __lxstat64(int ver, const char* path, struct stat64* st) {
+    SG_GUARD(SGNR_lstat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, __lxstat64);
@@ -622,6 +1015,7 @@ SMASH_VISIBLE int __lxstat64(int ver, const char* path, struct stat64* st) {
 }
 
 SMASH_VISIBLE int __fxstatat64(int ver, int dirfd, const char* path, struct stat64* st, int flags) {
+    SG_GUARD(SGNR_newfstatat, dirfd, path, st, flags);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, int, const char*, struct stat64*, int);
     SMASH_LAZY_RESOLVE(fn_t, __fxstatat64);
@@ -635,6 +1029,7 @@ SMASH_VISIBLE int __fxstatat64(int ver, int dirfd, const char* path, struct stat
 // no GLIBC_2.33 aliasing dance needed.
 SMASH_VISIBLE int statx(int dirfd, const char* path, int flags,
                          unsigned int mask, struct statx* buf) {
+    SG_GUARD(SGNR_statx, dirfd, path, flags, mask, buf);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = int(*)(int, const char*, int, unsigned int, struct statx*);
     SMASH_LAZY_RESOLVE(fn_t, statx);
@@ -653,6 +1048,7 @@ SMASH_VISIBLE int statx(int dirfd, const char* path, int flags,
 //   user buffer.
 
 SMASH_VISIBLE ssize_t getdents64(int fd, void* dirp, size_t count) {
+    SG_GUARD(SGNR_getdents64, fd, dirp, count);
     using fn_t = ssize_t(*)(int, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, getdents64);
     if (!real_getdents64) return syscall(SYS_getdents64, fd, dirp, count);
@@ -662,6 +1058,7 @@ SMASH_VISIBLE ssize_t getdents64(int fd, void* dirp, size_t count) {
 }
 
 SMASH_VISIBLE ssize_t readlink(const char* path, char* buf, size_t bufsize) {
+    SG_GUARD(SGNR_readlink, path, buf, bufsize);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, readlink);
@@ -673,6 +1070,7 @@ SMASH_VISIBLE ssize_t readlink(const char* path, char* buf, size_t bufsize) {
 
 SMASH_VISIBLE ssize_t readlinkat(int dirfd, const char* path,
                                   char* buf, size_t bufsize) {
+    SG_GUARD(SGNR_readlinkat, dirfd, path, buf, bufsize);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(int, const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, readlinkat);
@@ -689,6 +1087,7 @@ SMASH_VISIBLE ssize_t readlinkat(int dirfd, const char* path,
 // EFAULT exactly like read/writev.
 
 SMASH_VISIBLE ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+    SG_GUARD(SGNR_preadv, fd, iov, iovcnt, offset);
     using fn_t = ssize_t(*)(int, const struct iovec*, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, preadv);
     if (!real_preadv) return syscall(SYS_preadv, fd, iov, iovcnt, offset);
@@ -698,6 +1097,7 @@ SMASH_VISIBLE ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t 
 }
 
 SMASH_VISIBLE ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+    SG_GUARD(SGNR_pwritev, fd, iov, iovcnt, offset);
     using fn_t = ssize_t(*)(int, const struct iovec*, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, pwritev);
     if (!real_pwritev) return syscall(SYS_pwritev, fd, iov, iovcnt, offset);
@@ -708,6 +1108,7 @@ SMASH_VISIBLE ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t
 
 SMASH_VISIBLE ssize_t preadv2(int fd, const struct iovec* iov, int iovcnt,
                                off_t offset, int flags) {
+    SG_GUARD(SGNR_preadv2, fd, iov, iovcnt, offset, flags);
     using fn_t = ssize_t(*)(int, const struct iovec*, int, off_t, int);
     SMASH_LAZY_RESOLVE(fn_t, preadv2);
     if (!real_preadv2) return syscall(SYS_preadv2, fd, iov, iovcnt, offset, flags);
@@ -718,6 +1119,7 @@ SMASH_VISIBLE ssize_t preadv2(int fd, const struct iovec* iov, int iovcnt,
 
 SMASH_VISIBLE ssize_t pwritev2(int fd, const struct iovec* iov, int iovcnt,
                                 off_t offset, int flags) {
+    SG_GUARD(SGNR_pwritev2, fd, iov, iovcnt, offset, flags);
     using fn_t = ssize_t(*)(int, const struct iovec*, int, off_t, int);
     SMASH_LAZY_RESOLVE(fn_t, pwritev2);
     if (!real_pwritev2) return syscall(SYS_pwritev2, fd, iov, iovcnt, offset, flags);
@@ -732,6 +1134,7 @@ SMASH_VISIBLE ssize_t pwritev2(int fd, const struct iovec* iov, int iovcnt,
 // for long-lived accumulating perf counters.
 
 SMASH_VISIBLE int waitid(idtype_t idtype, id_t id, siginfo_t* info, int options) {
+    SG_GUARD(SGNR_waitid, idtype, id, info, options, 0);
     using fn_t = int(*)(idtype_t, id_t, siginfo_t*, int);
     SMASH_LAZY_RESOLVE(fn_t, waitid);
     if (!real_waitid) return syscall(SYS_waitid, idtype, id, info, options, nullptr);
@@ -741,6 +1144,7 @@ SMASH_VISIBLE int waitid(idtype_t idtype, id_t id, siginfo_t* info, int options)
 }
 
 SMASH_VISIBLE pid_t wait4(pid_t pid, int* wstatus, int options, struct rusage* rusage) {
+    SG_GUARD(SGNR_wait4, pid, wstatus, options, rusage);
     using fn_t = pid_t(*)(pid_t, int*, int, struct rusage*);
     SMASH_LAZY_RESOLVE(fn_t, wait4);
     if (!real_wait4) return syscall(SYS_wait4, pid, wstatus, options, rusage);
@@ -789,6 +1193,7 @@ SMASH_VISIBLE int fstatvfs(int fd, struct statvfs* st) {
 // Used by SELinux/AppArmor labels, cap_net_raw, mac sandbox metadata, etc.
 SMASH_VISIBLE ssize_t getxattr(const char* path, const char* name,
                                 void* value, size_t size) {
+    SG_GUARD(SGNR_getxattr, path, name, value, size);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(const char*, const char*, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, getxattr);
@@ -800,6 +1205,7 @@ SMASH_VISIBLE ssize_t getxattr(const char* path, const char* name,
 
 SMASH_VISIBLE ssize_t lgetxattr(const char* path, const char* name,
                                  void* value, size_t size) {
+    SG_GUARD(SGNR_lgetxattr, path, name, value, size);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(const char*, const char*, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, lgetxattr);
@@ -811,6 +1217,7 @@ SMASH_VISIBLE ssize_t lgetxattr(const char* path, const char* name,
 
 SMASH_VISIBLE ssize_t fgetxattr(int fd, const char* name,
                                  void* value, size_t size) {
+    SG_GUARD(SGNR_fgetxattr, fd, name, value, size);
     using fn_t = ssize_t(*)(int, const char*, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, fgetxattr);
     if (!real_fgetxattr) return syscall(SYS_fgetxattr, fd, name, value, size);
@@ -820,6 +1227,7 @@ SMASH_VISIBLE ssize_t fgetxattr(int fd, const char* name,
 }
 
 SMASH_VISIBLE ssize_t listxattr(const char* path, char* list, size_t size) {
+    SG_GUARD(SGNR_listxattr, path, list, size);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, listxattr);
@@ -830,6 +1238,7 @@ SMASH_VISIBLE ssize_t listxattr(const char* path, char* list, size_t size) {
 }
 
 SMASH_VISIBLE ssize_t llistxattr(const char* path, char* list, size_t size) {
+    SG_GUARD(SGNR_llistxattr, path, list, size);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, llistxattr);
@@ -840,6 +1249,7 @@ SMASH_VISIBLE ssize_t llistxattr(const char* path, char* list, size_t size) {
 }
 
 SMASH_VISIBLE ssize_t flistxattr(int fd, char* list, size_t size) {
+    SG_GUARD(SGNR_flistxattr, fd, list, size);
     using fn_t = ssize_t(*)(int, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, flistxattr);
     if (!real_flistxattr) return syscall(SYS_flistxattr, fd, list, size);
@@ -852,6 +1262,7 @@ SMASH_VISIBLE ssize_t flistxattr(int fd, char* list, size_t size) {
 // getrusage writes struct rusage; prlimit64 writes (and optionally reads)
 // struct rlimit. Both can be heap-allocated when callers persist them.
 SMASH_VISIBLE int getrusage(int who, struct rusage* usage) {
+    SG_GUARD(SGNR_getrusage, who, usage);
     using fn_t = int(*)(int, struct rusage*);
     SMASH_LAZY_RESOLVE(fn_t, getrusage);
     if (!real_getrusage) return syscall(SYS_getrusage, who, usage);
@@ -865,6 +1276,7 @@ SMASH_VISIBLE int getrusage(int who, struct rusage* usage) {
 SMASH_VISIBLE int prlimit64(pid_t pid, enum __rlimit_resource resource,
                              const struct rlimit64* new_limit,
                              struct rlimit64* old_limit) {
+    SG_GUARD(SGNR_prlimit64, pid, resource, new_limit, old_limit);
     using fn_t = int(*)(pid_t, enum __rlimit_resource,
                          const struct rlimit64*, struct rlimit64*);
     SMASH_LAZY_RESOLVE(fn_t, prlimit64);
@@ -886,6 +1298,7 @@ SMASH_VISIBLE int prlimit64(pid_t pid, enum __rlimit_resource resource,
 // The kernel fills a userspace buffer with random bytes. NSS/OpenSSL/Firefox
 // use this for cryptographic initialization.
 SMASH_VISIBLE ssize_t getrandom(void* buf, size_t buflen, unsigned int flags) {
+    SG_GUARD(SGNR_getrandom, buf, buflen, flags);
     using fn_t = ssize_t(*)(void*, size_t, unsigned int);
     SMASH_LAZY_RESOLVE(fn_t, getrandom);
     if (!real_getrandom) return syscall(SYS_getrandom, buf, buflen, flags);
@@ -899,6 +1312,7 @@ SMASH_VISIBLE ssize_t getrandom(void* buf, size_t buflen, unsigned int flags) {
 // Uses the standard EFAULT-retry pattern like other syscall wrappers.
 
 SMASH_VISIBLE char* getcwd(char* buf, size_t size) {
+    SG_GUARD(SGNR_getcwd, buf, size);
     using fn_t = char*(*)(char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, getcwd);
 
@@ -1084,6 +1498,7 @@ SMASH_VISIBLE int fflush(FILE* stream) {
 // NOTE: Some apps (libevent) may mmap their own buffers, so we warm
 // unconditionally if events is non-null to avoid EFAULT from kernel.
 SMASH_VISIBLE int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout) {
+    SG_GUARD(SGNR_epoll_wait, epfd, events, maxevents, timeout);
     using fn_t = int(*)(int, struct epoll_event*, int, int);
     SMASH_LAZY_RESOLVE(fn_t, epoll_wait);
     if (!real_epoll_wait) {
@@ -1105,6 +1520,7 @@ SMASH_VISIBLE int epoll_wait(int epfd, struct epoll_event* events, int maxevents
 }
 
 SMASH_VISIBLE int epoll_pwait(int epfd, struct epoll_event* events, int maxevents, int timeout, const sigset_t* sigmask) {
+    SG_GUARD(SGNR_epoll_pwait, epfd, events, maxevents, timeout, sigmask, 8);
     using fn_t = int(*)(int, struct epoll_event*, int, int, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, epoll_pwait);
     if (!real_epoll_pwait) return syscall(SYS_epoll_pwait, epfd, events, maxevents, timeout, sigmask);
@@ -1120,14 +1536,7 @@ SMASH_VISIBLE int epoll_pwait(int epfd, struct epoll_event* events, int maxevent
 // Versioned symbol aliases for epoll_wait/epoll_pwait
 // libevent requests epoll_wait@GLIBC_2.3.2, glibc uses 2.2.5 internally
 // We export both versions pointing to the same implementation
-SMASH_VISIBLE int epoll_wait_232(int epfd, struct epoll_event* events, int maxevents, int timeout) {
-    // Forward to the main implementation
-    return epoll_wait(epfd, events, maxevents, timeout);
-}
 
-SMASH_VISIBLE int epoll_pwait_232(int epfd, struct epoll_event* events, int maxevents, int timeout, const sigset_t* sigmask) {
-    return epoll_pwait(epfd, events, maxevents, timeout, sigmask);
-}
 
 // ── fstat versioned aliases (GLIBC_2.33) ────────────────────────────────────
 // glibc 2.34 re-versioned fstat/fstat64 from GLIBC_2.2.5 to GLIBC_2.33 to
@@ -1135,61 +1544,11 @@ SMASH_VISIBLE int epoll_pwait_232(int epfd, struct epoll_event* events, int maxe
 // fstat@GLIBC_2.33 specifically; without these aliases the dynamic linker
 // won't match our LD_PRELOAD'd fstat (which lives at GLIBC_2.2.5) and
 // goes to glibc directly.
-SMASH_VISIBLE int fstat_233(int fd, struct stat* st) {
-    return fstat(fd, st);
-}
-SMASH_VISIBLE int fstat64_233(int fd, struct stat64* st) {
-    return fstat64(fd, st);
-}
-SMASH_VISIBLE int stat_233(const char* path, struct stat* st) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return stat(path, st);
-}
-SMASH_VISIBLE int stat64_233(const char* path, struct stat64* st) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return stat64(path, st);
-}
-SMASH_VISIBLE int lstat_233(const char* path, struct stat* st) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return lstat(path, st);
-}
-SMASH_VISIBLE int lstat64_233(const char* path, struct stat64* st) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return lstat64(path, st);
-}
-SMASH_VISIBLE int fstatat_233(int dirfd, const char* path, struct stat* st, int flags) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return fstatat(dirfd, path, st, flags);
-}
-SMASH_VISIBLE int fstatat64_233(int dirfd, const char* path, struct stat64* st, int flags) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return fstatat64(dirfd, path, st, flags);
-}
 // statx was introduced in glibc 2.28 — binaries reference statx@GLIBC_2.28.
-SMASH_VISIBLE int statx_228(int dirfd, const char* path, int flags,
-                             unsigned int mask, struct statx* buf) {
-    smash::vm::warmString(path, smash::g_smash_vm_region);
-    return statx(dirfd, path, flags, mask, buf);
-}
 // getdents64 userspace function added in glibc 2.30 — binaries built
 // against glibc 2.30+ reference getdents64@GLIBC_2.30.
-SMASH_VISIBLE ssize_t getdents64_230(int fd, void* dirp, size_t count) {
-    return getdents64(fd, dirp, count);
-}
 // preadv / pwritev introduced in glibc 2.10.
-SMASH_VISIBLE ssize_t preadv_210(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
-    return preadv(fd, iov, iovcnt, offset);
-}
-SMASH_VISIBLE ssize_t pwritev_210(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
-    return pwritev(fd, iov, iovcnt, offset);
-}
 // preadv2 / pwritev2 introduced in glibc 2.26.
-SMASH_VISIBLE ssize_t preadv2_226(int fd, const struct iovec* iov, int iovcnt, off_t offset, int flags) {
-    return preadv2(fd, iov, iovcnt, offset, flags);
-}
-SMASH_VISIBLE ssize_t pwritev2_226(int fd, const struct iovec* iov, int iovcnt, off_t offset, int flags) {
-    return pwritev2(fd, iov, iovcnt, offset, flags);
-}
 
 // ── Path-argument syscalls ──────────────────────────────────────────────────
 //
@@ -1203,6 +1562,7 @@ SMASH_VISIBLE ssize_t pwritev2_226(int fd, const struct iovec* iov, int iovcnt, 
 #define SMASH_WARM(path) smash::vm::warmString((path), smash::g_smash_vm_region)
 
 SMASH_VISIBLE int open(const char* path, int flags, ...) {
+    SG_GUARD(SGNR_open, path, flags);
     mode_t mode = 0;
     if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
@@ -1214,6 +1574,7 @@ SMASH_VISIBLE int open(const char* path, int flags, ...) {
     return real_open(path, flags, mode);
 }
 SMASH_VISIBLE int open64(const char* path, int flags, ...) {
+    SG_GUARD(SGNR_open, path, flags);
     mode_t mode = 0;
     if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
@@ -1225,6 +1586,7 @@ SMASH_VISIBLE int open64(const char* path, int flags, ...) {
     return real_open64(path, flags, mode);
 }
 SMASH_VISIBLE int openat(int dirfd, const char* path, int flags, ...) {
+    SG_GUARD(SGNR_openat, dirfd, path, flags);
     mode_t mode = 0;
     if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
@@ -1236,6 +1598,7 @@ SMASH_VISIBLE int openat(int dirfd, const char* path, int flags, ...) {
     return real_openat(dirfd, path, flags, mode);
 }
 SMASH_VISIBLE int openat64(int dirfd, const char* path, int flags, ...) {
+    SG_GUARD(SGNR_openat, dirfd, path, flags);
     mode_t mode = 0;
     if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
@@ -1247,6 +1610,7 @@ SMASH_VISIBLE int openat64(int dirfd, const char* path, int flags, ...) {
     return real_openat64(dirfd, path, flags, mode);
 }
 SMASH_VISIBLE int creat(const char* path, mode_t mode) {
+    SG_GUARD(SGNR_creat, path, mode);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_openat, AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode));
 }
@@ -1257,66 +1621,81 @@ SMASH_VISIBLE int creat(const char* path, mode_t mode) {
 #define SMASH_SYS_RENAMEAT(f1, a, f2, b) syscall(SYS_renameat2, f1, a, f2, b, 0)
 #endif
 SMASH_VISIBLE int rename(const char* from, const char* to) {
+    SG_GUARD(SGNR_rename, from, to);
     SMASH_WARM(from); SMASH_WARM(to);
     return static_cast<int>(SMASH_SYS_RENAMEAT(AT_FDCWD, from, AT_FDCWD, to));
 }
 SMASH_VISIBLE int renameat(int fd1, const char* from, int fd2, const char* to) {
+    SG_GUARD(SGNR_renameat, fd1, from, fd2, to);
     SMASH_WARM(from); SMASH_WARM(to);
     return static_cast<int>(SMASH_SYS_RENAMEAT(fd1, from, fd2, to));
 }
 #ifdef SYS_renameat2
 SMASH_VISIBLE int renameat2(int fd1, const char* from, int fd2, const char* to, unsigned int flags) {
+    SG_GUARD(SGNR_renameat2, fd1, from, fd2, to, flags);
     SMASH_WARM(from); SMASH_WARM(to);
     return static_cast<int>(syscall(SYS_renameat2, fd1, from, fd2, to, flags));
 }
 #endif
 SMASH_VISIBLE int unlink(const char* path) {
+    SG_GUARD(SGNR_unlink, path);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_unlinkat, AT_FDCWD, path, 0));
 }
 SMASH_VISIBLE int unlinkat(int dirfd, const char* path, int flags) {
+    SG_GUARD(SGNR_unlinkat, dirfd, path, flags);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_unlinkat, dirfd, path, flags));
 }
 SMASH_VISIBLE int rmdir(const char* path) {
+    SG_GUARD(SGNR_rmdir, path);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR));
 }
 SMASH_VISIBLE int mkdir(const char* path, mode_t mode) {
+    SG_GUARD(SGNR_mkdir, path, mode);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_mkdirat, AT_FDCWD, path, mode));
 }
 SMASH_VISIBLE int mkdirat(int dirfd, const char* path, mode_t mode) {
+    SG_GUARD(SGNR_mkdirat, dirfd, path, mode);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_mkdirat, dirfd, path, mode));
 }
 SMASH_VISIBLE int access(const char* path, int mode) {
+    SG_GUARD(SGNR_access, path, mode);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_faccessat, AT_FDCWD, path, mode));
 }
 SMASH_VISIBLE int chdir(const char* path) {
+    SG_GUARD(SGNR_chdir, path);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_chdir, path));
 }
 SMASH_VISIBLE int truncate(const char* path, off_t len) {
+    SG_GUARD(SGNR_truncate, path, len);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_truncate, path, len));
 }
 SMASH_VISIBLE int link(const char* from, const char* to) {
+    SG_GUARD(SGNR_link, from, to);
     SMASH_WARM(from); SMASH_WARM(to);
     return static_cast<int>(syscall(SYS_linkat, AT_FDCWD, from, AT_FDCWD, to, 0));
 }
 SMASH_VISIBLE int symlink(const char* target, const char* path) {
+    SG_GUARD(SGNR_symlink, target, path);
     SMASH_WARM(target); SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_symlinkat, target, AT_FDCWD, path));
 }
 SMASH_VISIBLE int chmod(const char* path, mode_t mode) {
+    SG_GUARD(SGNR_chmod, path, mode);
     SMASH_WARM(path);
     return static_cast<int>(syscall(SYS_fchmodat, AT_FDCWD, path, mode));
 }
 // fopen opens through glibc's internal __open, which no wrapper sees: warm
 // the path here (Valkey's DEBUG RELOAD fopen()s its heap-held RDB path).
 SMASH_VISIBLE FILE* fopen(const char* path, const char* mode) {
+    SG_GUARD(-1L, path, mode);
     SMASH_WARM(path);
     using fn_t = FILE*(*)(const char*, const char*);
     SMASH_LAZY_RESOLVE(fn_t, fopen);
@@ -1324,6 +1703,7 @@ SMASH_VISIBLE FILE* fopen(const char* path, const char* mode) {
     return real_fopen(path, mode);
 }
 SMASH_VISIBLE FILE* fopen64(const char* path, const char* mode) {
+    SG_GUARD(-1L, path, mode);
     SMASH_WARM(path);
     using fn_t = FILE*(*)(const char*, const char*);
     SMASH_LAZY_RESOLVE(fn_t, fopen64);
@@ -1331,6 +1711,7 @@ SMASH_VISIBLE FILE* fopen64(const char* path, const char* mode) {
     return real_fopen64(path, mode);
 }
 SMASH_VISIBLE FILE* freopen(const char* path, const char* mode, FILE* f) {
+    SG_GUARD(-1L, path, mode, f);
     SMASH_WARM(path);
     using fn_t = FILE*(*)(const char*, const char*, FILE*);
     SMASH_LAZY_RESOLVE(fn_t, freopen);
@@ -1660,6 +2041,12 @@ SMASH_VISIBLE int ioctl(int fd, unsigned long req, ...) {
         if (vm && r->range.len)
             smash::ext::detachRange(vm, reinterpret_cast<void*>(r->range.start),
                                     static_cast<size_t>(r->range.len), smash::ext::kRestore);
+    }
+    smash::sysguard::Guard sg;
+    if (smash::g_smash_vm_region && !smash::sysguard::fromSmash(__builtin_return_address(0))) {
+        const uint64_t a[8] = {static_cast<uint64_t>(fd), static_cast<uint64_t>(req),
+                               static_cast<uint64_t>(reinterpret_cast<uintptr_t>(arg)), 0, 0, 0};
+        sg.enter(SYS_ioctl, a);
     }
     return static_cast<int>(syscall(SYS_ioctl, fd, req, arg));
 }
@@ -2007,16 +2394,24 @@ SMASH_VISIBLE long syscall(long nr, ...) {
             return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
         }
     }
+    // Every other raw syscall: the generic guard (src/sysguard) pins the user
+    // memory the description of nr says the kernel will touch.
+    // smash's own raw syscalls (the compressor's mprotect / uffd ioctls, the
+    // fault handler's restores) bind here too and are never guarded.
+    smash::sysguard::Guard sg;
+    if (smash::g_smash_vm_region && !smash::sysguard::fromSmash(__builtin_return_address(0))) {
+        const uint64_t args[8] = {static_cast<uint64_t>(a), static_cast<uint64_t>(b), static_cast<uint64_t>(c),
+                                  static_cast<uint64_t>(d), static_cast<uint64_t>(e), static_cast<uint64_t>(f)};
+        sg.enter(nr, args);
+    }
     return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
 }
 #endif  // x86_64 || aarch64
 
 } // extern "C"
 
-// Create version aliases: epoll_wait_232 -> epoll_wait@GLIBC_2.3.2
-__asm__(".symver epoll_wait_232,epoll_wait@GLIBC_2.3.2");
-__asm__(".symver epoll_pwait_232,epoll_pwait@GLIBC_2.3.2");
-__asm__(".symver fstat_233,fstat@GLIBC_2.33");
+// Version aliases. (epoll_wait / fstat / stat / statx / preadv / ... at their
+// newer glibc versions are generated tail-jump aliases: src/sysguard/gen/linux_wrappers.inc.)
 __asm__(".symver pthread_sigmask_232,pthread_sigmask@GLIBC_2.32");
 // Futex-wait pin wrappers: these gained a GLIBC_2.34 version when libpthread
 // merged into libc. (pthread_cond_{wait,timedwait} take their arch-specific
@@ -2034,19 +2429,6 @@ __asm__(".symver pthread_barrier_wait_234,pthread_barrier_wait@GLIBC_2.34");
 __asm__(".symver sem_wait_234,sem_wait@GLIBC_2.34");
 __asm__(".symver sem_timedwait_234,sem_timedwait@GLIBC_2.34");
 __asm__(".symver sem_clockwait_234,sem_clockwait@GLIBC_2.34");
-__asm__(".symver fstat64_233,fstat64@GLIBC_2.33");
-__asm__(".symver stat_233,stat@GLIBC_2.33");
-__asm__(".symver stat64_233,stat64@GLIBC_2.33");
-__asm__(".symver lstat_233,lstat@GLIBC_2.33");
-__asm__(".symver lstat64_233,lstat64@GLIBC_2.33");
-__asm__(".symver fstatat_233,fstatat@GLIBC_2.33");
-__asm__(".symver fstatat64_233,fstatat64@GLIBC_2.33");
-__asm__(".symver statx_228,statx@GLIBC_2.28");
-__asm__(".symver getdents64_230,getdents64@GLIBC_2.30");
-__asm__(".symver preadv_210,preadv@GLIBC_2.10");
-__asm__(".symver pwritev_210,pwritev@GLIBC_2.10");
-__asm__(".symver preadv2_226,preadv2@GLIBC_2.26");
-__asm__(".symver pwritev2_226,pwritev2@GLIBC_2.26");
 
 // ══════════════════════════════════════════════════════════════════════════════
 // TBB scalable_allocator interposition
@@ -2227,9 +2609,22 @@ static inline void warm_argv(char* const* arr) {
     for (size_t i = 0; i < n; ++i) warm_str(arr[i]);
 }
 
+// The syscall guard pins the path, the argv / envp arrays and every string
+// they point to for the call (src/sysguard), so the kernel's copy cannot
+// fault however long it takes to get there. warm_* stays as the fallback
+// when the guard is off (SMASH_SYSGUARD=0).
+static inline void sgEnter(smash::sysguard::Guard& g, long nr, uint64_t a0, uint64_t a1 = 0, uint64_t a2 = 0,
+                           uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0) {
+    const uint64_t a[8] = {a0, a1, a2, a3, a4, a5, 0, 0};
+    g.enter(nr, a);
+}
+#define SG_U(x) static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x))
+
 SMASH_VISIBLE int execve(const char* pathname, char* const argv[], char* const envp[]) {
     using fn_t = int(*)(const char*, char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, execve);
+    smash::sysguard::Guard sg;
+    sgEnter(sg, SYS_execve, SG_U(pathname), SG_U(argv), SG_U(envp));
     warm_str(pathname);
     warm_argv(argv);
     warm_argv(envp);
@@ -2248,6 +2643,9 @@ SMASH_VISIBLE int execv(const char* pathname, char* const argv[]) {
         const char* msg = "[smash exec] execv called\n";
         (void)!write(2, msg, strlen(msg));
     }
+    extern char** environ;
+    smash::sysguard::Guard sg;
+    sgEnter(sg, SYS_execve, SG_U(pathname), SG_U(argv), SG_U(environ));
     warm_str(pathname);
     warm_argv(argv);
     if (!real_execv) {
@@ -2260,6 +2658,9 @@ SMASH_VISIBLE int execv(const char* pathname, char* const argv[]) {
 SMASH_VISIBLE int execvp(const char* file, char* const argv[]) {
     using fn_t = int(*)(const char*, char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, execvp);
+    extern char** environ;
+    smash::sysguard::Guard sg;
+    sgEnter(sg, SYS_execve, SG_U(file), SG_U(argv), SG_U(environ));
     warm_str(file);
     warm_argv(argv);
     if (!real_execvp) return -1;  // PATH search needs libc
@@ -2269,6 +2670,8 @@ SMASH_VISIBLE int execvp(const char* file, char* const argv[]) {
 SMASH_VISIBLE int execvpe(const char* file, char* const argv[], char* const envp[]) {
     using fn_t = int(*)(const char*, char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, execvpe);
+    smash::sysguard::Guard sg;
+    sgEnter(sg, SYS_execve, SG_U(file), SG_U(argv), SG_U(envp));
     warm_str(file);
     warm_argv(argv);
     warm_argv(envp);
@@ -2281,6 +2684,26 @@ SMASH_VISIBLE int execvpe(const char* file, char* const argv[], char* const envp
 struct posix_spawn_file_actions_t_opaque;
 struct posix_spawnattr_t_opaque;
 
+// posix_spawn is a libc function, not a syscall: glibc clones a child that
+// shares the parent's memory (CLONE_VM | CLONE_VFORK) and runs the file
+// actions and execve there, while the parent waits. Everything the child's
+// kernel calls read is the parent's memory, so the parent's guard covers it:
+// the path / argv / envp as for execve, the pid output, and the file
+// actions. posix_spawn_file_actions_t is opaque (glibc keeps a malloc'd
+// action array holding malloc'd paths): scanned conservatively, two levels.
+// The attributes hold no pointers (a sigset and scalars).
+static inline void sgSpawn(smash::sysguard::Guard& g, pid_t* pid, const char* path, const void* file_actions,
+                           const void* attrp, char* const argv[], char* const envp[]) {
+    sgEnter(g, SYS_execve, SG_U(path), SG_U(argv), SG_U(envp));
+    g.pinRange(SG_U(pid), sizeof(pid_t));
+    // glibc sizes (x86-64 and aarch64): posix_spawn_file_actions_t is
+    // {int, int, ptr, int[16]} = 80, posix_spawnattr_t 336. <spawn.h> cannot
+    // be included here (the wrappers declare these as void*);
+    // tests/sysguard_test.cpp checks the sizes.
+    if (file_actions) g.scan(SG_U(file_actions), 80, 2);
+    if (attrp) g.pinRange(SG_U(attrp), 336);
+}
+
 SMASH_VISIBLE int posix_spawn(pid_t* pid, const char* path,
                                const void* file_actions,
                                const void* attrp,
@@ -2288,6 +2711,8 @@ SMASH_VISIBLE int posix_spawn(pid_t* pid, const char* path,
     using fn_t = int(*)(pid_t*, const char*, const void*, const void*,
                         char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, posix_spawn);
+    smash::sysguard::Guard sg;
+    sgSpawn(sg, pid, path, file_actions, attrp, argv, envp);
     warm_str(path);
     warm_argv(argv);
     warm_argv(envp);
@@ -2302,6 +2727,8 @@ SMASH_VISIBLE int posix_spawnp(pid_t* pid, const char* file,
     using fn_t = int(*)(pid_t*, const char*, const void*, const void*,
                         char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, posix_spawnp);
+    smash::sysguard::Guard sg;
+    sgSpawn(sg, pid, file, file_actions, attrp, argv, envp);
     warm_str(file);
     warm_argv(argv);
     warm_argv(envp);
@@ -2309,7 +2736,16 @@ SMASH_VISIBLE int posix_spawnp(pid_t* pid, const char* file,
     return real_posix_spawnp(pid, file, file_actions, attrp, argv, envp);
 }
 
+// Versioned exports. On x86-64, binaries built since glibc 2.15 reference
+// posix_spawn@GLIBC_2.15 / posix_spawnp@GLIBC_2.15, and execvpe@GLIBC_2.11:
+// with only the base-version export those references bound straight to libc
+// and the wrappers above never ran (tests/sysguard_test.cpp
+// spawn_file_actions). The real function is resolved by dlsym, which returns
+// the default (newest) version. On aarch64 these are all at the base
+// version; the extra nodes are harmless there.
+
 } // extern "C"
+
 
 // ─── C++ OPERATOR NEW/DELETE VERSIONED ALIASES ─────────────────────────────────
 // libBIR.so and other walrus libraries request operator new/delete with

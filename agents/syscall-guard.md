@@ -1,0 +1,72 @@
+# The syscall guard (`src/sysguard`)
+
+A kernel access to a smash page that is COMPRESSED (`PROT_NONE`) or ACTIVE_MONITORING (`PROT_READ`) never reaches smash's fault handler. The kernel returns `EFAULT` (or `MACH_RCV_INVALID_DATA`), and for calls that consume something before writing user memory (a receive, a dequeued event, passed descriptors) what was consumed is lost. See [syscall-compat.md](syscall-compat.md).
+
+The guard is one mechanism for every interposed call. It pins every page the call's description says the kernel touches, for the duration of the call, with the compressor's page pin (`CompressorThread::pinWaitPage`, the protocol in `model/SmashKernelPin.tla`). Pinned pages are plain resident and writable and are never compressed or protected. `SMASH_SYSGUARD=0` turns it off.
+
+## Descriptions (generated, not written per call)
+
+A description says which arguments are pointers and what they point to: a buffer, a NUL-terminated string, a struct with pointers at fixed offsets, an array (counted, or NULL-terminated like argv), a union. It also says where each pointee's length comes from: an argument, a pointed-to argument (`socklen_t*`), or a field of the enclosing struct. Calls the descriptions cannot tell apart are keyed (an ioctl command, a setsockopt level / option).
+
+- **Linux**: from syzkaller's syscall descriptions (`tools/sysguard/syzdump`, a Go program built inside a syzkaller checkout, dumps the compiled descriptions as JSON; `tools/sysguard/gen_table.py` turns them into `src/sysguard/gen/linux_<arch>.inc`).
+  - Types are interned by structure, keeping only pointer positions and lengths.
+  - All variants that apply to one call (the same number and key values) are merged by pointer offset. The guard cannot tell which device an fd is, so `write`'s 49 pointer-carrying variants (RDMA uverbs, SCSI generic, ...) all apply, merged into one walk of 8 offsets.
+  - syzkaller's machine-extracted `$auto` variants are dropped where a hand-written description exists (`pwrite64$auto` describes the data buffer as a string).
+- **macOS**: from the SDK itself, at build time (`tools/sysguard/gen_darwin.py --build`, run by CMake, over clang's AST dump of `src/sysguard/darwin_headers.h`). It must be the SDK being compiled against: SDKs differ in what they declare (`struct aiocb` gained `aio_iov`), so a table generated from one does not compile with another. The output goes to `<build>/sysguard_gen/`.
+  - Every libsystem_kernel export's exact prototype gives the top-level arguments.
+  - Every struct's fields give the nested pointers, with lengths from sibling fields sharing the pointer's prefix (`iov_base`/`iov_len`, `msg_name`/`msg_namelen`, `aio_buf`/`aio_nbytes`).
+  - Sizes and offsets are emitted as `offsetof` / `sizeof`, so layouts are right by construction. syzkaller's Darwin descriptions are not used: their `msghdr` is Linux's.
+  - `tools/sysguard/darwin_overrides.txt` corrects what prototypes cannot say. SDK headers mostly omit parameter names, so a bare `int` after a pointer is never taken as a count; `readv` and friends are listed explicitly. It also lists exclusions and opaque cookies (`kevent.udata`).
+
+A smash pointee with no length is pinned to the end of its heap object (`SmashHeap::objectBounds`). A wrong or missing length only widens the pin.
+
+Commands no description knows fall back to the ioctl command's encoded argument size (`_IOC_SIZE` / `IOCPARM_LEN`) plus the heap pointers in it, and to every argument pointing into smash memory, pinned to the end of its object.
+
+## Interposition
+
+**Linux:**
+- `syscall()`.
+- Smash's hand-written wrappers, which call `SG_GUARD` first.
+- Generated wrappers for glibc's other syscall functions (`tools/sysguard/linux_bindings.txt`, `src/sysguard/linux_wrappers.cpp`).
+- Every interposed name is exported at every glibc symbol version libc defines for it (generated aliases; `tests/ci/check_symbol_versions.py` fails the build otherwise). Before this, binaries linked against glibc ≥ 2.4 bypassed smash's `openat`, `posix_spawn` (2.15), `execvpe` (2.11), `ppoll`, `accept4`, `recvmmsg`, `getrandom`, the xattr calls and 15 more.
+
+**macOS:**
+- Generated `__interpose` entries, typed from each function's own prototype (`src/sysguard/darwin_wrappers.cpp`). They are weak, because the SDK declares functions an older OS lacks (`aio_readv`), and a strong reference made dyld refuse to load libsmash.
+- Smash's hand-written interposers, plus hand-written `posix_spawn{,p}` (the file-action and attribute objects), `execv*`, `ioctl` and `fcntl` (variadic).
+
+smash's own calls are never guarded: they bind to the same wrappers on Linux, and pinning takes page locks they may hold (`fromSmash`, by return address).
+
+## Reading user structures
+
+Nested pointers are followed through any memory. Smash memory (pinned first) and the calling thread's live stack are read directly. Anything else is read with a probe instruction whose fault smash's handler turns into a failed load, so a bad pointer the kernel would answer with `EFAULT` is never a crash.
+
+- **Implausible values:** small or non-canonical values, typically data bytes read where another variant has a pointer, are rejected without a probe.
+- **App-installed fault handlers:** probing needs smash's handler. An app may install its own after smash (perf does); the first foreign probe of a call re-claims it, and skips foreign memory if smash cannot.
+- **Stack bounds** never come from `pthread_getattr_np`. It holds the thread's lock while it reallocs, and smash's realloc slow path calls it again, a self-deadlock. The main thread's `[stack]` is read from `/proc/self/maps` with raw syscalls.
+
+## Cost (median of 5 runs; `bench/sysguard_bench.cpp`, guard on vs `SMASH_SYSGUARD=0`)
+
+| pair of calls | Linux (cloudnew, x86-64) | macOS (Apple M2 Pro) |
+|---|---|---|
+| `write`+`read`, stack buffer | +~300 ns on 3.25 us | +20 ns on 498 ns |
+| `write`+`read`, heap buffer (pins a page) | +~580 ns on 3.25 us | +70 ns on 500 ns |
+| `send`+`recvmsg`, heap iov | +~525 ns on 2.96 us | +127 ns on 789 ns |
+| `fstat` (one call) | +~70 ns on 1.04 us | +31 ns on 433 ns |
+| `getpid` (no user memory) | 0 | 0 |
+
+Linux costs more per call. A likely reason, not measured: its descriptions merge every syzkaller variant of a call (all of `write`'s device variants are walked), where macOS has one description per function; the hosts differ too.
+
+## Not covered
+
+- Calls a library makes to its own syscall functions (glibc internal `__read`; macOS shared-cache calls between libSystem dylibs), as before.
+- macOS MIG routines: excluded on the reasoning that their replies are copied out in user mode (not verified). This leaves `mach_vm_read_overwrite` / `vm_copy`-style calls, whose destination addresses the kernel writes, uncovered.
+- Linux `timer_create` / `timer_gettime` / `timer_settime`: glibc's base version on x86-64 is an older ABI. Also `execl*` (variadic argv).
+
+## Regression tests
+
+`test_sysguard_*` on both platforms (`tests/sysguard_test.cpp`, `tests/sysguard_mac_test.cpp`):
+- each case parks the memory on a compressed page first;
+- every data case fails with `SMASH_SYSGUARD=0` except macOS `spawn_file_actions`, which passes without the guard, so it is not a negative control there;
+- `bad_pointers` and `foreign_handler` check that nothing crashes.
+
+`test_symbol_versions` is the Linux export check.

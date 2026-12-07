@@ -26,6 +26,7 @@
 #endif
 #include "smash/config.h"
 #include "../util/safe_printf.h"  // signal-handler-safe snprintf
+#include "../sysguard/sysguard.h"  // probeFixup: the syscall guard's fault-safe loads
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -385,6 +386,16 @@ class FaultHandler {
                 errno = saved_errno;
                 return;  // Fault handled, resume execution
             }
+        }
+        // A syscall-guard probe (sysguard::probeLoad / probeTouch) faulted on
+        // memory smash does not own (a bad user pointer, or a page the app
+        // itself made read-only): return the probe's failure instead of
+        // chaining. Checked only after smash's own handling, so a probe on a
+        // compressed smash page is restored like any access. Compares the PC
+        // only (async-signal-safe).
+        if (smash::sysguard::probeFixup(ucontext)) {
+            errno = saved_errno;
+            return;
         }
         // Not our fault — chain to previous handler.
         // KNOWN ISSUE on macOS with SpiderMonkey/V8/wasm: those engines
@@ -799,6 +810,21 @@ public:
     // time; no-op if start() hasn't been called yet.
     static void ensureInstalledIfRunning() {
         if (instance_) instance_->ensureInstalled();
+    }
+
+    // For the syscall guard's probe loads (sysguard::Guard::load): re-claim
+    // SIGSEGV now if the app replaced smash's handler, and say whether the
+    // handler the kernel will run for a SIGSEGV is smash's. Not from a
+    // signal handler.
+    static bool ensureOwnedSegv() {
+        if (!instance_ || !instance_->running_.load(std::memory_order_relaxed)) return false;
+#ifdef __APPLE__
+        if (instance_->mach_mode_) return false;  // faults go to the exception port, not a handler
+#endif
+        instance_->ensureInstalled();
+        struct sigaction cur{};
+        if (sigaction(SIGSEGV, nullptr, &cur) != 0) return false;
+        return (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == signalHandler;
     }
 
     // Check if our signal handlers are still installed; reinstall if

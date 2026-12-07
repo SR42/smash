@@ -4,6 +4,7 @@
 #include "smash/smash.h"
 #include "vm/syscall_compat.h"
 #include "external_track.h"
+#include "wait_pin.h"
 #include <alloc8/alloc8.h>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,10 @@
 #include <poll.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <crt_externs.h>  // _NSGetEnviron (execv / execvp)
+#include <sys/ioctl.h>
+#include <spawn.h>
+#include <type_traits>
 #endif
 
 // ── Thread init counter for deferred compression start ──────────────────────
@@ -57,6 +62,18 @@ __attribute__((constructor(50)))  // Run before alloc8 (priority 101)
 static void smash_resolve_system_alloc() {
     smash::g_system_alloc.resolve();
 }
+
+#if defined(SMASH_USE_TSD)
+// Compressor threads mark themselves in their ThreadState (isCompressorThread()
+// in smash_heap.h); no thread_local on the malloc path. Installed before the
+// compressor starts (constructor 201).
+__attribute__((constructor(55)))
+static void smash_install_compressor_mark() {
+    smash::g_mark_compressor_thread_hook = [] {
+        smash::threadState()->compressor_thread = true;
+    };
+}
+#endif
 
 // SMASH_BANNER=1: print a one-line banner at library-load time so it's
 // visible whether DYLD_INSERT_LIBRARIES / LD_PRELOAD actually loaded
@@ -316,6 +333,41 @@ typedef struct {
     void* original;
 } smash_interpose_t;
 
+// ── The syscall guard (src/sysguard) for the hand-written interposers ─────
+// Ids of the functions in the generated table (SG_DARWIN_NR); a function the
+// table does not describe (recv, send, fopen, statvfs, ...: libsystem_c, not
+// libsystem_kernel) passes -1, the guard's fallback. smash's own calls never
+// come through these (DYLD does not interpose the interposing image), so no
+// return-address check is needed. errno is preserved.
+#define SG_DARWIN_FN(name, id) [[maybe_unused]] constexpr long sg_nr_##name = id;
+#define SG_DARWIN_NR(name, id) [[maybe_unused]] constexpr long sg_nr_##name = id;
+#include "sysguard/gen/darwin_fns.inc"
+#undef SG_DARWIN_FN
+#undef SG_DARWIN_NR
+namespace {
+template <class T>
+inline uint64_t sgU(T v) {
+    if constexpr (std::is_pointer_v<T>)
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(v));
+    else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>)
+        return static_cast<uint64_t>(v);
+    else
+        return 0;
+}
+template <class... T>
+inline void sgGuard(smash::sysguard::Guard& g, long nr, T... v) {
+    static_assert(sizeof...(T) <= 8, "at most eight arguments");
+    if (!smash::g_smash_vm_region) return;
+    const uint64_t a[8] = {sgU(v)...};
+    const int saved = errno;
+    g.enter(nr, a);
+    errno = saved;
+}
+}  // namespace
+#define SG_GUARD(nr, ...) \
+    smash::sysguard::Guard sg_guard_; \
+    sgGuard(sg_guard_, (nr), ##__VA_ARGS__)
+
 #define SMASH_INTERPOSE(replacement, original) \
     __attribute__((used)) \
     static const smash_interpose_t smash_interpose_##replacement \
@@ -344,7 +396,12 @@ using kevent_fn = int(*)(int, const struct kevent*, int, struct kevent*, int, co
 extern "C" int smash_kevent(int kq, const struct kevent* changelist, int nchanges,
                             struct kevent* eventlist, int nevents,
                             const struct timespec* timeout) {
+    SG_GUARD(sg_nr_kevent, kq, changelist, nchanges, eventlist, nevents, timeout);
     auto* vm = smash::g_smash_vm_region;
+    // The kernel consumes an event before copying the event list out; a
+    // fault there loses it (EFAULT, see wait_pin.h): pin the list.
+    smash::waitpin::KernelGuard kpin;
+    if (eventlist && nevents > 0) kpin.add(eventlist, static_cast<size_t>(nevents) * sizeof(struct kevent));
     int ret = smash::vm::retryWithDecompress(
         [&] {
             return reinterpret_cast<kevent_fn>(smash_interpose_smash_kevent.original)(
@@ -379,12 +436,77 @@ using kevent64_fn = int(*)(int, const struct kevent64_s*, int,
                            struct kevent64_s*, int, unsigned int,
                            const struct timespec*);
 
+// EVFILT_MACHPORT with MACH_RCV_MSG makes kevent64 receive the message into
+// the buffer named by ext[0]/ext[1] at registration (Firefox's IPC I/O pump
+// does this for its wakeup port, MessagePumpKqueue::wakeup_buffer_). The
+// receive happens in some LATER kevent64 call on that kqueue, so the buffer
+// stays pinned while it is registered: added on EV_ADD, released on
+// EV_DELETE of the same (kq, port). A small fixed table; when full, a
+// registration is only touched (best effort).
+namespace {
+struct MachRcvReg {
+    int kq;
+    uint64_t ident;
+    size_t idx[2];
+    int n;
+};
+constexpr int kMaxMachRcvRegs = 64;
+MachRcvReg g_mach_rcv_regs[kMaxMachRcvRegs];
+smash::Spinlock g_mach_rcv_regs_lock;
+
+void machRcvRegsUpdate(int kq, const struct kevent64_s* ch, int n) {
+    auto* vm = smash::g_smash_vm_region;
+    if (!vm || !smash::waitpin::kpinEnabled()) return;
+    auto pin = smash::g_smash_wait_pin.load(std::memory_order_acquire);
+    auto unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
+    if (!pin || !unpin) return;
+    for (int i = 0; i < n; ++i) {
+        const auto& e = ch[i];
+        if (e.filter != EVFILT_MACHPORT) continue;
+        const bool add = (e.flags & EV_ADD) && (e.fflags & MACH_RCV_MSG) && e.ext[0] && e.ext[1];
+        const bool del = (e.flags & EV_DELETE) || ((e.flags & EV_ADD) && !(e.fflags & MACH_RCV_MSG));
+        if (!add && !del) continue;
+        const uintptr_t lo = static_cast<uintptr_t>(e.ext[0]);
+        const uintptr_t hi = add ? lo + static_cast<uintptr_t>(e.ext[1]) - 1 : lo;
+        smash::LockGuard g(g_mach_rcv_regs_lock);
+        // Drop any previous registration of this (kq, port) first.
+        for (auto& r : g_mach_rcv_regs) {
+            if (r.n && r.kq == kq && r.ident == e.ident) {
+                for (int k = 0; k < r.n; ++k) unpin(r.idx[k]);
+                r.n = 0;
+            }
+        }
+        if (!add || (!vm->contains(lo) && !vm->contains(hi))) continue;
+        MachRcvReg* slot = nullptr;
+        for (auto& r : g_mach_rcv_regs) if (!r.n) { slot = &r; break; }
+        const uintptr_t ends[2] = {lo, hi};
+        size_t got[2]; int ng = 0;
+        for (int k = 0; k < 2; ++k) {
+            const uintptr_t pg = ends[k] & ~(uintptr_t{smash::kPageSize} - 1);
+            if (k == 1 && pg == (lo & ~(uintptr_t{smash::kPageSize} - 1))) break;  // one page
+            if (!vm->contains(ends[k])) continue;
+            size_t idx = 0;
+            if (slot && pin(ends[k], &idx)) got[ng++] = idx;
+            else smash::waitpin::touchForWrite(ends[k]);
+        }
+        if (slot && ng) { slot->kq = kq; slot->ident = e.ident; slot->n = ng; slot->idx[0] = got[0]; slot->idx[1] = ng > 1 ? got[1] : 0; }
+    }
+}
+}  // namespace
+
 extern "C" int smash_kevent64(int kq,
                               const struct kevent64_s* changelist, int nchanges,
                               struct kevent64_s* eventlist, int nevents,
                               unsigned int flags,
                               const struct timespec* timeout) {
+    SG_GUARD(sg_nr_kevent64, kq, changelist, nchanges, eventlist, nevents, flags, timeout);
     auto* vm = smash::g_smash_vm_region;
+    // The kernel consumes an event (an EV_CLEAR edge, a MACH_RCV_MSG receive)
+    // before copying the event list out; a fault there loses it (EFAULT, see
+    // wait_pin.h). Pin the list for the call.
+    smash::waitpin::KernelGuard kpin;
+    if (eventlist && nevents > 0) kpin.add(eventlist, static_cast<size_t>(nevents) * sizeof(struct kevent64_s));
+    if (changelist && nchanges > 0 && vm) machRcvRegsUpdate(kq, changelist, nchanges);
     int ret = smash::vm::retryWithDecompress(
         [&] {
             return reinterpret_cast<kevent64_fn>(smash_interpose_smash_kevent64.original)(
@@ -402,14 +524,28 @@ extern "C" int smash_kevent64(int kq,
 }
 
 // ── mach_msg ─────────────────────────────────────────────────────────────────
-// CoreFoundation's runloop (CFRunLoopServiceMachPort) calls mach_msg with a
-// caller-provided buffer. For receive, the kernel writes the message into the
-// buffer; for send, it reads. If the buffer's pages are smash-managed and the
-// compressor has stripped write access (Phase 3 PROT_READ for monitoring) or
-// read access (Phase 2 PROT_NONE for compression), the kernel returns
-// MACH_RCV_INVALID_DATA / MACH_SEND_INVALID_DATA and CF __builtin_traps via
-// __CFRunLoopServiceMachPort.cold.1. Pin and warm the buffer pages so the
-// compressor leaves them alone for the duration of the call.
+// For a receive the kernel dequeues the message, then copies it out to the
+// caller's buffer; a fault on that copyout returns MACH_RCV_INVALID_DATA and
+// the kernel DESTROYS the message (osfmk/ipc/ipc_kmsg.c
+// ipc_kmsg_put_to_user). No retry can bring it back, and on a combined
+// send+receive a retry would send the request twice. So the buffers the
+// kernel writes are pinned for the call (waitpin::KernelGuard): the receive
+// buffer, and libsyscall's per-thread aux buffer.
+//
+// The aux buffer: every MACH_RCV_VOUCHER receive (CoreFoundation's run loop
+// passes it on every iteration) goes out as a vector receive whose aux
+// buffer libsyscall mallocs once per thread and caches in TSD slot
+// __TSD_MACH_MSG_AUX (libsyscall/mach/mach_msg.c, mach_msg_overwrite). Under
+// interposition that malloc is smash's, the kernel always copies at least an
+// EOF aux header into it, and a run-loop thread that sits in mach_msg goes
+// cold with it: Firefox's run loops lost a message per iteration and CF trapped
+// in __CFRunLoopServiceMachPort (it accepts only success, MACH_RCV_TIMED_OUT
+// and MACH_RCV_TOO_LARGE).
+//
+// For a send the kernel only reads: a PROT_READ page is fine, a PROT_NONE one
+// fails before anything is queued (MACH_SEND_INVALID_DATA, retried below) or,
+// for out-of-line memory, with MACH_SEND_INVALID_MEMORY after the header
+// rights were copied in. The send buffer and OOL regions are pinned too.
 
 using mach_msg_fn = mach_msg_return_t(*)(mach_msg_header_t*, mach_msg_option_t,
                                          mach_msg_size_t, mach_msg_size_t,
@@ -425,50 +561,47 @@ extern "C" mach_msg_return_t smash_mach_msg(mach_msg_header_t* msg,
                                             mach_port_name_t notify);
 SMASH_INTERPOSE(smash_mach_msg, mach_msg);
 
-// Up to this many OOL descriptors per message will get their target buffers
-// pinned. CFRunLoop messages typically carry 0–1 OOL descriptors; raising
-// this only matters for unusual senders. The cap keeps the unpin tracker
-// on-stack and bounds worst-case latency.
-static constexpr size_t kSmashMaxOolPins = 16;
+namespace {
 
-struct OolPinTracker {
-    struct Entry { void* addr; size_t size; };
-    Entry entries[kSmashMaxOolPins];
-    size_t count = 0;
-    void add(void* addr, size_t size) {
-        if (count < kSmashMaxOolPins) {
-            entries[count].addr = addr;
-            entries[count].size = size;
-            ++count;
-        }
-    }
+// libsyscall/os/tsd.h, osfmk/mach/message.h.
+constexpr unsigned long kTsdMachMsgAux = 123;      // __TSD_MACH_MSG_AUX
+constexpr size_t kMachMsgAuxMaxSize = 128;         // LIBSYSCALL_MSGV_AUX_MAX_SIZE
+constexpr uint64_t kMach64MsgVector = 1ull << 32;  // MACH64_MSG_VECTOR
+struct MachMsgVector {                             // mach_msg_vector_t
+    mach_vm_address_t msgv_data;
+    mach_vm_address_t msgv_rcv_addr;
+    mach_msg_size_t msgv_send_size;
+    mach_msg_size_t msgv_rcv_size;
 };
 
-// Walk the descriptor body of a complex mach message, pin and warm each
-// OOL descriptor's target buffer, and record it in `tracker` so we can
-// unpin on return.
-//
-// Layout: after mach_msg_header_t comes mach_msg_body_t (a single u32
-// descriptor count) when MACH_MSGH_BITS_COMPLEX is set in msgh_bits.
-// Then `count` descriptors of varying sizes follow. Every descriptor
-// shares the same prefix `mach_msg_type_descriptor_t` (12 bytes on
-// LP64), with the type byte at offset 11. We use that to discriminate
-// before reading the full descriptor struct.
-static void smash_pin_ool_descriptors(mach_msg_header_t* msg,
-                                      smash::VmRegion* vm,
-                                      OolPinTracker& tracker) {
-    if (!msg || !vm) return;
+// This thread's libsyscall mach_msg aux buffer (nullptr until its first
+// MACH_RCV_VOUCHER receive). KernelGuard only pins it if it is smash memory.
+inline void* tsdMachMsgAux() {
+#if defined(__arm64__)
+    uint64_t tsd;
+    __asm__("mrs %0, TPIDRRO_EL0" : "=r"(tsd));
+    tsd &= ~uint64_t{7};
+    return tsd ? reinterpret_cast<void**>(tsd)[kTsdMachMsgAux] : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+// Pin the out-of-line regions a complex message being SENT points at.
+// After mach_msg_header_t comes mach_msg_body_t (the descriptor count), then
+// the descriptors; they share the 12-byte mach_msg_type_descriptor_t prefix
+// with the type byte at offset 11.
+void pinOolDescriptors(const mach_msg_header_t* msg, size_t send_size,
+                       smash::waitpin::KernelGuard& kpin) {
+    if (!msg || send_size < sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t)) return;
     if (!(msg->msgh_bits & MACH_MSGH_BITS_COMPLEX)) return;
-
-    auto* body = reinterpret_cast<mach_msg_body_t*>(msg + 1);
-    uint32_t desc_count = body->msgh_descriptor_count;
-    auto* p = reinterpret_cast<uint8_t*>(body + 1);
-    // Don't walk past the message body — guard against a corrupt count.
-    auto* msg_end = reinterpret_cast<uint8_t*>(msg) + msg->msgh_size;
-
+    auto* body = reinterpret_cast<const mach_msg_body_t*>(msg + 1);
+    const uint32_t desc_count = body->msgh_descriptor_count;
+    auto* p = reinterpret_cast<const uint8_t*>(body + 1);
+    auto* msg_end = reinterpret_cast<const uint8_t*>(msg) + send_size;
     for (uint32_t i = 0; i < desc_count; ++i) {
         if (p + 12 > msg_end) return;
-        uint8_t type = p[11];  // type byte: same offset across all variants
+        const uint8_t type = p[11];
         size_t advance = 0;
         switch (type) {
         case MACH_MSG_PORT_DESCRIPTOR:
@@ -476,22 +609,15 @@ static void smash_pin_ool_descriptors(mach_msg_header_t* msg,
             break;
         case MACH_MSG_OOL_DESCRIPTOR:
         case MACH_MSG_OOL_VOLATILE_DESCRIPTOR: {
-            auto* d = reinterpret_cast<mach_msg_ool_descriptor_t*>(p);
-            if (d->address && d->size > 0) {
-                smash::vm::warmPages(d->address, d->size, vm);
-                tracker.add(d->address, d->size);
-            }
+            auto* d = reinterpret_cast<const mach_msg_ool_descriptor_t*>(p);
+            if (p + sizeof(*d) <= msg_end && d->address && d->size > 0) kpin.add(d->address, d->size);
             advance = sizeof(mach_msg_ool_descriptor_t);
             break;
         }
         case MACH_MSG_OOL_PORTS_DESCRIPTOR: {
-            auto* d = reinterpret_cast<mach_msg_ool_ports_descriptor_t*>(p);
-            if (d->address && d->count > 0) {
-                size_t bytes = static_cast<size_t>(d->count) *
-                               sizeof(mach_port_t);
-                smash::vm::warmPages(d->address, bytes, vm);
-                tracker.add(d->address, bytes);
-            }
+            auto* d = reinterpret_cast<const mach_msg_ool_ports_descriptor_t*>(p);
+            if (p + sizeof(*d) <= msg_end && d->address && d->count > 0)
+                kpin.add(d->address, static_cast<size_t>(d->count) * sizeof(mach_port_t));
             advance = sizeof(mach_msg_ool_ports_descriptor_t);
             break;
         }
@@ -499,14 +625,51 @@ static void smash_pin_ool_descriptors(mach_msg_header_t* msg,
             advance = sizeof(mach_msg_guarded_port_descriptor_t);
             break;
         default:
-            // Unknown descriptor type — bail rather than guess. The
-            // already-pinned descriptors will be unpinned on return.
-            return;
+            return;  // unknown descriptor type: stop rather than guess
         }
-        if (p + advance > msg_end) return;
         p += advance;
     }
 }
+
+// Pins for one mach_msg-family call. snd/snd_size: the message sent (if
+// MACH_SEND_MSG); rcv/rcv_size: the receive buffer (if MACH_RCV_MSG).
+void pinMachMsgBuffers(smash::waitpin::KernelGuard& kpin, uint64_t option,
+                       const void* snd, size_t snd_size, const void* rcv, size_t rcv_size) {
+    if (!smash::g_smash_vm_region) return;
+    if ((option & MACH_SEND_MSG) && snd && snd_size) {
+        kpin.add(snd, snd_size);
+        pinOolDescriptors(static_cast<const mach_msg_header_t*>(snd), snd_size, kpin);
+    }
+    if ((option & MACH_RCV_MSG) && rcv && rcv_size) kpin.add(rcv, rcv_size);
+    // libsyscall reads the aux buffer for a send carrying voucher aux data
+    // and writes it for a MACH_RCV_VOUCHER receive.
+    if (void* aux = tsdMachMsgAux()) kpin.add(aux, kMachMsgAuxMaxSize);
+}
+
+// MACH_RCV_INVALID_DATA on a call that also SENT: the request went out and
+// the reply was destroyed; retrying would send the request again.
+inline bool machRetryable(mach_msg_return_t r, uint64_t option) {
+    if (r == MACH_SEND_INVALID_DATA) return true;  // nothing was queued
+    return r == MACH_RCV_INVALID_DATA && !(option & MACH_SEND_MSG);
+}
+
+template <typename Call, typename Walk>
+mach_msg_return_t retryMach(uint64_t option, Call call, Walk walk) {
+    mach_msg_return_t ret = call();
+    long backoff_ns = 1000;
+    for (int attempt = 0; machRetryable(ret, option) && attempt < 8; ++attempt) {
+        walk();
+        if (attempt > 0) {
+            struct timespec ts = {0, backoff_ns};
+            nanosleep(&ts, nullptr);
+            backoff_ns *= 2;
+        }
+        ret = call();
+    }
+    return ret;
+}
+
+}  // namespace
 
 extern "C" mach_msg_return_t smash_mach_msg(mach_msg_header_t* msg,
                                             mach_msg_option_t option,
@@ -516,44 +679,26 @@ extern "C" mach_msg_return_t smash_mach_msg(mach_msg_header_t* msg,
                                             mach_msg_timeout_t timeout,
                                             mach_port_name_t notify) {
     auto* vm = smash::g_smash_vm_region;
-    // The buffer holds either send_size (send) or rcv_size (receive); cover
-    // both by using the max so a combined send/receive is also safe.
-    size_t buf_size = send_size > rcv_size ? send_size : rcv_size;
-    // Walk descriptor body for OOL targets — the kernel reads/writes
-    // those during message dispatch (mach_msg2_trap), and a compressed
-    // page hit there is unrecoverable (kernel checks protection
-    // synchronously). Only relevant for SEND; on RECEIVE the kernel
-    // writes new descriptor entries and any OOL data is kernel-mapped
-    // into us, not user-side.
-    OolPinTracker ool_tracker;
-    if (vm && msg && (option & MACH_SEND_MSG)) {
-        smash_pin_ool_descriptors(msg, vm, ool_tracker);
-    }
-    // Retry on the buffer-validity errors specifically; other returns
-    // (timeout, port died, etc.) are not buffer-related.
-    mach_msg_return_t ret = smash::vm::retryMachOnInvalidData(
+    smash::waitpin::KernelGuard kpin;
+    pinMachMsgBuffers(kpin, static_cast<uint32_t>(option), msg, send_size, msg, rcv_size);
+    const size_t buf_size = send_size > rcv_size ? send_size : rcv_size;
+    return retryMach(
+        static_cast<uint32_t>(option),
         [&] {
             return reinterpret_cast<mach_msg_fn>(smash_interpose_smash_mach_msg.original)(
                 msg, option, send_size, rcv_size, rcv_name, timeout, notify);
         },
         [&] {
-            if (vm && msg && buf_size > 0)
-                smash::vm::walkPagesForFault(msg, buf_size, vm);
-            for (size_t i = 0; i < ool_tracker.count; ++i)
-                smash::vm::walkPagesForFault(ool_tracker.entries[i].addr,
-                                              ool_tracker.entries[i].size, vm);
+            if (vm && msg && buf_size > 0) smash::vm::walkPagesForFault(msg, buf_size, vm);
         });
-    return ret;
 }
 
 // ── mach_msg_overwrite ──────────────────────────────────────────────────────
-// Same hazard as mach_msg, but called by libxpc / libdispatch on a separate
-// path. __DATA_INTERPOSE only catches cross-dylib calls, so libsystem-internal
-// chains (mach_msg → mach_msg_overwrite → mach_msg2_internal → trap) bypass
-// our smash_mach_msg interposer entirely. Adding this interposer catches
-// libxpc/libdispatch direct calls to mach_msg_overwrite. Same buffer-pinning
-// strategy: warm + pin send buffer, walk OOL descriptors on send, warm the
-// separate receive buffer if one was supplied.
+// Same hazard as mach_msg, called directly by libxpc / libdispatch
+// (__DATA_INTERPOSE only catches cross-dylib calls: mach_msg's own internal
+// call to mach_msg_overwrite bypasses this). The receive buffer is rcv_msg
+// when given, else msg; its size is rcv_size (the 9th argument is libsyscall's
+// unused rcv_scatter_size).
 
 using mach_msg_overwrite_fn = mach_msg_return_t(*)(
     mach_msg_header_t*, mach_msg_option_t,
@@ -566,7 +711,7 @@ extern "C" mach_msg_return_t smash_mach_msg_overwrite(
     mach_msg_size_t send_size, mach_msg_size_t rcv_size,
     mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
     mach_port_name_t notify, mach_msg_header_t* rcv_msg,
-    mach_msg_size_t rcv_limit);
+    mach_msg_size_t rcv_scatter_size);
 SMASH_INTERPOSE(smash_mach_msg_overwrite, mach_msg_overwrite);
 
 extern "C" mach_msg_return_t smash_mach_msg_overwrite(
@@ -574,109 +719,96 @@ extern "C" mach_msg_return_t smash_mach_msg_overwrite(
     mach_msg_size_t send_size, mach_msg_size_t rcv_size,
     mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
     mach_port_name_t notify, mach_msg_header_t* rcv_msg,
-    mach_msg_size_t rcv_limit) {
+    mach_msg_size_t rcv_scatter_size) {
     auto* vm = smash::g_smash_vm_region;
-    size_t send_buf_size = send_size;
-    size_t rcv_buf_size = rcv_msg ? rcv_limit : rcv_size;
-    OolPinTracker ool_tracker;
-    if (vm && msg && (option & MACH_SEND_MSG)) {
-        smash_pin_ool_descriptors(msg, vm, ool_tracker);
-    }
-    mach_msg_return_t ret = smash::vm::retryMachOnInvalidData(
+    mach_msg_header_t* rcv_buf = rcv_msg ? rcv_msg : msg;
+    smash::waitpin::KernelGuard kpin;
+    pinMachMsgBuffers(kpin, static_cast<uint32_t>(option), msg, send_size, rcv_buf, rcv_size);
+    return retryMach(
+        static_cast<uint32_t>(option),
         [&] {
             return reinterpret_cast<mach_msg_overwrite_fn>(
                 smash_interpose_smash_mach_msg_overwrite.original)(
                 msg, option, send_size, rcv_size, rcv_name, timeout, notify,
-                rcv_msg, rcv_limit);
+                rcv_msg, rcv_scatter_size);
         },
         [&] {
-            if (vm) {
-                if (msg && send_buf_size > 0)
-                    smash::vm::walkPagesForFault(msg, send_buf_size, vm);
-                if (rcv_msg && rcv_buf_size > 0)
-                    smash::vm::walkPagesForFault(rcv_msg, rcv_buf_size, vm);
-                for (size_t i = 0; i < ool_tracker.count; ++i)
-                    smash::vm::walkPagesForFault(ool_tracker.entries[i].addr,
-                                                  ool_tracker.entries[i].size, vm);
-            }
+            if (!vm) return;
+            if (msg && send_size > 0) smash::vm::walkPagesForFault(msg, send_size, vm);
+            if (rcv_buf && rcv_size > 0) smash::vm::walkPagesForFault(rcv_buf, rcv_size, vm);
         });
-    return ret;
 }
 
 // ── mach_msg2_internal ───────────────────────────────────────────────────────
-// The internal entry that mach_msg / mach_msg_overwrite / mach_msg2 all
-// route through before invoking the kernel trap. Some libsystem-resident
-// callers (libxpc, libdispatch) reach this via paths we can't see — but
-// any *cross-dylib* call to mach_msg2_internal goes through interposition,
-// so adding this catches the direct callers.
-//
-// Signature is from Apple's libsyscall/mach/mach_msg.c:
-//   mach_msg_return_t mach_msg2_internal(void *data, uint64_t options,
-//       uint64_t msgh_bits_and_send_size,
-//       uint64_t msgh_remote_and_local_port,
-//       uint64_t msgh_voucher_and_id,
-//       uint64_t desc_count_and_rcv_size,
-//       uint64_t rcv_name_and_timeout,
-//       uint32_t priority);
-//
-// Send size is the low 32 bits of msgh_bits_and_send_size; receive size is
-// the low 32 bits of desc_count_and_rcv_size. We pin the buffer over the
-// max of the two so both directions are covered.
+// The private entry under mach_msg / mach_msg_overwrite and the inline
+// mach_msg2() (osfmk/mach/message.h). Cross-dylib callers (libxpc,
+// libdispatch) reach it through interposition. Arguments, from
+// libsyscall/mach/mach_msg.c and the mach_msg2() packing:
+//   (data, option64, msgh_bits | send_size << 32,
+//    remote_port | local_port << 32, voucher_port | msgh_id << 32,
+//    desc_count | rcv_name << 32, rcv_size | priority << 32, timeout)
+// With MACH64_MSG_VECTOR, data is mach_msg_vector_t[2] (message, aux) and
+// the sizes live in the vectors.
 
-// mach_msg2_internal is exported from libsystem_kernel but not declared in
-// any public header. Declare here so we can take its address for the
-// interpose entry.
 extern "C" mach_msg_return_t mach_msg2_internal(
-    void* data, uint64_t options, uint64_t bits_and_send_size,
+    void* data, uint64_t option64, uint64_t bits_and_send_size,
     uint64_t remote_and_local_port, uint64_t voucher_and_id,
-    uint64_t desc_count_and_rcv_size, uint64_t rcv_name_and_timeout,
-    uint32_t priority);
+    uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
+    uint64_t timeout);
 
 using mach_msg2_internal_fn = mach_msg_return_t(*)(
     void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-    uint32_t);
+    uint64_t);
 
 extern "C" mach_msg_return_t smash_mach_msg2_internal(
-    void* data, uint64_t options, uint64_t bits_and_send_size,
+    void* data, uint64_t option64, uint64_t bits_and_send_size,
     uint64_t remote_and_local_port, uint64_t voucher_and_id,
-    uint64_t desc_count_and_rcv_size, uint64_t rcv_name_and_timeout,
-    uint32_t priority);
+    uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
+    uint64_t timeout);
 SMASH_INTERPOSE(smash_mach_msg2_internal, mach_msg2_internal);
 
 extern "C" mach_msg_return_t smash_mach_msg2_internal(
-    void* data, uint64_t options, uint64_t bits_and_send_size,
+    void* data, uint64_t option64, uint64_t bits_and_send_size,
     uint64_t remote_and_local_port, uint64_t voucher_and_id,
-    uint64_t desc_count_and_rcv_size, uint64_t rcv_name_and_timeout,
-    uint32_t priority) {
+    uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
+    uint64_t timeout) {
     auto* vm = smash::g_smash_vm_region;
-    uint32_t send_size = static_cast<uint32_t>(bits_and_send_size);
-    uint32_t rcv_size = static_cast<uint32_t>(desc_count_and_rcv_size);
-    size_t buf_size = send_size > rcv_size ? send_size : rcv_size;
-    // OOL descriptor walking only makes sense if `data` looks like a
-    // mach_msg_header_t with the COMPLEX bit set; cheap to check.
-    OolPinTracker ool_tracker;
-    if (vm && data && send_size >= sizeof(mach_msg_header_t)) {
-        auto* hdr = static_cast<mach_msg_header_t*>(data);
-        if (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
-            smash_pin_ool_descriptors(hdr, vm, ool_tracker);
+    const void* snd = nullptr; size_t snd_size = 0;
+    const void* rcv = nullptr; size_t rcv_size = 0;
+    const void* aux = nullptr; size_t aux_size = 0;
+    smash::waitpin::KernelGuard kpin;
+    if (vm && data) {
+        if (option64 & kMach64MsgVector) {
+            auto* v = static_cast<const MachMsgVector*>(data);
+            snd = reinterpret_cast<const void*>(v[0].msgv_data);
+            snd_size = v[0].msgv_send_size;
+            rcv = reinterpret_cast<const void*>(v[0].msgv_rcv_addr ? v[0].msgv_rcv_addr : v[0].msgv_data);
+            rcv_size = v[0].msgv_rcv_size;
+            aux = reinterpret_cast<const void*>(v[1].msgv_rcv_addr ? v[1].msgv_rcv_addr : v[1].msgv_data);
+            aux_size = v[1].msgv_send_size > v[1].msgv_rcv_size ? v[1].msgv_send_size : v[1].msgv_rcv_size;
+        } else {
+            snd = rcv = data;
+            snd_size = static_cast<uint32_t>(bits_and_send_size >> 32);
+            rcv_size = static_cast<uint32_t>(rcv_size_and_priority);
         }
+        pinMachMsgBuffers(kpin, option64, snd, snd_size, rcv, rcv_size);
+        if (aux && aux_size) kpin.add(aux, aux_size);
     }
-    mach_msg_return_t ret = smash::vm::retryMachOnInvalidData(
+    return retryMach(
+        option64,
         [&] {
             return reinterpret_cast<mach_msg2_internal_fn>(
                 smash_interpose_smash_mach_msg2_internal.original)(
-                data, options, bits_and_send_size, remote_and_local_port,
-                voucher_and_id, desc_count_and_rcv_size, rcv_name_and_timeout,
-                priority);
+                data, option64, bits_and_send_size, remote_and_local_port,
+                voucher_and_id, desc_count_and_rcv_name, rcv_size_and_priority,
+                timeout);
         },
         [&] {
-            if (vm && data && buf_size > 0)
-                smash::vm::walkPagesForFault(data, buf_size, vm);
-            for (size_t i = 0; i < ool_tracker.count; ++i)
-                smash::vm::walkPagesForFault(ool_tracker.entries[i].addr,
-                                              ool_tracker.entries[i].size, vm);
+            if (!vm) return;
+            if (snd && snd_size) smash::vm::walkPagesForFault(snd, snd_size, vm);
+            if (rcv && rcv_size) smash::vm::walkPagesForFault(rcv, rcv_size, vm);
+            if (aux && aux_size) smash::vm::walkPagesForFault(aux, aux_size, vm);
         });
-    return ret;
 }
 
 // ── recv / send ──────────────────────────────────────────────────────────────
@@ -687,6 +819,7 @@ using send_fn = ssize_t(*)(int, const void*, size_t, int);
 extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags);
 SMASH_INTERPOSE(smash_recv, recv);
 extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags) {
+    SG_GUARD(sg_nr_recvfrom, s, buf, len, flags, nullptr, nullptr);  // recv is recvfrom
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<recv_fn>(smash_interpose_smash_recv.original)(s, buf, len, flags); },
         buf, len);
@@ -695,6 +828,7 @@ extern "C" ssize_t smash_recv(int s, void* buf, size_t len, int flags) {
 extern "C" ssize_t smash_send(int s, const void* buf, size_t len, int flags);
 SMASH_INTERPOSE(smash_send, send);
 extern "C" ssize_t smash_send(int s, const void* buf, size_t len, int flags) {
+    SG_GUARD(sg_nr_sendto, s, buf, len, flags, nullptr, 0);  // send is sendto
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<send_fn>(smash_interpose_smash_send.original)(s, buf, len, flags); },
         buf, len);
@@ -710,6 +844,7 @@ extern "C" ssize_t smash_recvfrom(int s, void* buf, size_t len, int flags,
 SMASH_INTERPOSE(smash_recvfrom, recvfrom);
 extern "C" ssize_t smash_recvfrom(int s, void* buf, size_t len, int flags,
                                    struct sockaddr* from, socklen_t* fromlen) {
+    SG_GUARD(sg_nr_recvfrom, s, buf, len, flags, from, fromlen);
     auto* vm = smash::g_smash_vm_region;
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<recvfrom_fn>(smash_interpose_smash_recvfrom.original)(
@@ -723,6 +858,7 @@ extern "C" ssize_t smash_sendto(int s, const void* buf, size_t len, int flags,
 SMASH_INTERPOSE(smash_sendto, sendto);
 extern "C" ssize_t smash_sendto(int s, const void* buf, size_t len, int flags,
                                  const struct sockaddr* to, socklen_t tolen) {
+    SG_GUARD(sg_nr_sendto, s, buf, len, flags, to, tolen);
     auto* vm = smash::g_smash_vm_region;
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<sendto_fn>(smash_interpose_smash_sendto.original)(
@@ -739,7 +875,10 @@ using sendmsg_fn = ssize_t(*)(int, const struct msghdr*, int);
 extern "C" ssize_t smash_recvmsg(int s, struct msghdr* msg, int flags);
 SMASH_INTERPOSE(smash_recvmsg, recvmsg);
 extern "C" ssize_t smash_recvmsg(int s, struct msghdr* msg, int flags) {
+    SG_GUARD(sg_nr_recvmsg, s, msg, flags);
     auto* vm = smash::g_smash_vm_region;
+    // msg_control / msg_name / the msghdr are written after the data and its
+    // descriptors are consumed: a fault there loses both (wait_pin.h).
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<recvmsg_fn>(smash_interpose_smash_recvmsg.original)(s, msg, flags); },
         [&] {
@@ -752,12 +891,18 @@ extern "C" ssize_t smash_recvmsg(int s, struct msghdr* msg, int flags) {
 extern "C" ssize_t smash_sendmsg(int s, const struct msghdr* msg, int flags);
 SMASH_INTERPOSE(smash_sendmsg, sendmsg);
 extern "C" ssize_t smash_sendmsg(int s, const struct msghdr* msg, int flags) {
+    SG_GUARD(sg_nr_sendmsg, s, msg, flags);
     auto* vm = smash::g_smash_vm_region;
+    // Multi-page data: XNU queues a prefix (with the SCM_RIGHTS fds) and then
+    // returns EFAULT, and a retry sends it twice (wait_pin.h). The control
+    // buffer is read before anything is queued, so its retry is safe; walk it.
     ssize_t ret = smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<sendmsg_fn>(smash_interpose_smash_sendmsg.original)(s, msg, flags); },
         [&] {
             if (vm && msg && msg->msg_iov && msg->msg_iovlen > 0)
                 smash::vm::walkIovecForFault(msg->msg_iov, static_cast<int>(msg->msg_iovlen), vm);
+            if (vm && msg && msg->msg_control && msg->msg_controllen > 0)
+                smash::vm::walkPagesForFault(msg->msg_control, msg->msg_controllen, vm);
         });
     return ret;
 }
@@ -769,6 +914,7 @@ using poll_fn = int(*)(struct pollfd*, nfds_t, int);
 extern "C" int smash_poll(struct pollfd* fds, nfds_t nfds, int timeout);
 SMASH_INTERPOSE(smash_poll, poll);
 extern "C" int smash_poll(struct pollfd* fds, nfds_t nfds, int timeout) {
+    SG_GUARD(sg_nr_poll, fds, nfds, timeout);
     auto* vm = smash::g_smash_vm_region;
     size_t fds_bytes = nfds * sizeof(struct pollfd);
     int ret = smash::vm::retryWithDecompress(
@@ -791,6 +937,7 @@ using fstatfs_fn = int(*)(int, struct statfs*);
 extern "C" int smash_fstat(int fd, struct stat* st);
 SMASH_INTERPOSE(smash_fstat, fstat);
 extern "C" int smash_fstat(int fd, struct stat* st) {
+    SG_GUARD(sg_nr_fstat, fd, st);
     auto* vm = smash::g_smash_vm_region;
     return smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<fstat_fn>(smash_interpose_smash_fstat.original)(fd, st); },
@@ -800,6 +947,7 @@ extern "C" int smash_fstat(int fd, struct stat* st) {
 extern "C" int smash_fstatfs(int fd, struct statfs* st);
 SMASH_INTERPOSE(smash_fstatfs, fstatfs);
 extern "C" int smash_fstatfs(int fd, struct statfs* st) {
+    SG_GUARD(sg_nr_fstatfs, fd, st);
     auto* vm = smash::g_smash_vm_region;
     return smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<fstatfs_fn>(smash_interpose_smash_fstatfs.original)(fd, st); },
@@ -817,6 +965,7 @@ using fstatat_fn = int(*)(int, const char*, struct stat*, int);
 extern "C" int smash_stat(const char* path, struct stat* st);
 SMASH_INTERPOSE(smash_stat, stat);
 extern "C" int smash_stat(const char* path, struct stat* st) {
+    SG_GUARD(sg_nr_stat, path, st);
     smash::vm::warmString(path, smash::g_smash_vm_region);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<stat_fn>(smash_interpose_smash_stat.original)(path, st); },
@@ -826,6 +975,7 @@ extern "C" int smash_stat(const char* path, struct stat* st) {
 extern "C" int smash_lstat(const char* path, struct stat* st);
 SMASH_INTERPOSE(smash_lstat, lstat);
 extern "C" int smash_lstat(const char* path, struct stat* st) {
+    SG_GUARD(sg_nr_lstat, path, st);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<lstat_fn>(smash_interpose_smash_lstat.original)(path, st); },
         st, sizeof(struct stat));
@@ -834,6 +984,7 @@ extern "C" int smash_lstat(const char* path, struct stat* st) {
 extern "C" int smash_fstatat(int dirfd, const char* path, struct stat* st, int flags);
 SMASH_INTERPOSE(smash_fstatat, fstatat);
 extern "C" int smash_fstatat(int dirfd, const char* path, struct stat* st, int flags) {
+    SG_GUARD(sg_nr_fstatat, dirfd, path, st, flags);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<fstatat_fn>(smash_interpose_smash_fstatat.original)(dirfd, path, st, flags); },
         st, sizeof(struct stat));
@@ -848,6 +999,7 @@ using readlinkat_fn = ssize_t(*)(int, const char*, char*, size_t);
 extern "C" ssize_t smash_readlink(const char* path, char* buf, size_t bufsize);
 SMASH_INTERPOSE(smash_readlink, readlink);
 extern "C" ssize_t smash_readlink(const char* path, char* buf, size_t bufsize) {
+    SG_GUARD(sg_nr_readlink, path, buf, bufsize);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<readlink_fn>(smash_interpose_smash_readlink.original)(path, buf, bufsize); },
         buf, bufsize);
@@ -856,6 +1008,7 @@ extern "C" ssize_t smash_readlink(const char* path, char* buf, size_t bufsize) {
 extern "C" ssize_t smash_readlinkat(int dirfd, const char* path, char* buf, size_t bufsize);
 SMASH_INTERPOSE(smash_readlinkat, readlinkat);
 extern "C" ssize_t smash_readlinkat(int dirfd, const char* path, char* buf, size_t bufsize) {
+    SG_GUARD(sg_nr_readlinkat, dirfd, path, buf, bufsize);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<readlinkat_fn>(smash_interpose_smash_readlinkat.original)(dirfd, path, buf, bufsize); },
         buf, bufsize);
@@ -868,6 +1021,7 @@ using pwritev_fn = ssize_t(*)(int, const struct iovec*, int, off_t);
 extern "C" ssize_t smash_preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset);
 SMASH_INTERPOSE(smash_preadv, preadv);
 extern "C" ssize_t smash_preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+    SG_GUARD(sg_nr_preadv, fd, iov, iovcnt, offset);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<preadv_fn>(smash_interpose_smash_preadv.original)(fd, iov, iovcnt, offset); },
         iov, iovcnt);
@@ -876,6 +1030,7 @@ extern "C" ssize_t smash_preadv(int fd, const struct iovec* iov, int iovcnt, off
 extern "C" ssize_t smash_pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset);
 SMASH_INTERPOSE(smash_pwritev, pwritev);
 extern "C" ssize_t smash_pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+    SG_GUARD(sg_nr_pwritev, fd, iov, iovcnt, offset);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<pwritev_fn>(smash_interpose_smash_pwritev.original)(fd, iov, iovcnt, offset); },
         iov, iovcnt);
@@ -896,6 +1051,7 @@ SMASH_INTERPOSE(smash_getattrlist, getattrlist);
 extern "C" int smash_getattrlist(const char* path, struct attrlist* alist,
                                   void* attrBuf, size_t attrBufSize,
                                   unsigned long options) {
+    SG_GUARD(sg_nr_getattrlist, path, alist, attrBuf, attrBufSize, options);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<getattrlist_fn>(smash_interpose_smash_getattrlist.original)(
             path, alist, attrBuf, attrBufSize, options); },
@@ -909,6 +1065,7 @@ SMASH_INTERPOSE(smash_getattrlistbulk, getattrlistbulk);
 extern "C" int smash_getattrlistbulk(int dirfd, struct attrlist* alist,
                                       void* attrBuf, size_t attrBufSize,
                                       uint64_t options) {
+    SG_GUARD(sg_nr_getattrlistbulk, dirfd, alist, attrBuf, attrBufSize, options);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<getattrlistbulk_fn>(smash_interpose_smash_getattrlistbulk.original)(
             dirfd, alist, attrBuf, attrBufSize, options); },
@@ -926,6 +1083,7 @@ using wait4_fn = pid_t(*)(pid_t, int*, int, struct rusage*);
 extern "C" int smash_waitid(idtype_t idtype, id_t id, siginfo_t* info, int options);
 SMASH_INTERPOSE(smash_waitid, waitid);
 extern "C" int smash_waitid(idtype_t idtype, id_t id, siginfo_t* info, int options) {
+    SG_GUARD(sg_nr_waitid, idtype, id, info, options);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<waitid_fn>(smash_interpose_smash_waitid.original)(idtype, id, info, options); },
         info, sizeof(siginfo_t));
@@ -934,6 +1092,7 @@ extern "C" int smash_waitid(idtype_t idtype, id_t id, siginfo_t* info, int optio
 extern "C" pid_t smash_wait4(pid_t pid, int* wstatus, int options, struct rusage* rusage);
 SMASH_INTERPOSE(smash_wait4, wait4);
 extern "C" pid_t smash_wait4(pid_t pid, int* wstatus, int options, struct rusage* rusage) {
+    SG_GUARD(sg_nr_wait4, pid, wstatus, options, rusage);
     auto* vm = smash::g_smash_vm_region;
     return smash::vm::retryWithDecompress(
         [&] { return reinterpret_cast<wait4_fn>(smash_interpose_smash_wait4.original)(pid, wstatus, options, rusage); },
@@ -957,6 +1116,7 @@ using getrusage_fn = int(*)(int, struct rusage*);
 extern "C" int smash_statvfs(const char* path, struct statvfs* st);
 SMASH_INTERPOSE(smash_statvfs, statvfs);
 extern "C" int smash_statvfs(const char* path, struct statvfs* st) {
+    SG_GUARD(-1L, path, st);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<statvfs_fn>(smash_interpose_smash_statvfs.original)(path, st); },
         st, sizeof(struct statvfs));
@@ -965,6 +1125,7 @@ extern "C" int smash_statvfs(const char* path, struct statvfs* st) {
 extern "C" int smash_fstatvfs(int fd, struct statvfs* st);
 SMASH_INTERPOSE(smash_fstatvfs, fstatvfs);
 extern "C" int smash_fstatvfs(int fd, struct statvfs* st) {
+    SG_GUARD(-1L, fd, st);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<fstatvfs_fn>(smash_interpose_smash_fstatvfs.original)(fd, st); },
         st, sizeof(struct statvfs));
@@ -973,6 +1134,7 @@ extern "C" int smash_fstatvfs(int fd, struct statvfs* st) {
 extern "C" int smash_getrusage(int who, struct rusage* usage);
 SMASH_INTERPOSE(smash_getrusage, getrusage);
 extern "C" int smash_getrusage(int who, struct rusage* usage) {
+    SG_GUARD(sg_nr_getrusage, who, usage);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<getrusage_fn>(smash_interpose_smash_getrusage.original)(who, usage); },
         usage, sizeof(struct rusage));
@@ -986,6 +1148,7 @@ using write_fn = ssize_t(*)(int, const void*, size_t);
 extern "C" ssize_t smash_read(int fd, void* buf, size_t count);
 SMASH_INTERPOSE(smash_read, read);
 extern "C" ssize_t smash_read(int fd, void* buf, size_t count) {
+    SG_GUARD(sg_nr_read, fd, buf, count);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<read_fn>(smash_interpose_smash_read.original)(fd, buf, count); },
         buf, count);
@@ -994,6 +1157,7 @@ extern "C" ssize_t smash_read(int fd, void* buf, size_t count) {
 extern "C" ssize_t smash_write(int fd, const void* buf, size_t count);
 SMASH_INTERPOSE(smash_write, write);
 extern "C" ssize_t smash_write(int fd, const void* buf, size_t count) {
+    SG_GUARD(sg_nr_write, fd, buf, count);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<write_fn>(smash_interpose_smash_write.original)(fd, buf, count); },
         buf, count);
@@ -1007,6 +1171,7 @@ using pwrite_fn = ssize_t(*)(int, const void*, size_t, off_t);
 extern "C" ssize_t smash_pread(int fd, void* buf, size_t count, off_t offset);
 SMASH_INTERPOSE(smash_pread, pread);
 extern "C" ssize_t smash_pread(int fd, void* buf, size_t count, off_t offset) {
+    SG_GUARD(sg_nr_pread, fd, buf, count, offset);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<pread_fn>(smash_interpose_smash_pread.original)(fd, buf, count, offset); },
         buf, count);
@@ -1015,6 +1180,7 @@ extern "C" ssize_t smash_pread(int fd, void* buf, size_t count, off_t offset) {
 extern "C" ssize_t smash_pwrite(int fd, const void* buf, size_t count, off_t offset);
 SMASH_INTERPOSE(smash_pwrite, pwrite);
 extern "C" ssize_t smash_pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    SG_GUARD(sg_nr_pwrite, fd, buf, count, offset);
     return smash::vm::retryWith1Buf(
         [&] { return reinterpret_cast<pwrite_fn>(smash_interpose_smash_pwrite.original)(fd, buf, count, offset); },
         buf, count);
@@ -1028,6 +1194,7 @@ using writev_fn = ssize_t(*)(int, const struct iovec*, int);
 extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt);
 SMASH_INTERPOSE(smash_readv, readv);
 extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt) {
+    SG_GUARD(sg_nr_readv, fd, iov, iovcnt);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<readv_fn>(smash_interpose_smash_readv.original)(fd, iov, iovcnt); },
         iov, iovcnt);
@@ -1036,6 +1203,7 @@ extern "C" ssize_t smash_readv(int fd, const struct iovec* iov, int iovcnt) {
 extern "C" ssize_t smash_writev(int fd, const struct iovec* iov, int iovcnt);
 SMASH_INTERPOSE(smash_writev, writev);
 extern "C" ssize_t smash_writev(int fd, const struct iovec* iov, int iovcnt) {
+    SG_GUARD(sg_nr_writev, fd, iov, iovcnt);
     return smash::vm::retryWithIovec(
         [&] { return reinterpret_cast<writev_fn>(smash_interpose_smash_writev.original)(fd, iov, iovcnt); },
         iov, iovcnt);
@@ -1345,6 +1513,7 @@ using pathint_fn = int(*)(const char*, int);
 extern "C" int smash_open(const char* path, int flags, ...);
 SMASH_INTERPOSE(smash_open, open);
 extern "C" int smash_open(const char* path, int flags, ...) {
+    SG_GUARD(sg_nr_open, path, flags);
     int mode = 0;
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
     SMASH_WARM(path);
@@ -1353,6 +1522,7 @@ extern "C" int smash_open(const char* path, int flags, ...) {
 extern "C" int smash_openat(int fd, const char* path, int flags, ...);
 SMASH_INTERPOSE(smash_openat, openat);
 extern "C" int smash_openat(int fd, const char* path, int flags, ...) {
+    SG_GUARD(sg_nr_openat, fd, path, flags);
     int mode = 0;
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
     SMASH_WARM(path);
@@ -1361,30 +1531,35 @@ extern "C" int smash_openat(int fd, const char* path, int flags, ...) {
 extern "C" int smash_rename(const char* a, const char* b);
 SMASH_INTERPOSE(smash_rename, rename);
 extern "C" int smash_rename(const char* a, const char* b) {
+    SG_GUARD(-1L, a, b);
     SMASH_WARM(a); SMASH_WARM(b);
     return reinterpret_cast<path2_fn>(smash_interpose_smash_rename.original)(a, b);
 }
 extern "C" int smash_unlink(const char* p);
 SMASH_INTERPOSE(smash_unlink, unlink);
 extern "C" int smash_unlink(const char* p) {
+    SG_GUARD(sg_nr_unlink, p);
     SMASH_WARM(p);
     return reinterpret_cast<path1_fn>(smash_interpose_smash_unlink.original)(p);
 }
 extern "C" int smash_rmdir(const char* p);
 SMASH_INTERPOSE(smash_rmdir, rmdir);
 extern "C" int smash_rmdir(const char* p) {
+    SG_GUARD(sg_nr_rmdir, p);
     SMASH_WARM(p);
     return reinterpret_cast<path1_fn>(smash_interpose_smash_rmdir.original)(p);
 }
 extern "C" int smash_mkdir(const char* p, mode_t m);
 SMASH_INTERPOSE(smash_mkdir, mkdir);
 extern "C" int smash_mkdir(const char* p, mode_t m) {
+    SG_GUARD(sg_nr_mkdir, p, m);
     SMASH_WARM(p);
     return reinterpret_cast<pathmode_fn>(smash_interpose_smash_mkdir.original)(p, m);
 }
 extern "C" int smash_access(const char* p, int m);
 SMASH_INTERPOSE(smash_access, access);
 extern "C" int smash_access(const char* p, int m) {
+    SG_GUARD(sg_nr_access, p, m);
     SMASH_WARM(p);
     return reinterpret_cast<pathint_fn>(smash_interpose_smash_access.original)(p, m);
 }
@@ -1392,10 +1567,118 @@ using fopen_fn = FILE*(*)(const char*, const char*);
 extern "C" FILE* smash_fopen(const char* p, const char* m);
 SMASH_INTERPOSE(smash_fopen, fopen);
 extern "C" FILE* smash_fopen(const char* p, const char* m) {
+    SG_GUARD(-1L, p, m);
     SMASH_WARM(p);
     return reinterpret_cast<fopen_fn>(smash_interpose_smash_fopen.original)(p, m);
 }
 #undef SMASH_WARM
+
+// ── posix_spawn / posix_spawnp / execv* ──────────────────────────────────
+//
+// posix_spawn copies in the path, argv / envp and their strings, and the
+// file-action and attribute objects. posix_spawn_file_actions_t and
+// posix_spawnattr_t are pointers to malloc'd objects (smash memory): the
+// file actions hold their paths inline; the attributes hold pointers to
+// more malloc'd blocks (port actions, MAC extensions, coalition / persona
+// info), which the kernel copies in as well -- scanned two levels deep.
+// posix_spawnp, execv, execvp and execvP live in libsystem_c and call
+// posix_spawn / execve inside the shared cache, where DYLD's interposition
+// does not reach, so they are wrapped here too (execve itself is generated).
+namespace {
+void sgSpawn(smash::sysguard::Guard& g, pid_t* pid, const char* path, const posix_spawn_file_actions_t* fa,
+             const posix_spawnattr_t* attr, char* const argv[], char* const envp[]) {
+    if (!smash::g_smash_vm_region) return;
+    const int saved = errno;
+    const uint64_t a[8] = {sgU(pid), sgU(path), sgU(fa), sgU(attr), sgU(argv), sgU(envp), 0, 0};
+    g.enter(sg_nr_posix_spawn, a);
+    uint64_t obj = 0;
+    if (fa && g.load(sgU(fa), sizeof(void*), &obj) && obj) g.scan(static_cast<uintptr_t>(obj), ~size_t{0}, 0);
+    if (attr && g.load(sgU(attr), sizeof(void*), &obj) && obj) g.scan(static_cast<uintptr_t>(obj), ~size_t{0}, 2);
+    errno = saved;
+}
+void sgExec(smash::sysguard::Guard& g, const char* path, char* const argv[], char* const envp[]) {
+    if (!smash::g_smash_vm_region) return;
+    const int saved = errno;
+    const uint64_t a[8] = {sgU(path), sgU(argv), sgU(envp), 0, 0, 0, 0, 0};
+    g.enter(sg_nr_execve, a);
+    errno = saved;
+}
+}  // namespace
+
+using posix_spawn_fn = int (*)(pid_t*, const char*, const posix_spawn_file_actions_t*, const posix_spawnattr_t*,
+                               char* const[], char* const[]);
+extern "C" int smash_posix_spawn(pid_t* pid, const char* path, const posix_spawn_file_actions_t* fa,
+                                 const posix_spawnattr_t* attr, char* const argv[], char* const envp[]);
+SMASH_INTERPOSE(smash_posix_spawn, posix_spawn);
+extern "C" int smash_posix_spawn(pid_t* pid, const char* path, const posix_spawn_file_actions_t* fa,
+                                 const posix_spawnattr_t* attr, char* const argv[], char* const envp[]) {
+    smash::sysguard::Guard g;
+    sgSpawn(g, pid, path, fa, attr, argv, envp);
+    return reinterpret_cast<posix_spawn_fn>(smash_interpose_smash_posix_spawn.original)(pid, path, fa, attr, argv, envp);
+}
+extern "C" int smash_posix_spawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t* fa,
+                                  const posix_spawnattr_t* attr, char* const argv[], char* const envp[]);
+SMASH_INTERPOSE(smash_posix_spawnp, posix_spawnp);
+extern "C" int smash_posix_spawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t* fa,
+                                  const posix_spawnattr_t* attr, char* const argv[], char* const envp[]) {
+    smash::sysguard::Guard g;
+    sgSpawn(g, pid, file, fa, attr, argv, envp);
+    return reinterpret_cast<posix_spawn_fn>(smash_interpose_smash_posix_spawnp.original)(pid, file, fa, attr, argv, envp);
+}
+
+// ioctl / fcntl: variadic, so hand-written (Apple arm64 passes variadic
+// arguments on the stack; the generated wrappers are fixed-arity). The
+// guard's fallback pins the argument: for ioctl, the size the command
+// encodes (IOCPARM_LEN, when IOC_IN / IOC_OUT is set) plus the heap pointers
+// in it; for fcntl (F_GETPATH's buffer, F_PREALLOCATE's fstore_t, ...), the
+// argument to the end of its heap object.
+using ioctl_fn = int (*)(int, unsigned long, ...);
+using fcntl_fn = int (*)(int, int, ...);
+extern "C" int smash_ioctl(int fd, unsigned long req, ...);
+SMASH_INTERPOSE(smash_ioctl, ioctl);
+extern "C" int smash_ioctl(int fd, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+    SG_GUARD(smash::sysguard::kDarwinIoctlNr, fd, req, arg);
+    return reinterpret_cast<ioctl_fn>(smash_interpose_smash_ioctl.original)(fd, req, arg);
+}
+extern "C" int smash_fcntl(int fd, int cmd, ...);
+SMASH_INTERPOSE(smash_fcntl, fcntl);
+extern "C" int smash_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+    SG_GUARD(-1L, fd, cmd, arg);
+    return reinterpret_cast<fcntl_fn>(smash_interpose_smash_fcntl.original)(fd, cmd, arg);
+}
+
+using execv_fn = int (*)(const char*, char* const[]);
+using execvP_fn = int (*)(const char*, const char*, char* const[]);
+extern "C" int smash_execv(const char* path, char* const argv[]);
+SMASH_INTERPOSE(smash_execv, execv);
+extern "C" int smash_execv(const char* path, char* const argv[]) {
+    smash::sysguard::Guard g;
+    sgExec(g, path, argv, *_NSGetEnviron());
+    return reinterpret_cast<execv_fn>(smash_interpose_smash_execv.original)(path, argv);
+}
+extern "C" int smash_execvp(const char* file, char* const argv[]);
+SMASH_INTERPOSE(smash_execvp, execvp);
+extern "C" int smash_execvp(const char* file, char* const argv[]) {
+    smash::sysguard::Guard g;
+    sgExec(g, file, argv, *_NSGetEnviron());
+    return reinterpret_cast<execv_fn>(smash_interpose_smash_execvp.original)(file, argv);
+}
+extern "C" int smash_execvP(const char* file, const char* search_path, char* const argv[]);
+SMASH_INTERPOSE(smash_execvP, execvP);
+extern "C" int smash_execvP(const char* file, const char* search_path, char* const argv[]) {
+    smash::sysguard::Guard g;
+    sgExec(g, file, argv, *_NSGetEnviron());
+    g.pinString(sgU(search_path));
+    return reinterpret_cast<execvP_fn>(smash_interpose_smash_execvP.original)(file, search_path, argv);
+}
 
 // ── mach_vm_allocate / mach_vm_deallocate ────────────────────────────────────
 //
@@ -1931,3 +2214,6 @@ static void smash_shutdown_compressor() {
     auto* heap = SmashRedirect::getHeap();
     if (heap) heap->shutdownCompressor();
 }
+
+// Firefox replace-malloc hook (replace_init): serve mozjemalloc's callers.
+#include "integrations/moz_replace_malloc.inc"

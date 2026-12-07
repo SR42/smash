@@ -1,0 +1,131 @@
+# linux_bindings.txt — glibc functions that get a generated syscall-guard
+# wrapper (tools/sysguard/gen_linux_wrappers.py -> src/sysguard/gen/linux_wrappers.inc).
+#
+# One function per line:
+#   name                      guard as SYS_name with the function's own arguments
+#   name = SYS_x(a0, 0, a1)   guard as SYS_x with these arguments (a0..a5 are the
+#                             function's; integers are constants)
+# A syscall the architecture does not have (e.g. SYS_chown on aarch64) is
+# guarded by the fallback: every argument pointing into smash memory pinned
+# to the end of its object.
+#
+# Every wrapper is declared long name(long a0, ..., long a5) and forwards the
+# six argument registers unchanged, which is ABI-correct for these functions
+# on x86-64 and aarch64 Linux (integer / pointer arguments only, variadic
+# ones included: Linux passes variadic integers in the same registers).
+#
+# Not here, and why:
+#   - smash already wraps it (src/linux_syscall_wrappers.cpp): read, write,
+#     recvmsg, open, stat, ioctl, syscall, execve, posix_spawn, ...
+#   - vDSO, no kernel copy: clock_gettime, clock_getres, gettimeofday, time, getcpu
+#   - clone: glibc's argument order is not the syscall's, and its child
+#     stack is not a buffer the kernel copies.
+#   - syslog: glibc's syslog() is the logging API, not the syslog syscall
+#     (klogctl).
+#   - timer_create / timer_gettime / timer_settime: x86-64 glibc's base
+#     version (GLIBC_2.2.5) is an older, incompatible ABI, and the plain
+#     export forwards to the default version. Not wrapped yet.
+
+acct
+adjtimex
+arch_prctl
+bind
+capget
+capset
+chown
+chroot
+clock_adjtime
+clock_nanosleep
+clock_settime
+connect
+copy_file_range
+delete_module
+epoll_ctl
+epoll_pwait2
+execveat
+faccessat
+fanotify_mark
+fchmodat
+fchownat
+fcntl
+fremovexattr
+fsetxattr
+futimesat
+getgroups
+getitimer
+getresgid
+getresuid
+getrlimit
+init_module
+inotify_add_watch
+lchown
+linkat
+lremovexattr
+lsetxattr
+memfd_create
+mincore
+mknod
+mknodat
+modify_ldt
+mount
+mq_notify
+mq_open
+mq_timedreceive
+mq_timedsend
+mq_unlink
+msgctl
+msgrcv
+msgsnd
+name_to_handle_at
+nanosleep
+open_by_handle_at
+pipe
+pipe2
+pivot_root
+prctl
+pread64
+process_vm_readv
+process_vm_writev
+ptrace
+pwrite64
+quotactl
+removexattr
+sched_getaffinity
+sched_getparam
+sched_rr_get_interval
+sched_setaffinity
+sched_setparam
+sched_setscheduler
+semctl
+semop
+semtimedop
+sendfile
+setdomainname
+setgroups
+sethostname
+setitimer
+setrlimit
+setsockopt
+settimeofday
+setxattr
+shmat
+shmctl
+shmdt
+signalfd = SYS_signalfd4(a0, a1, 8, a2)
+socketpair
+splice
+statfs
+swapoff
+swapon
+symlinkat
+sysinfo
+timerfd_gettime
+timerfd_settime
+times
+umount2
+uname
+ustat
+utime
+utimensat
+utimes
+vmsplice

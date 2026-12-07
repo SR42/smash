@@ -98,6 +98,8 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 
 | Variable | Meaning |
 |---|---|
+| `SMASH_SYSGUARD` | `0`: turn off the syscall guard (pins of the user memory interposed calls hand the kernel; agents/syscall-guard.md). A/B runs and negative controls. |
+| `SMASH_KPIN` | `0`: turn off the mach_msg / kevent kernel-write pins (agents/syscall-compat.md). |
 | `SMASH_ADAPTIVE_COLD`, `SMASH_ADAPTIVE_COLD_REF_MB` | Scale the cold floor down as residency grows past a reference size (experiment). |
 | `SMASH_AGE_DENSE_PCT`, `SMASH_AGE_SPARSE_PCT` | Parameters of the experimental `SMASH_AGE_ORDER` 4 / TAP sparse threshold. |
 | `SMASH_ARENA_TRACE` | Trace call-site arena routing. |
