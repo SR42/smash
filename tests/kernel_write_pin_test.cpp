@@ -38,7 +38,8 @@
 //
 // Runs under libsmash_testhooks (smash_test_page_state). Exit 0 = pass.
 // Before the fix every case fails (a lost message / event / descriptor);
-// SMASH_KPIN=0 restores the pre-fix behaviour as a negative control.
+// SMASH_KPIN=0 turns off the mach_msg / kevent pins (KernelGuard); the recvmsg and stream cases are
+// pinned by the syscall guard now, whose negative control is SMASH_SYSGUARD=0 (agents/syscall-guard.md).
 #include <atomic>
 #include <cerrno>
 #include <cstdint>

@@ -102,6 +102,12 @@ set(SMASH_BENCH_INCLUDE_DIRS
   # include path, or the build fails with "'::vsnprintf_' has not been declared".
   ${printf_SOURCE_DIR}
 )
+if(APPLE)
+  list(APPEND SMASH_BENCH_INCLUDE_DIRS ${SMASH_SYSGUARD_GEN_DIR})  # generated macOS sysguard descriptions
+endif()
+# smash's fault handler and heap call into the syscall guard (src/sysguard), a
+# static library: benches that compile smash's sources need it.
+link_libraries(smash_sysguard)
 
 # Helper to add a benchmark executable (linked against smash internals)
 function(smash_add_bench name source)

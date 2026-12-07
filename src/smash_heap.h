@@ -13,6 +13,7 @@
 #include "vm/vm_region.h"
 #include "vm/page_state.h"
 #include "vm/fault_handler.h"
+#include "sysguard/sysguard.h"
 #include "compress/compress_store.h"
 #include "compress/compress_engine.h"
 #include "compress/compressor_thread.h"
@@ -1569,6 +1570,25 @@ public:
                     return s_external_self_->compressor_.pinWaitPage(addr, *idx);
                 },
                 std::memory_order_release);
+            // Syscall guard (src/sysguard): a pointee with no length is
+            // pinned to the end of its heap object.
+            sysguard::install(sysguard::Hooks{
+                +[](uintptr_t a) -> bool { return s_external_self_->vm_region_.contains(a); },
+                +[](uintptr_t addr, size_t* idx) -> bool {
+                    return s_external_self_->compressor_.pinWaitPage(addr, *idx);
+                },
+                +[](size_t idx) { s_external_self_->compressor_.unpinWaitPage(idx); },
+                +[](uintptr_t a, uintptr_t* lo, uintptr_t* hi) -> bool {
+                    return s_external_self_->objectBounds(a, lo, hi);
+                },
+                +[](uintptr_t a) -> bool {
+                    auto& vm = s_external_self_->vm_region_;
+                    return vm.contains(a) &&
+                           s_external_self_->page_states_.get(vm.pageIndex(a)) == PageState::ACTIVE;
+                },
+                +[]() -> bool { return vm::FaultHandler::ensureOwnedSegv(); },
+                +[]() -> uintptr_t { return threadStackBase(); },
+                +[]() -> bool { return isCompressorThread(); }});
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -2060,6 +2080,32 @@ public:
             this->free(old_ptr);
         }
         return new_ptr;
+    }
+
+    // Bounds of the smash heap object containing addr (any interior address).
+    // A slab slot, or a large allocation. False for memory that is not in a
+    // smash object (foreign pointers, externally tracked mappings). The span
+    // descriptor is never freed, so a racing free yields stale but harmless
+    // bounds (the syscall guard only over-pins).
+    bool objectBounds(uintptr_t addr, uintptr_t* lo, uintptr_t* hi) {
+        Span* span;
+        if (vm_region_.inContigArena(addr) && vm_region_.hasSpanTable()) [[likely]] {
+            span = vm_region_.getSpan(vm_region_.contigPageIndex(addr));
+        } else {
+            span = page_map_.get(addr);
+        }
+        if (!span || !span->contains(reinterpret_cast<void*>(addr))) return false;
+        const auto base = reinterpret_cast<uintptr_t>(span->base);
+        if (span->is_large) {
+            *lo = base;
+            *hi = base + span->large_size;
+            return addr < *hi;
+        }
+        if (!span->object_size) return false;
+        const uintptr_t s = base + span->slotOf(addr - base) * span->object_size;
+        *lo = s;
+        *hi = s + span->object_size;
+        return true;
     }
 
     size_t getSize(void* ptr) {

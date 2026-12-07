@@ -1,0 +1,41 @@
+# darwin_overrides.txt — corrections to tools/sysguard/gen_darwin.py's derived
+# descriptions of libsystem_kernel's functions.
+#
+#   handwrapped NAME...     described, but interposed by a hand-written wrapper
+#                           (src/smash_heap.cpp), which calls the guard itself
+#   exclude PATTERN...      neither described nor wrapped (fnmatch patterns)
+#   opaque STRUCT.FIELD...  a pointer field the kernel never dereferences
+#   arg FN I SPEC           argument I of FN: none | str | len=J (bytes in arg J)
+
+# smash's hand-written interposers (src/smash_heap.cpp).
+handwrapped read write pread pwrite readv writev recv send recvfrom sendto recvmsg sendmsg
+handwrapped poll kevent kevent64 fstat fstatfs stat lstat fstatat readlink readlinkat
+handwrapped preadv pwritev getattrlist getattrlistbulk waitid wait4 statvfs fstatvfs getrusage
+handwrapped open openat rename unlink rmdir mkdir access posix_spawn
+
+# Hand-written, and keep their own kernel-write pins (src/wait_pin.h KernelGuard):
+# the receive and aux buffers, and the MACH_RCV_MSG registrations.
+exclude mach_msg mach_msg_overwrite mach_msg2_internal
+
+# The rest of smash's interposers: memory management, signal state, stdio.
+exclude mmap munmap madvise mprotect mlock mlockall minherit sigaltstack sigprocmask pthread_sigmask
+exclude mach_vm_allocate mach_vm_deallocate vm_allocate vm_deallocate fread fgets fgetc getc fwrite fflush fopen
+
+# Memory management and signal state the kernel does not copy through.
+exclude posix_madvise munlock munlockall msync mincore sigaction sigsuspend sigpending sigwait
+exclude fork vfork _exit exit __exit
+
+# User-space only: no kernel entry (posix_spawn's object builders, MIG helpers, vouchers).
+exclude posix_spawn_file_actions_* posix_spawnattr_* mig_* voucher_mach_msg_* mach_error mach_msg_destroy
+
+# User cookies the kernel passes back untouched.
+opaque kevent.udata kevent64_s.udata kevent_qos_s.udata sigval.sival_ptr
+
+# Element counts in unnamed int parameters.
+arg readv 1 count=2
+arg writev 1 count=2
+arg preadv 1 count=2
+arg pwritev 1 count=2
+arg connectx 4 count=5
+# Byte sizes in int parameters.
+arg getfsstat 0 len=1

@@ -24,6 +24,7 @@
 
 #include "smash/config.h"
 #include "vm_region.h"
+#include "../sysguard/sysguard.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -84,10 +85,20 @@ inline void warmString(const char* s, VmRegion* vm) {
     while (*p) ++p;
 }
 
+// The iovec array comes from the app and the call just failed with EFAULT:
+// it may be the bad pointer. Read it with the syscall guard's fault-safe
+// loads (a plain load here crashed recvmsg(msg_iov = 0x10) instead of
+// returning EFAULT; tests/sysguard_mac_test bad_pointers).
 inline void walkIovecForFault(const struct iovec* iov, int iovcnt, VmRegion* vm) {
+    sysguard::Guard g;
+    const auto base = reinterpret_cast<uintptr_t>(iov);
     for (int i = 0; i < iovcnt; ++i) {
-        if (iov[i].iov_base && iov[i].iov_len)
-            walkPagesForFault(iov[i].iov_base, iov[i].iov_len, vm);
+        uint64_t b = 0, l = 0;
+        const uintptr_t e = base + static_cast<uintptr_t>(i) * sizeof(struct iovec);
+        if (!g.load(e + offsetof(struct iovec, iov_base), sizeof(void*), &b) ||
+            !g.load(e + offsetof(struct iovec, iov_len), sizeof(size_t), &l))
+            return;
+        if (b && l) walkPagesForFault(reinterpret_cast<void*>(static_cast<uintptr_t>(b)), static_cast<size_t>(l), vm);
     }
 }
 

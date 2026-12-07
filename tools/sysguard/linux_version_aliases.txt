@@ -1,0 +1,51 @@
+# linux_version_aliases.txt — interposed functions with a hand-written wrapper
+# (src/linux_syscall_wrappers.cpp, or alloc8's) that libc also defines at
+# versions newer than the base. For each such version gen_linux_wrappers.py
+# emits an alias, name@VERSION, that tail-jumps to the plain wrapper: one
+# instruction, so the arguments (stack, variadic) and the return address are
+# untouched. Every version listed has the same ABI as the default one.
+#
+# tests/ci/check_symbol_versions.py fails when an interposed name misses a
+# libc version; add the name here (and its versions to glibc_versions.txt).
+__fxstatat
+__fxstatat64
+accept4
+aligned_alloc
+epoll_pwait
+fgetxattr
+flistxattr
+getrandom
+getxattr
+lgetxattr
+listxattr
+llistxattr
+mkdirat
+mlock2
+openat
+openat64
+ppoll
+prlimit64
+readlinkat
+recvmmsg
+renameat
+renameat2
+sendmmsg
+unlinkat
+epoll_wait
+execvpe
+fstat
+fstat64
+fstatat
+fstatat64
+getdents64
+lstat
+lstat64
+posix_spawn
+posix_spawnp
+preadv
+preadv2
+pwritev
+pwritev2
+stat
+stat64
+statx

@@ -298,18 +298,23 @@
     # _ZN3tbb6detail2r122cache_aligned_allocateEm;
     # _ZN3tbb6detail2r124cache_aligned_deallocateEPv;
 
+    # Syscall-guard wrappers (src/sysguard/linux_wrappers.cpp, generated)
+    @SMASH_SG_BASE_SYMS@
+
   local:
     *;
 };
 
-# libevent requests epoll_wait@GLIBC_2.3.2
-# Aliases epoll_wait_232/epoll_pwait_232 provide these versioned symbols
+# Syscall-guard wrappers at the newer glibc versions they also exist at
+# (generated; see tools/sysguard/gen_linux_wrappers.py). The @SMASH_SG_SYMS_*@
+# placeholders in the nodes below carry the ones for versions this script
+# already has a node for.
+@SMASH_SG_NODES@
+
+# libevent requests epoll_wait@GLIBC_2.3.2 (alias generated, see @SMASH_SG_SYMS_*@).
 GLIBC_2.3.2 {
   global:
-    epoll_wait;
-    epoll_pwait;
-    epoll_wait_232;
-    epoll_pwait_232;
+    @SMASH_SG_SYMS_GLIBC_2_3_2@
     @SMASH_COND_SYMS_232@
 } @SMASH_GLIBC_BASE_VERSION@;
 
@@ -320,32 +325,24 @@ GLIBC_2.3.2 {
 # Export at both versions so we win regardless of binding age.
 GLIBC_2.28 {
   global:
-    statx;
-    statx_228;
+    @SMASH_SG_SYMS_GLIBC_2_28@
 } @SMASH_GLIBC_BASE_VERSION@;
 
 GLIBC_2.10 {
   global:
-    preadv;
-    pwritev;
-    preadv_210;
-    pwritev_210;
+    @SMASH_SG_SYMS_GLIBC_2_10@
 } @SMASH_GLIBC_BASE_VERSION@;
 
 GLIBC_2.26 {
   global:
-    preadv2;
-    pwritev2;
-    preadv2_226;
-    pwritev2_226;
+    @SMASH_SG_SYMS_GLIBC_2_26@
     # alloc8's reallocarray@GLIBC_2.26 export (glibc_versions.cpp)
     alloc8_reallocarray_glibc226;
 } GLIBC_2.10;
 
 GLIBC_2.30 {
   global:
-    getdents64;
-    getdents64_230;
+    @SMASH_SG_SYMS_GLIBC_2_30@
     pthread_cond_clockwait;
     pthread_mutex_clocklock;
     pthread_rwlock_clockrdlock;
@@ -353,31 +350,29 @@ GLIBC_2.30 {
     sem_clockwait;
 } GLIBC_2.28;
 
+# x86-64 binaries reference execvpe@GLIBC_2.11 and posix_spawn{,p}@GLIBC_2.15;
+# without these nodes the wrappers were bypassed (aliases generated).
+GLIBC_2.11 {
+  global:
+    @SMASH_SG_SYMS_GLIBC_2_11@
+} @SMASH_GLIBC_BASE_VERSION@;
+
+GLIBC_2.15 {
+  global:
+    @SMASH_SG_SYMS_GLIBC_2_15@
+} GLIBC_2.11;
+
 # pthread_sigmask moved into libc in glibc 2.32 and binaries built since
 # reference pthread_sigmask@GLIBC_2.32 (see linux_syscall_wrappers.cpp).
 GLIBC_2.32 {
   global:
+    @SMASH_SG_SYMS_GLIBC_2_32@
     pthread_sigmask_232;
 } @SMASH_GLIBC_BASE_VERSION@;
 
 GLIBC_2.33 {
   global:
-    fstat;
-    fstat64;
-    stat;
-    stat64;
-    lstat;
-    lstat64;
-    fstatat;
-    fstatat64;
-    fstat_233;
-    fstat64_233;
-    stat_233;
-    stat64_233;
-    lstat_233;
-    lstat64_233;
-    fstatat_233;
-    fstatat64_233;
+    @SMASH_SG_SYMS_GLIBC_2_33@
 } @SMASH_GLIBC_BASE_VERSION@;
 
 # C++ operator new/delete with libstdc++ versioning
@@ -448,6 +443,7 @@ LIBURING_2.0 {
 # (linux_threads_glibc234.cpp, enabled by ALLOC8_GLIBC_SYMVER_DEFINITIONS).
 GLIBC_2.34 {
   global:
+    @SMASH_SG_SYMS_GLIBC_2_34@
     pthread_cond_clockwait_234;
     pthread_mutex_timedlock_234;
     pthread_mutex_clocklock_234;
@@ -468,6 +464,7 @@ GLIBC_2.34 {
 # them at that version too (glibc_versions.cpp).
 GLIBC_2.43 {
   global:
+    @SMASH_SG_SYMS_GLIBC_2_43@
     alloc8_free_sized_glibc243;
     alloc8_free_aligned_sized_glibc243;
 } GLIBC_2.34;

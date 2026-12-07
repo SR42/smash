@@ -15,6 +15,14 @@ set(SMASH_TEST_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/../src
   ${printf_SOURCE_DIR}
 )
+if(APPLE)
+  list(APPEND SMASH_TEST_INCLUDE_DIRS ${SMASH_SYSGUARD_GEN_DIR})  # generated macOS sysguard descriptions
+endif()
+
+# smash's fault handler calls the syscall guard's probeFixup, so every test
+# that compiles smash's headers needs the guard's static library (a static
+# archive: tests that do not reference it pull nothing in).
+link_libraries(smash_sysguard)
 
 # Helper to add a test executable. Tests transitively pull in headers that
 # depend on the mpaland/printf TU (via util/safe_printf.h), so every test
@@ -1376,6 +1384,47 @@ endforeach()
 # Under libsmash_testhooks for smash_test_page_state. Heap cases use >= 1 MiB
 # buffers, so they run in both modes; mach_rcv_aux's buffer is a 128-byte
 # malloc, smash memory only in full mode.
+# The generic syscall guard (src/sysguard): posix_spawn file actions, raw
+# syscall() execve / recvmsg (nested and consuming), ioctl output, and invalid
+# nested pointers (EFAULT, no crash). Each case parks the user memory on a
+# compressed page first. Linux for now (the macOS descriptions come next).
+if(NOT APPLE)
+  add_executable(sysguard_test sysguard_test.cpp)
+  set_target_properties(sysguard_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(sysguard_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_sg_case spawn_file_actions raw_execve raw_recvmsg_control raw_nested ioctl_out bad_pointers generated foreign_handler)
+    add_test(NAME test_sysguard_${_sg_case}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_DEFER_PHASES_MS=0"
+        "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_MADVISE_TICKS=5"
+        $<TARGET_FILE:sysguard_test> ${_sg_case})
+    set_tests_properties(test_sysguard_${_sg_case} PROPERTIES TIMEOUT 120)
+  endforeach()
+  # Every libc function libsmash interposes is exported at every version
+  # libc defines for it (else binaries linked against that version bypass
+  # the wrapper silently).
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME test_symbol_versions
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/ci/check_symbol_versions.py $<TARGET_FILE:smash>)
+  endif()
+endif()
+
+if(APPLE)
+  # The generic syscall guard on macOS (descriptions generated from the SDK):
+  # posix_spawn file actions, execve argv, ioctl output, generated wrappers,
+  # a pointer nested in struct aiocb, invalid nested pointers, and an app
+  # that replaced smash's fault handlers.
+  add_executable(sysguard_mac_test sysguard_mac_test.cpp)
+  set_target_properties(sysguard_mac_test PROPERTIES CXX_STANDARD 20)
+  foreach(_sg_case spawn_file_actions execve_argv ioctl_out generated aio_buf bad_pointers foreign_handler)
+    add_test(NAME test_sysguard_${_sg_case}
+      COMMAND ${CMAKE_COMMAND} -E env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0"
+        "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_MADVISE_TICKS=5"
+        $<TARGET_FILE:sysguard_mac_test> ${_sg_case})
+    set_tests_properties(test_sysguard_${_sg_case} PROPERTIES TIMEOUT 120)
+  endforeach()
+endif()
+
 add_executable(kernel_write_pin_test kernel_write_pin_test.cpp)
 set_target_properties(kernel_write_pin_test PROPERTIES CXX_STANDARD 20)
 target_link_libraries(kernel_write_pin_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
