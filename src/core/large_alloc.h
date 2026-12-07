@@ -43,16 +43,42 @@ public:
     static constexpr size_t kMaxPages = (size_t{8} << 20) / kPageSize;
     static constexpr int kDepth = 32;
     static constexpr size_t kMaxBytesDefault = 32ull << 20;
-    // SMASH_LARGE_CACHE_MB=N overrides the byte cap (0 disables the cache).
-    static size_t maxBytes() {
-        static std::atomic<size_t> cached{~size_t{0}};
+    // The byte cap: max(32 MiB, live large bytes / liveFraction()). A fixed
+    // 32 MiB starved programs that churn large blocks from many threads
+    // (#177: 16 threads freeing 1-4 MiB blocks overflowed it on nearly every
+    // free; the overflow was decommitted and the next malloc refaulted every
+    // page, 12x slower, and at 192 threads the decommit backlog held 3.5x
+    // glibc's RSS). Scaling with what the program holds keeps the cache a
+    // bounded fraction of its large footprint; purgeIdle() still returns
+    // blocks a bucket has not reused for kIdleTicks.
+    // SMASH_LARGE_CACHE_MB=N sets a fixed cap instead (0 disables the cache).
+    // SMASH_LARGE_CACHE_FRAC=N: cap = live / N (default 1). The #177 workload,
+    // 16 threads: N=1 495k iterations / 568 MiB peak, N=2 362k / 525 MiB,
+    // N=4 116k / 439 MiB (glibc 1.65M / 467 MiB; the fixed 32 MiB: 29k / 374 MiB).
+    static size_t liveFraction() {
+        static const size_t f = [] { const char* e = std::getenv("SMASH_LARGE_CACHE_FRAC"); return e && std::atol(e) > 0 ? static_cast<size_t>(std::atol(e)) : size_t{1}; }();
+        return f;
+    }
+    static size_t fixedCap() {  // ~0: no fixed cap (scale with live bytes)
+        static std::atomic<size_t> cached{~size_t{0} - 1};
         size_t v = cached.load(std::memory_order_relaxed);
-        if (v == ~size_t{0}) [[unlikely]] {
+        if (v == ~size_t{0} - 1) [[unlikely]] {
             const char* e = std::getenv("SMASH_LARGE_CACHE_MB");
-            v = e ? static_cast<size_t>(std::atol(e)) << 20 : kMaxBytesDefault;
+            v = e ? static_cast<size_t>(std::atol(e)) << 20 : ~size_t{0};
             cached.store(v, std::memory_order_relaxed);
         }
         return v;
+    }
+    size_t maxBytes() const {
+        const size_t fixed = fixedCap();
+        if (fixed != ~size_t{0}) return fixed;
+        const size_t scaled = live_.load(std::memory_order_relaxed) / liveFraction();
+        return scaled > kMaxBytesDefault ? scaled : kMaxBytesDefault;
+    }
+    // Large bytes the program currently holds (LargeAlloc allocate / free).
+    void noteLive(size_t bytes, bool alloc) {
+        if (alloc) live_.fetch_add(bytes, std::memory_order_relaxed);
+        else live_.fetch_sub(bytes, std::memory_order_relaxed);
     }
     static constexpr uint32_t kIdleTicks = 2;  // compressor ticks (kCompressIntervalMs = 1 s)
 
@@ -160,6 +186,7 @@ private:
 
     Bucket buckets_[kUsedBuckets + 1];
     std::atomic<size_t> bytes_{0};
+    std::atomic<size_t> live_{0};
 };
 
 class LargeAlloc {
@@ -293,6 +320,7 @@ public:
 
         if (!span) span = newSpanDescriptor();
         span->initLarge(mem, size, num_pages, arena_id);
+        cache_.noteLive(static_cast<size_t>(num_pages) * kPageSize, true);
 
         // O(1) registration: only register the first page. The Span contains
         // page_count so we can compute the full range from just the base.
@@ -304,6 +332,7 @@ public:
     void deallocate(Span* span) {
         void* base = span->base;
         size_t num_pages = span->page_count;
+        cache_.noteLive(num_pages * kPageSize, false);
 
         // O(1) clear: only clear the first page (matches O(1) registration).
         // Must clear BEFORE releasing pages to prevent race with reallocation.

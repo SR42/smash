@@ -1000,6 +1000,10 @@ private:
             if (self_mem_fds_[i] < 0)
                 self_mem_fds_[i] = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
         if (self_mem_fd_ < 0) self_mem_fd_ = self_mem_fds_[0];
+        // uffd mode: the zero-fill of a (partly) resident range scans for its
+        // holes (vm::uffdZeroFill, #177). Opened here for the same reason.
+        if (vm::g_uffd_pagemap_fd < 0)
+            vm::g_uffd_pagemap_fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/pagemap", O_RDONLY | O_CLOEXEC));
 #endif
     }
     // Fork child: the inherited fds name the parent's memory.
@@ -1010,6 +1014,10 @@ private:
             self_mem_fds_[i] = -1;
             new (&self_mem_locks_[i]) smash::Spinlock();  // another thread may have held it across fork
         }
+        // Same for the pagemap fd: it names the parent's page tables, whose
+        // holes are not the child's. Reopened with the others (openSelfMemFds).
+        if (vm::g_uffd_pagemap_fd >= 0) syscall(SYS_close, vm::g_uffd_pagemap_fd);
+        vm::g_uffd_pagemap_fd = -1;
 #endif
     }
     ssize_t selfMemPwrite(const void* p, size_t n, off_t off) {

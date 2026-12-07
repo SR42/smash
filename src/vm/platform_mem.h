@@ -109,6 +109,98 @@ inline bool uffdMoveSupported() {
 inline int g_uffd_fd = -1;
 inline bool g_uffd_wp = false;  // arena also registered for (async) uffd-wp
 inline uintptr_t g_uffd_lo = 0, g_uffd_hi = 0;
+// /proc/self/pagemap, opened by the compressor in uffd mode before any
+// sandbox can exist and reopened in a fork child (CompressorThread::
+// openSelfMemFds): PAGEMAP_SCAN finds the holes of a range in one ioctl. -1:
+// not available (pre-6.7 kernels answer ENOTTY; then the slow path below).
+inline int g_uffd_pagemap_fd = -1;
+
+namespace uffd_detail {
+#if defined(__linux__)
+inline void resolveWp(uintptr_t lo, uintptr_t hi) {
+    if (!g_uffd_wp) return;
+    // A zap (MADV_DONTNEED) of a uffd-wp'd PTE leaves a wp marker, which
+    // ZEROPAGE refuses (EEXIST) while the access still faults MISSING:
+    // resolving wp over the range clears the markers first.
+    struct { uint64_t start, len, mode; } w{lo, hi - lo, 0};
+    // _IOWR(0xAA, 0x06, struct uffdio_writeprotect) = UFFDIO_WRITEPROTECT
+    const unsigned long kWp = (3UL << 30) | (sizeof(w) << 16) | (0xAAUL << 8) | 0x06UL;
+    (void)syscall(SYS_ioctl, g_uffd_fd, kWp, &w);
+}
+// UFFDIO_ZEROPAGE over [lo, hi), page by page past present pages. Returns
+// false if it stopped at a page not registered with smash's uffd.
+inline bool zeroPages(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
+    while (lo < hi) {
+        struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
+        // _IOWR(0xAA, 0x04, struct uffdio_zeropage) = UFFDIO_ZEROPAGE
+        const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
+        if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return true;
+        if (z.zeropage > 0) { lo += static_cast<uintptr_t>(z.zeropage); continue; }
+        if (errno == EAGAIN) continue;
+        if (stop_unregistered && (errno == ENOENT || errno == EINVAL || errno == ESRCH)) return false;
+        lo += ps;  // EEXIST (page present): skip this page
+    }
+    return true;
+}
+// The holes (neither present nor swapped) of [lo, hi), each zero-filled.
+// False if PAGEMAP_SCAN is unavailable (the caller falls back).
+inline bool zeroHoles(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
+    if (g_uffd_pagemap_fd < 0) return false;
+    struct Region { uint64_t start, end, categories; };
+    struct ScanArg {  // struct pm_scan_arg (Linux 6.7 uAPI)
+        uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages;
+        uint64_t category_inverted, category_mask, category_anyof_mask, return_mask;
+    };
+    constexpr uint64_t kPresent = 1ULL << 3, kSwapped = 1ULL << 4;  // PAGE_IS_PRESENT / PAGE_IS_SWAPPED
+    // _IOWR('f', 16, struct pm_scan_arg) = PAGEMAP_SCAN
+    const unsigned long kScan = (3UL << 30) | (sizeof(ScanArg) << 16) | (static_cast<unsigned long>('f') << 8) | 16UL;
+    constexpr size_t kVec = 32;
+    Region vec[kVec];
+    uint64_t start = lo;
+    while (start < hi) {
+        ScanArg a{};
+        a.size = sizeof(a);
+        a.start = start;
+        a.end = hi;
+        a.vec = reinterpret_cast<uintptr_t>(vec);
+        a.vec_len = kVec;
+        a.category_inverted = kPresent | kSwapped;
+        a.category_mask = kPresent | kSwapped;
+        a.return_mask = kPresent | kSwapped;
+        const long n = syscall(SYS_ioctl, g_uffd_pagemap_fd, kScan, &a);
+        if (n < 0) return start != lo ? (zeroPages(start, hi, ps, stop_unregistered), true) : false;
+        for (long r = 0; r < n; ++r)
+            if (!zeroPages(vec[r].start, vec[r].end, ps, stop_unregistered)) return true;
+        if (a.walk_end <= start) break;
+        start = a.walk_end;
+    }
+    return true;
+}
+inline void zeroFill(uintptr_t lo, uintptr_t hi, bool stop_unregistered) {
+    const uintptr_t ps = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    lo &= ~(ps - 1);
+    if (hi <= lo) return;
+    resolveWp(lo, hi);
+    // One ZEROPAGE over the whole range first: a fresh range is all holes.
+    struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
+    const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
+    if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return;
+    if (z.zeropage > 0) lo += static_cast<uintptr_t>(z.zeropage);
+    else if (errno == EAGAIN) {}
+    else if (errno != EEXIST) {
+        if (stop_unregistered) return;
+        lo += ps;
+    }
+    if (lo >= hi) return;
+    // A present page: the range is (partly) resident, e.g. a large block the
+    // app just wrote, cached on free. Page by page that is one failing ioctl
+    // per present page (#177: 1024 per freed 4 MiB block, 26-56x slower than
+    // glibc). Scan for the holes instead.
+    if (!zeroHoles(lo, hi, ps, stop_unregistered)) zeroPages(lo, hi, ps, stop_unregistered);
+}
+#endif
+}  // namespace uffd_detail
+
 // Map every MISSING page of [lo, hi) to the zero page. Present pages (and
 // swap entries) are skipped. Stops at the first page that is not registered
 // with smash's uffd (ENOENT / EINVAL): the caller passes ranges it knows are
@@ -116,22 +208,7 @@ inline uintptr_t g_uffd_lo = 0, g_uffd_hi = 0;
 inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi) {
 #if defined(__linux__)
     if (g_uffd_fd < 0 || hi <= lo) return;
-    const uintptr_t ps = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    lo &= ~(ps - 1);
-    if (g_uffd_wp) {
-        struct { uint64_t start, len, mode; } w{lo, hi - lo, 0};
-        const unsigned long kWp = (3UL << 30) | (sizeof(w) << 16) | (0xAAUL << 8) | 0x06UL;
-        (void)syscall(SYS_ioctl, g_uffd_fd, kWp, &w);
-    }
-    while (lo < hi) {
-        struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
-        const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
-        if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return;
-        if (z.zeropage > 0) { lo += static_cast<uintptr_t>(z.zeropage); continue; }
-        if (errno == EAGAIN) continue;
-        if (errno == ENOENT || errno == EINVAL || errno == ESRCH) return;
-        lo += ps;  // EEXIST (page present): skip this page
-    }
+    uffd_detail::zeroFill(lo, hi, true);
 #else
     (void)lo; (void)hi;
 #endif
@@ -143,26 +220,8 @@ inline void uffdZeroFill(void* addr, size_t size) {
     uintptr_t lo = reinterpret_cast<uintptr_t>(addr), hi = lo + size;
     if (lo < g_uffd_lo) lo = g_uffd_lo;
     if (hi > g_uffd_hi) hi = g_uffd_hi;
-    const uintptr_t ps = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    lo &= ~(ps - 1);
-    if (g_uffd_wp) {
-        // A zap (MADV_DONTNEED) of a uffd-wp'd PTE leaves a wp marker, which
-        // ZEROPAGE refuses (EEXIST) while the access still faults MISSING:
-        // resolving wp over the range clears the markers first.
-        struct { uint64_t start, len, mode; } w{lo, hi - lo, 0};
-        // _IOWR(0xAA, 0x06, struct uffdio_writeprotect) = UFFDIO_WRITEPROTECT
-        const unsigned long kWp = (3UL << 30) | (sizeof(w) << 16) | (0xAAUL << 8) | 0x06UL;
-        (void)syscall(SYS_ioctl, g_uffd_fd, kWp, &w);
-    }
-    while (lo < hi) {
-        struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
-        // _IOWR(0xAA, 0x04, struct uffdio_zeropage) = UFFDIO_ZEROPAGE
-        const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
-        if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return;
-        if (z.zeropage > 0) { lo += static_cast<uintptr_t>(z.zeropage); continue; }
-        if (errno == EAGAIN) continue;
-        lo += ps;  // EEXIST (page present) or other: skip this page
-    }
+    if (hi <= lo) return;
+    uffd_detail::zeroFill(lo, hi, false);
 #else
     (void)addr; (void)size;
 #endif
