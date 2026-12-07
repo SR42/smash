@@ -38,6 +38,8 @@ function(smash_add_test name source)
 endfunction()
 
 smash_add_test(test_size_classes test_size_classes.cpp)
+# #177: the large-block cache cap scales with live large bytes.
+smash_add_test(test_large_cache_cap test_large_cache_cap.cpp)
 smash_add_test(test_bootstrap test_bootstrap.cpp)
 smash_add_test(test_span test_span.cpp)
 smash_add_test(test_slab test_slab.cpp)
