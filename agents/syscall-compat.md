@@ -28,20 +28,17 @@ Linux returns the partial count in the multi-page cases and keeps the fds queued
 
 The hidden buffer: every `MACH_RCV_VOUCHER` receive (CoreFoundation's run loop passes it on every iteration) becomes a libsyscall vector receive whose 128-byte aux buffer is `malloc`'d once per thread and cached in TSD slot `__TSD_MACH_MSG_AUX` (`libsyscall/mach/mach_msg.c`). Under interposition that is smash memory. The receive buffer itself is on CF's stack.
 
-`KernelGuard` pins every page under those buffers for the call, with the same per-page pin the futex waits use: settled resident and writable, never compressed or protected while pinned. It pins at most 32 pages; pages over the cap are only write-touched. It covers:
+All of these are now covered by the generic syscall guard (`src/sysguard`, [syscall-guard.md](syscall-guard.md)), which pins every page any interposed call's description says the kernel touches, for every call. `KernelGuard` remains for what the descriptions do not express: it pins every page under the buffers below for the call, with the same per-page pin the futex waits use (settled resident and writable, never compressed or protected while pinned). It pins at most 32 pages; pages over the cap are only write-touched. It covers:
 - `mach_msg` / `mach_msg_overwrite` / `mach_msg2_internal`: the receive buffer, the aux buffer, and the send buffer and OOL regions;
-- `kevent` / `kevent64`: the event list;
-- `recvmsg`: the msghdr, `msg_name`, `msg_control`, and the data iov when a control buffer is given;
-- `recvfrom`: the source address;
-- macOS stream I/O (`read`, `write`, `readv`, `writev`, `recv`, `send`, `recvfrom`, `sendto`, `recvmsg`, `sendmsg`): data buffers spanning two or more pages, or several iovecs (`KernelGuardIo`, up to 64 pages). A one-page buffer fails before anything moves, so it keeps the retry; `pread`/`pwrite` retries are idempotent.
+- `kevent` / `kevent64`: the event list.
 
-`EVFILT_MACHPORT` `MACH_RCV_MSG` buffers stay pinned while they are registered (`EV_ADD` .. `EV_DELETE`, a 64-entry table). Phase 3 holds the page lock across its `PROT_READ` mprotect, so a pin can never be overtaken by an arm already in flight. `SMASH_KPIN=0` turns the pins off.
+`EVFILT_MACHPORT` `MACH_RCV_MSG` buffers stay pinned while they are registered (`EV_ADD` .. `EV_DELETE`, a 64-entry table). Phase 3 holds the page lock across its `PROT_READ` mprotect, so a pin can never be overtaken by an arm already in flight. `SMASH_KPIN=0` turns these pins off; the recvmsg / recvfrom / stream I/O cases are the syscall guard's now (`SMASH_SYSGUARD=0` is their negative control).
 
 Firefox full mode hit these: run loops losing messages until CF trapped in `__CFRunLoopServiceMachPort`, the IPC I/O thread losing a wakeup and the parent hanging in `WaitForLaunchSync`, and `IPC::ChannelPosix` losing the fd of each content process's first message ("Message needs unreceived descriptors", child exits). Regression tests: `test_kernel_write_*`.
 
 Measuring this under a debugger is misleading: with lldb attached every SIGSEGV/SIGBUS smash takes goes to debugserver first (~1.5 ms per fault instead of ~4 us), which stalls full mode by itself. Test harnesses should keep crash reports away with a task exception-port launcher (EXC_CRASH / EXC_CORPSE_NOTIFY, inherited by children) instead.
 
-Not covered (measured or expected to fail the same way, not seen in Firefox): `posix_spawn` with argv/envp on a `PROT_NONE` page returns `EFAULT` (retry-safe, not interposed); `accept` address output; `recvmmsg`; libdispatch's intra-libsystem `kevent_qos`/`kevent_id` (not interposable).
+Not covered: libdispatch's intra-libsystem `kevent_qos`/`kevent_id` (not interposable). `posix_spawn` argv/envp, `accept` / `recvmmsg` addresses and the rest of the earlier list are the syscall guard's now.
 
 The PageState CAS + per-page lock are sufficient for correctness — there is no separate pin counter. The fault handler takes the same per-page lock as the compressor's `transition(ACTIVE -> COMPRESSING)`, so syscall-retry -> walk -> fault -> handler -> decompress -> retry is correct without a pin counter.
 
