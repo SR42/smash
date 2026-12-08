@@ -1041,6 +1041,37 @@ glibc alone: 1.3 MiB and 69 faults. Still there: the seeding reads worker
 0's table once per worker made after it (0.6 ms and 230 faults of the 7.9 ms
 here, all of it for nothing when no profile was loaded).
 
+That version kept the memory for eight seconds. Every eighth tick the
+coordinator recomputes each bucket's efficiency and budget hint
+(`recomputeMarginalEfficiency`) and stored both in every bucket of every
+worker, 0 over 0 for all but the few in use, which is enough to make each
+page the process's own. Found by measuring the fixed library against the
+commits before each regression, not against its parent: the cold-heap floor
+had not moved. The recompute now stores a value only where it differs:
+
+| | before | lazy table | + stores only changes |
+|---|---|---|---|
+| idle process, RSS after 18 s | 23.8 MiB | 23.9 MiB | 9.6 MiB |
+| 256 MiB heap gone cold, RSS floor | 64.8 MiB | 64.9 MiB | 50.6 MiB |
+| the same, of the peak | 23.2 % | 24.4 % | 19.1 % |
+
+**Against the commits before each step** (same harness, interleaved, medians
+of 9 for the first two rows, 11 for the third and 5 for the last two; "before the step" is the parent
+of the first commit the sweep named):
+
+| | before the step | at 240f5bd | fixed | upstream 8778440 |
+|---|---|---|---|---|
+| `malloc(2 MiB)` + `free` | 16.5 us (d5ab56d; fork point 11.9) | 37.9 us | 12.1 us | 7.7 us |
+| `malloc(64)` + `free` | 13.9 ns (2722f2f), 11.2 ns (18a5bb6) | 12.3 ns | 7.2 ns | 6.0 ns |
+| process start to exit | 9.0 ms (ab457c4) | 16.1 ms | 7.8 ms | 8.7 ms |
+| cold-heap RSS floor, of the peak | 19.5 % (ab457c4) | 23.2 % | 19.1 % | |
+| process CPU over 30 s idle while that heap is compressed | 1416 ms (304da9f) | 1595 ms | 1585 ms | |
+
+The last row is the one regression of the sweep these changes do not touch:
+the step at 9ee2448 (every compressor thread works every pool of a phase),
+which belongs to the per-node groups: `SMASH_NUMA_COMPRESSOR=0` took 22 %
+off it when the causes were looked for. Not fixed.
+
 **One number that moved without a cause.** 64 KiB and 320 KiB churn
 (`LargeBlockCache`, 34 ns per pair) measured 38.5 ns with the third change
 built in one directory and 35.3 ns built in another, from the same source,
