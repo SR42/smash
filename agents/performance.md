@@ -976,3 +976,76 @@ Two things to know when reading a tick line:
 
 The measurement costs two `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` calls per
 worker per phase, a system call each: at most 80 a tick with 8 workers.
+
+## Three costs the per-commit sweep found (2026-12-08)
+
+A sweep of the branch commit by commit (default mode, the microbenchmarks
+below) showed three steps up that no single commit explained on reading.
+All numbers: the 8-CPU, 4-node dev box, libraries built the same way,
+interleaved runs, medians of 11. "Before" is 240f5bd.
+
+**The release walk fought itself for cache ways.** A large `bootstrapArray`
+is its own page-aligned mapping, the per-page arrays are indexed by the page
+number, and the byte-per-page ones are a whole number of pages long: entry i
+of each sits in the same L1 set as entry i of every other. The walk in
+`releaseCompressedPages` writes some twenty of them per page, against 8
+ways. Each array added since the walk was written made it worse, which is
+why no one commit stood out. Each large array now starts a different number
+of cache lines into a mapping 4 KiB longer (`bootstrapArray`,
+`nextArrayStagger`):
+
+| | before | staggered |
+|---|---|---|
+| `malloc(2 MiB)` + `free`, one byte written | 38.8 us | 12.1 us |
+| one block doubled by `realloc` from 1 KiB to 32 MiB | 0.83 ms | 0.47 ms |
+| 100 000 blocks of 16-1024 bytes, freed in random order, per block | 44.8 ns | 39.6 ns |
+
+On the OpenFOAM node's CPU (no AVX, another cache) the pair went 37 -> 11 us.
+It does nothing for a program that frees blocks of thousands of pages: there
+the walk's misses are real ones (the rotor disk solver, 7-21 k pages per
+block, 13.53 s per iteration either way), and what would help is not walking
+pages the compressor never touched.
+
+**Every small free tested the double-free switch.** `ThreadCache::deallocate`
+began with `doubleFreeChecksEnabled()`, a function-local static: a guard
+load, a value load and a branch, and enough code that the push was not
+inlined into `free`. The lean free now calls `deallocateLean`, which has
+neither, and a policy switches the lean entries off instead
+(`leanEntriesAllowed`):
+
+| | before | lean |
+|---|---|---|
+| `malloc(64)` + `free` | 11.8 ns | 7.2 ns |
+| 100 000 blocks of 16-1024 bytes, freed in random order, per block | 39.6 ns | 35.7 ns |
+| `malloc(64)` + `free`, `SMASH_DOUBLE_FREE=warn` | 15.7 ns | 16.5 ns |
+
+**Every worker's bucket stats were written twice at process start.** A
+`CompressWorker` held `SizeClassStats sc_stats[5632]`, 924 KiB, as a member:
+value-initialized when the worker was made, then overwritten with a copy of
+worker 0's, bucket by bucket, because no bucket compared equal to zero
+(`profile_best_tier` started at 255). The pool's workers and every node
+group's are made in `start()`: 16 of them here, 30 MB of memset and 2700
+page faults in every process, compressing or not. The table is now memory
+of its own that starts as untouched zero pages (`bootstrapArray`, or the
+node's `NodeBumpAlloc`), the field is stored biased by one, and the seeding
+skips buckets that are zero:
+
+| an empty process (`malloc(100)`, `free`, exit) | before | lazy |
+|---|---|---|
+| `posix_spawn` to exit | 16.3 ms | 7.9 ms |
+| peak RSS | 23.4 MiB | 8.5 MiB |
+| minor faults | 4941 | 1481 |
+| peak RSS, `SMASH_NUMA_COMPRESSOR=0` | 15.5 MiB | 8.2 MiB |
+
+glibc alone: 1.3 MiB and 69 faults. Still there: the seeding reads worker
+0's table once per worker made after it (0.6 ms and 230 faults of the 7.9 ms
+here, all of it for nothing when no profile was loaded).
+
+**One number that moved without a cause.** 64 KiB and 320 KiB churn
+(`LargeBlockCache`, 34 ns per pair) measured 38.5 ns with the third change
+built in one directory and 35.3 ns built in another, from the same source,
+and the same with `SMASH_NO_COMPRESSOR=1`, where no worker exists. The
+instructions per pair are the same in all three libraries (within 1 %); the
+cycles per instruction are not. It is where the code landed, and it will
+move again with the next unrelated edit: read a difference under 15 % on
+that pair with that in mind.
