@@ -2,6 +2,7 @@
 #include "core/bootstrap_alloc.h"
 #include "smash/config.h"
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -176,6 +177,52 @@ static void testConcurrentExpansion() {
     for (auto& t : ts) t.join();
 }
 
+// Large arrays must not all start on a page boundary.
+//
+// A large bootstrapArray is its own mapping, and the per-page arrays are all
+// indexed by the page number: page-aligned, entry i of every byte-per-page
+// array sits in one L1 set (64 sets of 64 bytes = 4 KiB), and a walk over
+// some twenty of them per page (releaseCompressedPages) evicts its own lines
+// from an 8-way cache. malloc+free of 2 MiB cost 40 us that way and 12 us
+// with each array a different number of cache lines into its mapping.
+static void testLargeArraysStaggered() {
+    constexpr int kArrays = 24;            // more than any L1's ways
+    constexpr size_t kLen = size_t{1} << 20;
+    uint8_t* a[kArrays];
+    unsigned per_set[64] = {};
+    for (int i = 0; i < kArrays; ++i) {
+        a[i] = bootstrapArray<uint8_t>(kLen);
+        CHECK(a[i] != nullptr, "large array %d failed", i);
+        if (!a[i]) return;
+        const auto addr = reinterpret_cast<uintptr_t>(a[i]);
+        CHECK(addr % 64 == 0, "large array %d at %p is not on a cache line", i, static_cast<void*>(a[i]));
+        ++per_set[(addr >> 6) & 63];
+        CHECK(a[i][0] == 0 && a[i][kLen / 2] == 0 && a[i][kLen - 1] == 0,
+              "large array %d is not zeroed", i);
+        a[i][0] = 1; a[i][kLen - 1] = 2;    // both ends writable
+    }
+    unsigned worst = 0;
+    for (unsigned n : per_set) if (n > worst) worst = n;
+    CHECK(worst == 1,
+          "%u of %d large arrays start in the same L1 set: entry i of each "
+          "would compete for the same cache ways (bootstrapArray's stagger)",
+          worst, kArrays);
+
+    // Wider elements keep their alignment.
+    auto* w = bootstrapArray<std::atomic<uint64_t>>(size_t{1} << 17);
+    CHECK(w && reinterpret_cast<uintptr_t>(w) % alignof(std::atomic<uint64_t>) == 0,
+          "64-bit array misaligned at %p", static_cast<void*>(w));
+    // An array aligned beyond a cache line is not shifted off its alignment.
+    struct alignas(256) Wide { char c[256]; };
+    auto* wide = bootstrapArray<Wide>(1024);
+    CHECK(wide && reinterpret_cast<uintptr_t>(wide) % alignof(Wide) == 0,
+          "over-aligned array misaligned at %p", static_cast<void*>(wide));
+    // A small array still comes from the bump arena, zeroed.
+    auto* small = bootstrapArray<uint32_t>(100);
+    CHECK(small && BootstrapAlloc::instance().owns(small) && small[0] == 0 && small[99] == 0,
+          "small array not from the arena or not zeroed");
+}
+
 int main() {
     // A deadlock must fail the test, not hang CI until its timeout.
     signal(SIGALRM, [](int) {
@@ -188,6 +235,7 @@ int main() {
     testBasicAlloc();
     testAlignment();
     testManyAllocations();
+    testLargeArraysStaggered();
     // Last: these consume the initial region on purpose.
     testGrowPastFirstRegion();
     testCapacityScales();
