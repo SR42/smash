@@ -1336,7 +1336,7 @@ class CompressorThread {
             efficiency_x256 = in.efficiency_x256;
             // v6: load stable_cold and best_tier for profile-driven optimization
             profile_stable_cold = in.stable_cold;
-            profile_best_tier = in.best_tier;
+            setBestTier(in.best_tier);
             // v6+: load thrash_rate so phase2 can back off buckets that
             // churned badly last run (compress→fault→decompress is wasted
             // CPU; deferring those buckets cuts wall time AND reduces churn).
@@ -1374,7 +1374,18 @@ class CompressorThread {
         std::atomic<uint32_t> decompress_count{0}; // fault-triggered decompressions
         // Loaded from profile: if stable_cold=1, skip cold observation period
         uint8_t profile_stable_cold = 0;
-        uint8_t profile_best_tier = 255;  // 255=unknown, 0=LZ4, 1=zstd
+        // The profile's best tier plus one; 0 = unknown. Biased so that a
+        // bucket nobody has written is all zero bytes, like every other
+        // field here: a worker's buckets are demand-zero memory that is
+        // never constructed (CompressWorker::sc_stats). bestTier() gives
+        // 255 = unknown, 0 = LZ4, 1 = zstd.
+        uint8_t profile_best_tier_p1 = 0;
+        uint8_t bestTier() const {
+            return profile_best_tier_p1 ? static_cast<uint8_t>(profile_best_tier_p1 - 1) : 255;
+        }
+        void setBestTier(uint8_t tier) {
+            profile_best_tier_p1 = tier == 255 ? 0 : static_cast<uint8_t>(tier + 1);
+        }
         // Loaded from profile: prior-run thrash rate (0-255 = decompress/compress).
         // High values mark buckets where compression was wasted churn; phase2
         // multiplies the cold floor for these so they must stay quiescent much
@@ -1441,7 +1452,21 @@ class CompressorThread {
         // sliding window per bucket.  Bucket is the slab size_class for
         // small allocs or kNumClasses + log2(page_count) for large allocs;
         // index via statsIndex(arena, bucket).
-        SizeClassStats sc_stats[kNumArenas * kTotalBucketsPerArena]{};
+        //
+        // kStatsBuckets of them (5632, most of a megabyte), in memory of
+        // their own that starts as untouched zero pages and is never
+        // constructed or cleared: all zero bytes is a bucket's initial state
+        // (test_compression's testBucketStatsZeroDefault), and a process
+        // touches the few buckets it has pages in. As a member array each
+        // worker's table was written twice when the worker was made (the
+        // value-initialization, then a copy of worker 0's, none of which
+        // compared equal to zero while profile_best_tier started at 255):
+        // 30 MB of memset and 2700 page faults at every process start on a
+        // 4-node host with 16 workers, and 8.6 MiB of RSS in a process that
+        // never compresses a page.
+        static constexpr size_t kStatsBuckets =
+            static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena;
+        SizeClassStats* sc_stats = nullptr;
         // Per-arena UCB aggregate used as warm-start prior under
         // SMASH_UCB_WARMSTART=1.  Indexed by arena_id.
         ArenaArmStats arena_arm[kNumArenas]{};
@@ -1538,8 +1563,8 @@ class CompressorThread {
     };
 
     // The default workers' state, allocated when a worker is first needed
-    // (ensureWorkerState): a CompressWorker is ~190 KiB, mostly bucket stats,
-    // and the pool is sized for a 128-core host. worker(id) is only valid
+    // (ensureWorkerState): a CompressWorker is a few KiB plus its bucket
+    // stats, and the pool is sized for a 128-core host. worker(id) is only valid
     // for an allocated worker.
     CompressWorker* workers_[kMaxCompressorWorkers] = {};
     CompressWorker& worker(int id) { return *workers_[id]; }
@@ -1570,7 +1595,7 @@ class CompressorThread {
     // copy would count each of the source's compressions once more per
     // worker allocated after it (63 became 1953 over 31 workers).
     static void seedBucketStats(CompressWorker& dst, const CompressWorker& src) {
-        constexpr size_t kBuckets = sizeof(CompressWorker::sc_stats) / sizeof(SizeClassStats);
+        constexpr size_t kBuckets = CompressWorker::kStatsBuckets;
         unsigned char zero[sizeof(SizeClassStats)] = {};
         for (size_t b = 0; b < kBuckets; ++b) {
             const SizeClassStats& s = src.sc_stats[b];
@@ -1590,6 +1615,9 @@ class CompressorThread {
                                                           alignof(CompressWorker));
             if (!m) return;
             auto* cw = new (m) CompressWorker();
+            // Its own zero mapping, not touched here (bootstrapArray).
+            cw->sc_stats = bootstrapArray<SizeClassStats>(CompressWorker::kStatsBuckets);
+            if (!cw->sc_stats) return;
             if (worker_id != 0 && workers_[0]) seedBucketStats(*cw, *workers_[0]);
             workers_[worker_id] = cw;
         }
@@ -3797,7 +3825,7 @@ private:
         // don't have enough data yet. Only applies when UCB is active.
         uint8_t profile_best_tier = 255;
         if (have_span && sc < kTotalBucketsPerArena) {
-            profile_best_tier = worker.sc_stats[stats_idx].profile_best_tier;
+            profile_best_tier = worker.sc_stats[stats_idx].bestTier();
         }
 
         if (cfg.use_ucb && cfg.num_profiles > 1) {
@@ -5263,6 +5291,11 @@ private:
             void* wm = g->mem.allocate(sizeof(CompressWorker), alignof(CompressWorker));
             if (!wm) break;
             CompressWorker* cw = new (wm) CompressWorker();
+            // The bucket stats: node memory that no one has touched (a
+            // NodeBumpAlloc region is a fresh mapping and never reused).
+            cw->sc_stats = static_cast<SizeClassStats*>(g->mem.allocate(
+                CompressWorker::kStatsBuckets * sizeof(SizeClassStats), alignof(SizeClassStats)));
+            if (!cw->sc_stats) break;
             // Start from the default workers' bucket stats, which include any
             // persisted profile (seedBucketStats: knowledge, not totals).
             seedBucketStats(*cw, worker(0));

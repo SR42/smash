@@ -12,6 +12,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <unistd.h>
+#include <utility>
+#include <type_traits>
+#include <new>
 
 using namespace smash;
 
@@ -1042,7 +1045,7 @@ static void testSeedBucketStats() {
     w0.cost_count[0] = 9;
     w0.persist_hint = 1;
     w0.profile_stable_cold = 1;
-    w0.profile_best_tier = 0;
+    w0.setBestTier(0);
     w0.compress_count.store(63);
     w0.decompress_count.store(21);
     w0.bytes_saved_total.store(123456);
@@ -1052,7 +1055,7 @@ static void testSeedBucketStats() {
     const auto& late = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, kArena, kSc);
     fprintf(stderr, "seed stats: late worker count %u sum %u cost %u/%u hint %u stable %u tier %u; "
             "totals %llu %llu %llu %llu\n", late.count, late.sum, late.cost_ema_x16[0], late.cost_count[0],
-            late.persist_hint, late.profile_stable_cold, late.profile_best_tier,
+            late.persist_hint, late.profile_stable_cold, late.bestTier(),
             (unsigned long long)late.compress_count.load(), (unsigned long long)late.decompress_count.load(),
             (unsigned long long)late.bytes_saved_total.load(), (unsigned long long)late.time_cost_total_us.load());
     CHECK(late.count == 12 && late.head == 12 && late.sum == 12 * 200 && late.ratios[11] == 200,
@@ -1061,9 +1064,9 @@ static void testSeedBucketStats() {
     CHECK(late.cost_ema_x16[0] == 1600 && late.cost_count[0] == 9,
           "seed stats: a late worker's cost EMA %u (%u samples); want worker 0's 1600 (9)",
           late.cost_ema_x16[0], late.cost_count[0]);
-    CHECK(late.persist_hint == 1 && late.profile_stable_cold == 1 && late.profile_best_tier == 0,
+    CHECK(late.persist_hint == 1 && late.profile_stable_cold == 1 && late.bestTier() == 0,
           "seed stats: a late worker's profile hints %u/%u/%u; want worker 0's 1/1/0",
-          late.persist_hint, late.profile_stable_cold, late.profile_best_tier);
+          late.persist_hint, late.profile_stable_cold, late.bestTier());
     CHECK(late.compress_count.load() == 0, "seed stats: a late worker starts with %llu compressions, want 0",
           (unsigned long long)late.compress_count.load());
     CHECK(late.decompress_count.load() == 0, "seed stats: a late worker starts with %llu decompressions, want 0",
@@ -1158,7 +1161,90 @@ static void testReleaseCompressedPages() {
           static_cast<int>(states.get(page_idx)));
 }
 
+static long residentKb() {
+    long pages = 0, rss = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    if (fscanf(f, "%ld %ld", &pages, &rss) != 2) rss = -1;
+    fclose(f);
+    return rss < 0 ? -1 : rss * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
+// A worker's bucket stats cost nothing until a bucket is used.
+//
+// They are most of a megabyte per worker (kNumArenas x kTotalBucketsPerArena
+// buckets), and the workers of the whole pool and of every NUMA node group
+// are made at start(). As a member array each table was value-initialized and
+// then overwritten with a copy of worker 0's (no bucket compared equal to
+// zero, because one field started at 255): 16 workers on a 4-node, 8-CPU host
+// wrote 30 MB and took 2700 page faults in every process, 8.6 MiB of RSS
+// before the first allocation. The tables are zero mappings now, which only
+// works while zero bytes are a bucket's initial state.
+static void testLazyBucketStats() {
+    using Stats = std::remove_reference_t<
+        decltype(std::declval<CompressorThread&>().bucketStatsForTest(0, 0, 0))>;
+
+    // 1. A default-constructed bucket is all zero bytes. Built twice, over
+    // 0x00 and over 0xFF: a byte that differs between the two is padding the
+    // compiler left alone, and is not compared.
+    {
+        alignas(Stats) static unsigned char lo[sizeof(Stats)], hi[sizeof(Stats)];
+        memset(lo, 0x00, sizeof(lo));
+        memset(hi, 0xFF, sizeof(hi));
+        new (lo) Stats();
+        new (hi) Stats();
+        size_t nonzero = 0, first = 0;
+        for (size_t i = 0; i < sizeof(Stats); ++i) {
+            if (lo[i] != hi[i]) continue;
+            if (lo[i] != 0 && !nonzero++) first = i;
+        }
+        CHECK(nonzero == 0,
+              "lazy stats: a default bucket has %zu non-zero bytes (first at offset %zu of %zu). A worker's "
+              "buckets are zero pages that are never constructed, so every field must start at 0",
+              nonzero, first, sizeof(Stats));
+    }
+
+    VmRegion vm;
+    vm.init(64 * kPageSize);
+    PageStateTable states;
+    states.init(vm.totalPages());
+    PageLockTable locks;
+    locks.init(vm.totalPages());
+    CompressStore store;
+    store.init();
+    CompressEngine engine;
+    engine.init();
+    CompressorThread compressor;
+    compressor.init(&vm, &states, &locks, &store, &engine);
+
+    // 2. Making the rest of the pool leaves the tables untouched.
+    const size_t table_kb = static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena * sizeof(Stats) / 1024;
+    const int made = kMaxCompressorWorkers - kCompressorWorkers;
+    const long before = residentKb();
+    for (int w = kCompressorWorkers; w < kMaxCompressorWorkers; ++w)
+        (void)&compressor.bucketStatsForTest(w, 0, 0);
+    const long grew = residentKb() - before;
+    fprintf(stderr, "lazy stats: %d workers made, each with a %zu KiB table: RSS grew by %ld KiB\n",
+            made, table_kb, grew);
+    CHECK(before > 0 && grew < static_cast<long>(made * table_kb / 8),
+          "lazy stats: making %d workers grew RSS by %ld KiB, %zu KiB of tables among them: "
+          "the tables must stay untouched until a bucket is used", made, grew, made * table_kb);
+
+    // 3. And every bucket of a worker made that way reads as the initial state.
+    const auto& b = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, kNumArenas - 1, kTotalBucketsPerArena - 1);
+    CHECK(b.count == 0 && b.sum == 0 && b.bestTier() == 255 && b.persist_hint == 0 &&
+          b.compress_count.load() == 0,
+          "lazy stats: an untouched bucket reads count %u sum %u best tier %u hint %u compressions %u; "
+          "want 0, 0, 255 (unknown), 0, 0", b.count, b.sum, b.bestTier(), b.persist_hint,
+          b.compress_count.load());
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "lazystats") == 0) {
+        testLazyBucketStats();
+        fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
+        return failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "bucketstats") == 0) {
         testInteriorBucketStats();
         fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);

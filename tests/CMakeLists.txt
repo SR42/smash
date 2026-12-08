@@ -142,6 +142,11 @@ set_tests_properties(test_compression_bucket_stats PROPERTIES
 add_test(NAME test_compression_seed_stats COMMAND test_compression seedstats)
 set_tests_properties(test_compression_seed_stats PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
+# A worker's bucket stats are zero pages nobody touches until a bucket is
+# used, and zero bytes are a bucket's initial state (testLazyBucketStats).
+add_test(NAME test_compression_lazy_stats COMMAND test_compression lazystats)
+set_tests_properties(test_compression_lazy_stats PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
 # init() initializes the statics that read the environment; a variable
 # changed after it is not seen (testWarmStatics). The test sets its own.
 add_test(NAME test_compression_warm_statics COMMAND test_compression warmstatics)
