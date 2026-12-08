@@ -1237,6 +1237,30 @@ static void testLazyBucketStats() {
           "lazy stats: an untouched bucket reads count %u sum %u best tier %u hint %u compressions %u; "
           "want 0, 0, 255 (unknown), 0, 0", b.count, b.sum, b.bestTier(), b.persist_hint,
           b.compress_count.load());
+
+    // 4. The coordinator's periodic recompute looks at every bucket of every
+    // worker. It must write only what changes: one bucket here has enough
+    // samples to leave exploration, and its hint must reach every worker.
+    compressor.bucketStatsForTest(0, 1, 2).count = 8;
+    const long before_recompute = residentKb();
+    compressor.recomputeEfficiencyForTest();
+    const long recompute_grew = residentKb() - before_recompute;
+    fprintf(stderr, "lazy stats: a recompute over %d workers' tables grew RSS by %ld KiB\n",
+            kMaxCompressorWorkers, recompute_grew);
+    CHECK(recompute_grew < static_cast<long>(kMaxCompressorWorkers * table_kb / 8),
+          "lazy stats: the periodic recompute grew RSS by %ld KiB of %zu KiB of tables: it must store a "
+          "bucket's efficiency and hint only where they change, or the eighth tick touches every table",
+          recompute_grew, kMaxCompressorWorkers * table_kb);
+    const auto& first = compressor.bucketStatsForTest(0, 1, 2);
+    const auto& last = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, 1, 2);
+    const auto& other = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, 1, 3);
+    CHECK(first.budget_decision_hint == Stats::kBudgetCompress &&
+          last.budget_decision_hint == Stats::kBudgetCompress &&
+          other.budget_decision_hint == Stats::kBudgetExplore,
+          "lazy stats: after the recompute the sampled bucket's hint is %u in worker 0 and %u in the last "
+          "worker (want %u in both), and its neighbour's is %u (want %u)",
+          first.budget_decision_hint, last.budget_decision_hint, Stats::kBudgetCompress,
+          other.budget_decision_hint, Stats::kBudgetExplore);
 }
 
 int main(int argc, char** argv) {

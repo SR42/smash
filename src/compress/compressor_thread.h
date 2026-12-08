@@ -7929,10 +7929,18 @@ private:
 
         // Publish efficiency_x256 to every worker's view of each bucket so
         // saveProfileFile can persist a sane warm-start hint.
+        //
+        // Both this and the hint below store a value only where it differs
+        // from what is there. A worker's table is zero pages nobody has
+        // touched (CompressWorker::sc_stats), and reading one maps the
+        // kernel's zero page; a store, even of the 0 already there, makes the
+        // page the process's own. Stored unconditionally, the eighth tick
+        // brought back every table of every worker (15 MiB for 16 workers).
         for (size_t i = 0; i < total; ++i) {
+            const auto eff = static_cast<uint16_t>(aggs[i].efficiency_x256);
             auto publish = [&](CompressWorker& worker) {
-                worker.sc_stats[i].efficiency_x256 =
-                    static_cast<uint16_t>(aggs[i].efficiency_x256);
+                auto& s = worker.sc_stats[i];
+                if (s.efficiency_x256 != eff) s.efficiency_x256 = eff;
             };
             forEachDefaultWorker(publish);
             forEachNodeCompressWorker(publish);
@@ -7941,12 +7949,12 @@ private:
         // Default decision when budget knob is unset: COMPRESS for every
         // bucket past exploration. Keeps behavior unchanged from legacy.
         auto setHint = [&](size_t i, uint8_t hint) {
-            forEachDefaultWorker([&](CompressWorker& worker) {
-                worker.sc_stats[i].budget_decision_hint = hint;
-            });
-            forEachNodeCompressWorker([&](CompressWorker& worker) {
-                worker.sc_stats[i].budget_decision_hint = hint;
-            });
+            auto set = [&](CompressWorker& worker) {
+                auto& s = worker.sc_stats[i];
+                if (s.budget_decision_hint != hint) s.budget_decision_hint = hint;
+            };
+            forEachDefaultWorker(set);
+            forEachNodeCompressWorker(set);
         };
 
         if (budget_pct < 0 || budget_pct >= 100) {
@@ -9149,6 +9157,10 @@ public:
         return worker(worker_id).sc_stats[statsIndex(arena, sc)];
     }
     void saveProfileFileForTest() { saveProfileFile(); }
+    // Test hook (test_compression's testLazyBucketStats): the periodic
+    // recompute of every bucket's efficiency and budget hint, as the
+    // coordinator runs it every kBudgetRecomputeEveryTicks ticks.
+    void recomputeEfficiencyForTest() { recomputeMarginalEfficiency(); }
 
     void init(VmRegion* vm, PageStateTable* states, PageLockTable* locks,
               CompressStore* store, CompressEngine* engine,
