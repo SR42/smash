@@ -1459,7 +1459,7 @@ struct SmashFastRedirect : SmashRedirect {
             if (tag & VmRegion::kPageTagSmall) [[likely]] {
                 const uint8_t sc = tag & 63;
                 const uint8_t arena = static_cast<uint8_t>(tag >> 6);
-                if (tc->deallocate(sc, arena, p)) [[likely]] return;
+                if (tc->deallocateLean(sc, arena, p)) [[likely]] return;
             }
         }
         freeFull(p);

@@ -367,14 +367,17 @@ inline bool fullMallocPath() {
 
 // Whether the lean entry points may run at all in this build/process.
 // Features that change the small-object path disable them: build options,
-// and cold-arena feedback (SMASH_COLD_ARENA_FEEDBACK, a runtime switch here),
-// whose live per-bucket bias the lean malloc's memo hit does not check.
+// cold-arena feedback (SMASH_COLD_ARENA_FEEDBACK, a runtime switch here),
+// whose live per-bucket bias the lean malloc's memo hit does not check, and
+// double-free detection (SMASH_DOUBLE_FREE=warn|abort), whose lane scan the
+// lean free does not do (ThreadCache::deallocateLean).
 inline bool leanEntriesAllowed() {
 #if defined(SMASH_ABLATION_NO_CALLSITE_ARENA) || defined(SMASH_NO_ARENA_MEMO)
     return false;
 #else
     if constexpr (kMeasureCohorts) return false;
-    return fullMallocPath() && !freeDiagnosticsActive() && !coldArenaFeedback();
+    return fullMallocPath() && !freeDiagnosticsActive() && !coldArenaFeedback() &&
+           !doubleFreeChecksEnabled();
 #endif
 }
 

@@ -182,6 +182,22 @@ public:
         return false;
     }
 
+    // The lean free's push (SmashFastRedirect::free): no double-free scan
+    // and no test of its switch. The caller's gate guarantees the scan is
+    // off: g_fast_tc is published only when leanEntriesAllowed(), which
+    // SMASH_DOUBLE_FREE=warn|abort makes false, so those frees take
+    // deallocate() above. The switch is a function-local static, and its
+    // guard and value were loaded and tested on every small free: malloc(64)
+    // + free 12.5 -> 9.95 ns without them.
+    [[gnu::always_inline]] bool deallocateLean(uint8_t sc, uint8_t arena, void* ptr) {
+        auto c = lane(idx(arena, sc));
+        if (c.count < depth_) [[likely]] {
+            c.ptrs[c.count++] = ptr;
+            return true;
+        }
+        return false;
+    }
+
     // Legacy deallocate without arena (uses arena 0).
     bool deallocate(uint8_t sc, void* ptr) {
         return deallocate(sc, 0, ptr);
