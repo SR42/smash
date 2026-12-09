@@ -2398,7 +2398,7 @@ private:
                 // flag is consumed by the first read it reports, since the bit
                 // stays clear until the page is armed again.
                 if (!accessed && idle_armed_ && idle_armed_[i] &&
-                    st == PageState::ACTIVE_MONITORING) {
+                    (st == PageState::ACTIVE_MONITORING || (read_armed_ && read_armed_[i]))) {
                     uint64_t pfn = pfnForPage(i);
                     if (pfn && !isPageIdle(pfn)) {           // read since armed
                         accessed = true;
@@ -2414,6 +2414,16 @@ private:
                     if (!own_read) compress_fail_count_[i] = 0;
                     accessed_[i].store(false, std::memory_order_relaxed);
                     if (group_unwatched_) group_unwatched_[i] = 0;
+                    if (read_armed_ && read_armed_[i]) {
+                        // Read (or written) while armed: this is the fault
+                        // back that compressing the page would have caused,
+                        // without the decompression. It backs off like one,
+                        // so the page is armed again only when it has stayed
+                        // unwritten twice as long (phase2Floors). Upstream
+                        // arms it at every return to the floor.
+                        read_armed_[i] = 0;
+                        if (recompress_count_[i] < 255) recompress_count_[i]++;
+                    }
                 } else if (group_unwatched_ && group_unwatched_[i]) {
                     // Made writable by a neighbour's group restore since the
                     // last scan: its cold count stays as it is (see
@@ -2868,6 +2878,10 @@ private:
         constexpr size_t kEscalateBatch = 256;
         size_t esc[kEscalateBatch];
         size_t n_esc = 0;
+        // Read check: ACTIVE pages to arm PROT_NONE (armReadBatch).
+        const bool read_check = read_check_now_;
+        size_t rarm[kReadArmBatch];
+        size_t n_rarm = 0;
         // Compression candidates, compressed in batches so each batch's
         // snapshots need no system call (makeReadableForSnapshot).
         size_t cmp[kCompressBatch];
@@ -3005,7 +3019,19 @@ private:
                 return;
             }
 
-            if (cold_count_[i] == profile_floor && st == PageState::ACTIVE_MONITORING) {
+            if (read_check && st == PageState::ACTIVE && cold_count_[i] >= profile_floor &&
+                cold_count_[i] + read_check_ticks_ >= eff_floor && !read_armed_[i]) {
+                // The tracker saw no write for the floor; watch for reads
+                // before compressing (see read_check_), read_check_ticks_
+                // before the page's back-off lets it be compressed. >= and
+                // not ==: an arm the VMA budget refused is tried again next
+                // tick.
+                if (!armReadIdle(i)) {
+                    rarm[n_rarm++] = i;
+                    if (n_rarm == kReadArmBatch) { armReadBatch(rarm, n_rarm); n_rarm = 0; }
+                }
+                ++n_escalated;
+            } else if (cold_count_[i] == profile_floor && st == PageState::ACTIVE_MONITORING) {
                 // Always escalate to deep monitoring at the BASE floor —
                 // this just changes protection, not compression. It gives
                 // the compressor more accurate access info for thrashy
@@ -3017,7 +3043,9 @@ private:
                     escalateToDeepMonitoring(i);
                 }
                 ++n_escalated;
-            } else if (cold_count_[i] > profile_floor && cold_count_[i] >= eff_floor) {
+            } else if (cold_count_[i] > profile_floor && cold_count_[i] >= eff_floor &&
+                       (!read_check || readCheckPassed(i) ||
+                        (st == PageState::ACTIVE_MONITORING && !read_armed_[i]))) {
                 // Page is eligible for compression — count it
                 pages_eligible.fetch_add(1, std::memory_order_relaxed);
                 ++n_eligible;
@@ -3035,6 +3063,16 @@ private:
                 } else {
                     charge_run_end = ~size_t{0};
                 }
+                if (read_check && read_armed_[i]) {
+                    // The check is spent. The compressor's own read of the
+                    // page must not be taken for the application's, and a
+                    // page that stays uncompressed is armed afresh before
+                    // its next attempt.
+                    read_armed_[i] = 0;
+#ifdef __linux__
+                    if (idle_armed_) idle_armed_[i] = 0;
+#endif
+                }
                 // Hand the page to its own node's group when that is not this
                 // worker. routeByNode also defers pages whose node is still
                 // unknown to the end-of-range batch below.
@@ -3051,6 +3089,7 @@ private:
         });
         // End-of-range flush.
         escalateBatch(esc, n_esc);
+        armReadBatch(rarm, n_rarm);
         flushCompress();
         flushNodeQueries(worker, pages_compressed);
         flushRouteStages(worker, pages_compressed);
@@ -3322,6 +3361,105 @@ private:
             locks_->unlock(page_idx);
         }
         w.pending_pn_count = 0;
+    }
+
+    // ── Read check before compression (SMASH_READ_CHECK, default on) ─────
+    // From upstream #100, with a back-off added. A tracker
+    // that sees only writes (soft-dirty, uffd-wp) leaves pages ACTIVE, so
+    // the escalation at the floor, the one place a read is looked for
+    // before compression, never runs for them: a page that is read all the
+    // time and never written looks cold, is compressed, and faults back.
+    // With the check, an ACTIVE page that reaches its floor is watched
+    // first, through the idle bitmap where smash may use it (no fault) and
+    // with PROT_NONE as ACTIVE_MONITORING otherwise, and is compressed only
+    // once it has stayed unread for SMASH_READ_CHECK_TICKS (default 1).
+    //
+    //
+    // Without the bitmap every arm is an mprotect and every read of an armed
+    // page a fault. Upstream arms a page each time it comes back to the
+    // floor; here a read of an armed page counts as the fault back that
+    // compressing it would have caused (recompress_count_, Phase 1), so the
+    // page is armed again only after twice the quiet time, like a page that
+    // was compressed and restored. Measured, 64 MiB read flat out beside
+    // 192 MiB going cold, 45 s, the reading thread (no check / upstream's
+    // check as ported / with the back-off): batches of 4096 reads over 1 ms
+    // 50 / 88 / 59, worst batch 246 / 27 / 26 ms, kernel time 340 / 441 /
+    // 245 ms, page faults 126 K / 66 K / 66 K; compressor CPU 52 / 24 /
+    // 24 ms/s. Upstream's own library: 127 batches and 578 ms with its
+    // check, 291 and 1047 ms without.
+    bool read_check_ = true;           // SMASH_READ_CHECK
+    uint32_t read_check_ticks_ = 1;    // SMASH_READ_CHECK_TICKS
+    bool read_check_now_ = false;      // this tick: on, and the tracker sees only writes
+    uint8_t* read_armed_ = nullptr;    // 1: armed and not read since
+    uint8_t* arm_cc_ = nullptr;        // cold_count_ when armed
+    static constexpr size_t kReadArmBatch = 256;
+    bool readCheckPassed(size_t i) const {
+        return read_armed_[i] &&
+               (cold_count_[i] == 255 ||
+                static_cast<uint32_t>(cold_count_[i]) >=
+                    static_cast<uint32_t>(arm_cc_[i]) + read_check_ticks_);
+    }
+    // Arm page i through the idle bitmap. False when there is none or the
+    // mark did not take (a page not on the LRU yet): the caller arms it
+    // PROT_NONE instead.
+    bool armReadIdle(size_t i) {
+#ifdef __linux__
+        if (idle_read_ok_ != 1 || !idle_armed_) return false;
+        const uint64_t pfn = pfnForPage(i);
+        if (pfn) {
+            markPageIdle(pfn);
+            if (isPageIdle(pfn)) {
+                idle_armed_[i] = 1;
+                read_armed_[i] = 1;
+                arm_cc_[i] = cold_count_[i];
+                return true;
+            }
+        }
+        idle_armed_[i] = 0;
+#else
+        (void)i;
+#endif
+        return false;
+    }
+    // Arm a batch of ACTIVE pages (ascending, from one phase-2 range)
+    // PROT_NONE as ACTIVE_MONITORING: escalateBatch for pages that are not
+    // watched yet. Every page is locked, each contiguous stretch gets one
+    // mprotect and one charge to the VMA budget; a stretch the budget
+    // refuses goes back to ACTIVE and is tried again next tick.
+    void armReadBatch(const size_t* pages, size_t n) {
+        if (n == 0) return;
+        for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
+        size_t seg = 0;
+        bool open = false;
+        uintptr_t expect = 0;
+        auto arm = [&](size_t a, size_t b) {   // pages[a..b), all ACTIVE_MONITORING now
+            if (!chargeVmaBudget(2)) {
+                for (size_t k = a; k < b; ++k)
+                    states_->transition(pages[k], PageState::ACTIVE_MONITORING, PageState::ACTIVE);
+                return;
+            }
+            pc_.p2_mprotect.fetch_add(1, std::memory_order_relaxed);
+            SyscallTimer t(pc_.sc_p2_mprotect_us);
+            vm::protectPages(vm_->pageAddress(pages[a]), (b - a) * kPageSize, false, false);  // PROT_NONE
+            for (size_t k = a; k < b; ++k) {
+                read_armed_[pages[k]] = 1;
+                arm_cc_[pages[k]] = cold_count_[pages[k]];
+            }
+        };
+        for (size_t k = 0; k < n; ++k) {
+            const auto addr = reinterpret_cast<uintptr_t>(vm_->pageAddress(pages[k]));
+            const bool ok = addr != 0 &&
+                states_->transition(pages[k], PageState::ACTIVE, PageState::ACTIVE_MONITORING);
+            if (open && (!ok || addr != expect || pages[k] != pages[k - 1] + 1)) {
+                arm(seg, k);
+                open = false;
+            }
+            if (!ok) continue;
+            if (!open) { seg = k; open = true; }
+            expect = addr + kPageSize;
+        }
+        if (open) arm(seg, n);
+        for (size_t k = 0; k < n; ++k) locks_->unlock(pages[k]);
     }
 
     // Escalate a PROT_READ-monitored page to PROT_NONE (deep monitoring).
@@ -8776,6 +8914,8 @@ private:
         }
         // Every tracker but PROT_READ monitoring replaces Phase 3.
         const bool softdirty = tracker != WriteTracker::kProtRead;
+        read_check_now_ = read_check_ && read_armed_ &&
+            (tracker == WriteTracker::kSoftDirty || tracker == WriteTracker::kUffd);
 #ifdef __linux__
         // Probe idle-page read tracking once (cached). No-op + fallback when the
         // kernel lacks CONFIG_IDLE_PAGE_TRACKING or we lack CAP_SYS_ADMIN (the
@@ -9278,6 +9418,10 @@ public:
         compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
         cold_count_ = bootstrapArray<uint8_t>(max_pages);
+        if (const char* e = std::getenv("SMASH_READ_CHECK"); !(e && std::atoi(e) == 0)) {
+            read_armed_ = bootstrapArray<uint8_t>(max_pages);
+            arm_cc_ = bootstrapArray<uint8_t>(max_pages);
+        }
         recompress_count_ = bootstrapArray<uint8_t>(max_pages);
         settle_ticks_ = bootstrapArray<uint8_t>(max_pages);
         page_bucket_ = bootstrapArray<uint16_t>(max_pages);
@@ -9713,6 +9857,13 @@ public:
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
+        v = std::getenv("SMASH_READ_CHECK");
+        read_check_ = !(v && std::atoi(v) == 0);
+        v = std::getenv("SMASH_READ_CHECK_TICKS");
+        if (v) {
+            const int t = std::atoi(v);
+            read_check_ticks_ = static_cast<uint32_t>(t < 1 ? 1 : t > 60 ? 60 : t);
+        }
         v = std::getenv("SMASH_ADAPTIVE_COLD");
         if (v && std::atoi(v) != 0) {
             const char* r = std::getenv("SMASH_ADAPTIVE_COLD_REF_MB");
@@ -11003,7 +11154,13 @@ public:
             }
             capStallDone();
             accessed_[page_idx].store(true, std::memory_order_relaxed);
-            if (rearm_exp_) noteMonitorWrite(page_idx);
+            // The re-arm back-off is the PROT_READ tracker's, and Phase 3
+            // is what counts its wait down. A page the read check armed has
+            // its own back-off (Phase 1): given a wait here, with a cold
+            // floor of 1 tick, it stayed ACTIVE at cold count 0 for ever
+            // under soft-dirty, where Phase 3 never runs
+            // (test_integrity_stress: 10433 of 49078 units never compressed).
+            if (rearm_exp_ && !(read_armed_ && read_armed_[page_idx])) noteMonitorWrite(page_idx);
             states_->set(page_idx, PageState::ACTIVE);
             locks_->unlock(page_idx);
             return true;

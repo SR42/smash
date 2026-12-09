@@ -85,11 +85,15 @@ static bool pageInaccessible(const void* addr) {
 #endif
 }
 
-// Tick until the page is really inaccessible. Returns the ticks taken, or -1.
-static int tickUntilInaccessible(CompressorThread& c, const void* page) {
+// Tick until the page is compressed and really inaccessible. Returns the
+// ticks taken, or -1. Inaccessible alone is not enough: the read check arms a
+// cold page PROT_NONE (ACTIVE_MONITORING) for a tick before it is compressed,
+// and a read then is a monitor fault that restores nothing.
+static int tickUntilInaccessible(CompressorThread& c, const PageStateTable& states, size_t page_idx,
+                                 const void* page) {
     for (int t = 1; t <= kMaxTicks; ++t) {
         c.compressTick();
-        if (pageInaccessible(page)) return t;
+        if (states.get(page_idx) == PageState::COMPRESSED && pageInaccessible(page)) return t;
     }
     return -1;
 }
@@ -155,7 +159,7 @@ static void testFaultCycleBasic() {
     }
 
     // Compress until the page is really inaccessible.
-    int ticks = tickUntilInaccessible(compressor, page);
+    int ticks = tickUntilInaccessible(compressor, states, page_idx, page);
     CHECK(ticks > 0, "page never became inaccessible within %d ticks (state %d)",
           kMaxTicks, static_cast<int>(states.get(page_idx)));
     CHECK(states.get(page_idx) == PageState::COMPRESSED,
@@ -242,7 +246,7 @@ static void testFaultCycleMultipleRounds() {
         }
 
         // Compress until the page is really inaccessible.
-        int ticks = tickUntilInaccessible(compressor, page);
+        int ticks = tickUntilInaccessible(compressor, states, page_idx, page);
         CHECK(ticks > 0, "round %d: page never became inaccessible within %d ticks (state %d)",
               round, kMaxTicks, static_cast<int>(states.get(page_idx)));
 

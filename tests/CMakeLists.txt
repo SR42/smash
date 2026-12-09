@@ -1028,6 +1028,30 @@ if(NOT APPLE)
     "SMASH_DEFER_PHASES_MS=0" "SMASH_SOFTDIRTY=0" $<TARGET_FILE:vma_run_charge_test>)
   set_tests_properties(test_vma_run_charge PROPERTIES TIMEOUT 120)
 
+  # The read check (upstream #100, SMASH_READ_CHECK=0 switches it off): a
+  # block read every 300 ms and never written is not compressed; the control
+  # registration, with the check off, requires that it was compressed and
+  # restored. _stop: at a floor of one tick, a block whose reads stop is
+  # compressed. _ticks: armed
+  # for 3 ticks, a block read every 2 s is not compressed either.
+  add_executable(read_check_test read_check_test.cpp)
+  target_link_libraries(read_check_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_read_check COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=2"
+    "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:read_check_test> on)
+  add_test(NAME test_read_check_control COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=2"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_READ_CHECK=0" $<TARGET_FILE:read_check_test> off)
+  add_test(NAME test_read_check_ticks COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=2"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_READ_CHECK_TICKS=3"
+    $<TARGET_FILE:read_check_test> slow)
+  add_test(NAME test_read_check_stop COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1"
+    "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:read_check_test> stop)
+  set_tests_properties(test_read_check test_read_check_control test_read_check_ticks
+    test_read_check_stop PROPERTIES TIMEOUT 120)
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env
@@ -1486,6 +1510,7 @@ if(NOT APPLE)
     $<TARGET_FILE:roi_zero_test>)
   add_test(NAME test_roi_gate_zero_pages_standard COMMAND ${CMAKE_COMMAND} -E env ${ROIZ_ENV} ${ROIZ_ONE}
     "SMASH_DEFERRED_RECLAIM=0" "SMASH_TEST_JITTER_US=2000" "ROIZ_LOOKS=once" "ROIZ_MIN_STALE=1"
+    "SMASH_READ_CHECK=0"
     $<TARGET_FILE:roi_zero_test>)
   add_test(NAME test_roi_gate_zero_pages_escalated COMMAND ${CMAKE_COMMAND} -E env ${ROIZ_ENV} ${ROIZ_ONE}
     "SMASH_DEFERRED_RECLAIM=0" "SMASH_SOFTDIRTY=0" "SMASH_TEST_NO_MEM_SNAPSHOT=1" "ROIZ_LOOKS=once"
