@@ -990,9 +990,12 @@ public:
     }
 
     // ── Placement policies (SMASH_AGE_ORDER; from upstream #100) ────────────
-    // Compiled in only with -DSMASH_PLACEMENT_EXPERIMENTS: without it every
-    // check below folds to false and the allocation and free paths are what
-    // they were.
+    // Off unless SMASH_AGE_ORDER names one. They were behind a compile gate
+    // (SMASH_PLACEMENT_EXPERIMENTS) until the switches got a cache line of
+    // their own (g_placement): as runtime flags they cost nothing that
+    // could be measured. Upstream defaults to 3 since #101; here it is a
+    // trade that depends on the workload (agents/config.md), so it stays a
+    // choice.
     //
     // 1: age order, after Archipelago. A span that has filled once never has
     //    its freed slots handed out again until every object in it is gone,
@@ -1027,11 +1030,6 @@ public:
     // Plain flags in g_placement (span.h: one cache line of their own), set
     // once by initAgeOrder() at heap init, before any slab
     // is used.
-#ifdef SMASH_PLACEMENT_EXPERIMENTS
-    static constexpr bool kPlacementExperiments = true;
-#else
-    static constexpr bool kPlacementExperiments = false;
-#endif
     static constexpr int kTapScan = 4;
     static void initAgeOrder() {
         const char* v = std::getenv("SMASH_AGE_ORDER");
@@ -1044,17 +1042,17 @@ public:
         if (const char* p = std::getenv("SMASH_AGE_DENSE_PCT")) pct = std::atoi(p);
         if (pct < 1) pct = 1;
         if (pct > 100) pct = 100;
-        g_placement.dense_bytes = (kPlacementExperiments && g_placement.density)
+        g_placement.dense_bytes = g_placement.density
             ? static_cast<uint32_t>(kPageSize * static_cast<size_t>(pct) / 100) : 0;
     }
-    static bool ageOrderEnabled() { return kPlacementExperiments && g_placement.age_order; }
-    static bool tapEnabled() { return kPlacementExperiments && g_placement.tap; }
-    static bool densityEnabled() { return kPlacementExperiments && g_placement.density; }
+    static bool ageOrderEnabled() { return g_placement.age_order; }
+    static bool tapEnabled() { return g_placement.tap; }
+    static bool densityEnabled() { return g_placement.density; }
     // Any policy that routes frees by the span or the page (SmashHeap::free).
     static bool placementEnabled() { return ageOrderEnabled() || tapEnabled() || densityEnabled(); }
     // 2: true if a free of `ptr` (in an aged span) should go the usual way.
     static bool hotHoleReuse(const Span* span, const void* ptr) {
-        if (!kPlacementExperiments || !g_placement.age_hot_reuse) return false;
+        if (!g_placement.age_hot_reuse) return false;
         const size_t off = static_cast<size_t>(
             static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
         return span->classifySlotPage(off, getCoolingCloseTicks()) == Span::SlotPageClass::WARM;

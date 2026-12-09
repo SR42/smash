@@ -2037,8 +2037,7 @@ public:
 
     // SMASH_AGE_ORDER (placement experiments, Slab::initAgeOrder): true when
     // the slot being freed must not go to a thread cache, which would hand
-    // it to the next allocation of its size. Folds to false without
-    // -DSMASH_PLACEMENT_EXPERIMENTS.
+    // it to the next allocation of its size.
     [[gnu::always_inline]]
     static bool placementKeepsHole(const Span* span, const void* ptr) {
         if (!Slab::placementEnabled()) [[likely]] return false;

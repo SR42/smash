@@ -1098,14 +1098,13 @@ if(NOT APPLE)
     $<TARGET_FILE:migrate_hint_test> probe)
   set_tests_properties(test_migrate_hint test_migrate_hint_probe PROPERTIES TIMEOUT 180)
 
-  # The placement policies of SMASH_AGE_ORDER (upstream #100), against the
-  # copy of the library that has them compiled in. `off` is the same run
-  # without a policy: the control that shows the freed slots are otherwise
-  # handed out again.
-  if(TARGET smash_placement)
+  # The placement policies of SMASH_AGE_ORDER (upstream #100). `off` is the
+  # same run without a policy: the control that shows the freed slots are
+  # otherwise handed out again.
+  if(NOT APPLE)
     add_executable(placement_test placement_test.cpp)
     target_link_libraries(placement_test PRIVATE ${CMAKE_DL_LIBS})
-    set(_placement_env "LD_PRELOAD=$<TARGET_FILE:smash_placement>" "SMASH_LARGE_ONLY=0"
+    set(_placement_env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0"
       "SMASH_DEFER_PHASES_MS=0")
     add_test(NAME test_placement_tap COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
       "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> tap)

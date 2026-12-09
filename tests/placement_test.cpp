@@ -1,7 +1,6 @@
 // placement_test.cpp - the placement policies of SMASH_AGE_ORDER (from
-// upstream #100; compiled in with -DSMASH_PLACEMENT_EXPERIMENTS, so this runs
-// against libsmash_placement). Each mode frees objects of 256 bytes (16 to a
-// page) and looks at where the next allocations of that size land.
+// upstream #100). Each mode frees objects of 256 bytes (16 to a page) and
+// looks at where the next allocations of that size land.
 //
 //   tap      SMASH_AGE_ORDER=3, cold timeout 1 s
 //     Two objects are freed on each of 64 compressed pages, which leaves the
