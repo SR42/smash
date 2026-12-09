@@ -17,6 +17,12 @@
 // (storeMoved(): copy into this store, repoint the page under its page lock,
 // release the old one) until the region is empty and decommitted.
 //
+// A page that has lost every blob needs no copy to give back: each region
+// counts the live blobs on each of its pages, and trim(), once per tick,
+// returns the pages below the bump pointer whose count is zero (upstream
+// #100's idea, without its free list). Compaction is for the bytes of freed
+// blobs that share a page with live ones.
+//
 // Until 2026-10 freed blobs went on a per-region free list that every store
 // searched first-fit under the shard lock: on a churn workload that was ~500
 // slots searched and 14 us held per store (longer than an LZ4 compression),
@@ -40,6 +46,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace smash {
 
@@ -84,6 +94,11 @@ class CompressStore {
         return PinMode::kOff;
     }
 
+    static constexpr size_t kRegionSize = 16 * 1024 * 1024;  // 16MB per region
+    // The per-page arrays are sized for 4 KiB pages; a host with larger
+    // pages uses a prefix of them.
+    static constexpr size_t kMaxRegionPages = kRegionSize / 4096;
+
     // Regions for blob storage (own mmap, not from VmRegion or bootstrap)
     struct Region {
         char* base;
@@ -97,11 +112,56 @@ class CompressStore {
         // empties; read without it by draining() (a hint, rechecked by the
         // caller under the page lock).
         std::atomic<bool> draining;
+        // A blob was released since trim() last looked at this region.
+        std::atomic<bool> released;
+        // OS pages trim() has returned since the region was last reset (shard
+        // lock), and which ones.
+        uint32_t trimmed_pages;
+        uint64_t trimmed_bits[kMaxRegionPages / 64];
+        // Live blobs with a byte on each OS page: raised by the bump (shard
+        // lock), lowered by release() without it.
+        std::atomic<uint16_t> page_live[kMaxRegionPages];
     };
 
-    static constexpr size_t kRegionSize = 16 * 1024 * 1024;  // 16MB per region
     // Data starts after the header, rounded up to 16-byte alignment.
     static constexpr size_t kDataStart = (sizeof(Region) + 15) & ~15ULL;
+
+    static size_t pageShift() {
+        static const size_t s = [] {
+            const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            size_t sh = 12;
+            while ((size_t{1} << sh) < ps) ++sh;
+            return sh;
+        }();
+        return s;
+    }
+
+    // The slot [off, off + size) of r became live (delta +1) or was released
+    // (delta -1).
+    static void accountSlot(Region* r, size_t off, size_t size, int delta) {
+        const size_t sh = pageShift();
+        const size_t last = (off + size - 1) >> sh;
+        for (size_t p = off >> sh; p <= last; ++p) {
+            if (delta > 0) r->page_live[p].fetch_add(1, std::memory_order_relaxed);
+            else r->page_live[p].fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Returns part of a region to the OS. Not vm::decommitPages: its bounds
+    // check traps on a short range outside the VmRegion.
+    void decommitStore(char* addr, size_t len) {
+        if (pin_mode_ == PinMode::kMlock) vm::unlockPages(addr, len);
+#if defined(__linux__)
+        (void)madvise(addr, len, MADV_DONTNEED);
+#elif defined(__APPLE__)
+        (void)madvise(addr, len, MADV_FREE_REUSABLE);
+#else
+        vm::decommitPages(addr, len);
+#endif
+    }
+
+    bool trim_ = true;  // SMASH_STORE_TRIM
+    std::atomic<size_t> trimmed_total_{0};
 
     // Per-shard state: independent lock and region chain
     // `current` heads the chain of every region the shard has mapped (only
@@ -194,11 +254,18 @@ class CompressStore {
             vm::decommitPages(r->base + decommit_start,
                               r->capacity - decommit_start);
         }
-        g_blob_held_bytes.fetch_sub(r->offset.load(std::memory_order_relaxed) - kDataStart,
+        g_blob_held_bytes.fetch_sub(r->offset.load(std::memory_order_relaxed) - kDataStart -
+                                        (static_cast<size_t>(r->trimmed_pages) << pageShift()),
                                     std::memory_order_relaxed);
         r->offset.store(kDataStart, std::memory_order_relaxed);
         r->draining.store(false, std::memory_order_relaxed);
-        // live_bytes is already 0
+        // live_bytes and every page_live[] are already 0, and the whole data
+        // range has just been decommitted: nothing is left for trim().
+        if (r->trimmed_pages) {
+            std::memset(r->trimmed_bits, 0, sizeof(r->trimmed_bits));
+            r->trimmed_pages = 0;
+        }
+        r->released.store(false, std::memory_order_relaxed);
     }
 
     static bool isEmpty(const Region* r) {
@@ -212,6 +279,7 @@ class CompressStore {
         if (aligned + size > r->capacity) return nullptr;
         r->offset.store(aligned + size, std::memory_order_relaxed);
         r->live_bytes.fetch_add(size, std::memory_order_relaxed);
+        accountSlot(r, aligned, size, +1);
         *out_alloc_size = size;
         return r->base + aligned;
     }
@@ -280,6 +348,7 @@ public:
             const int x = std::atoi(v);
             drain_pct_ = x < 0 ? 0u : (x > 100 ? 100u : static_cast<unsigned>(x));
         }
+        if (const char* v = std::getenv("SMASH_STORE_TRIM")) trim_ = v[0] != '0';
         for (int s = 0; s < kCompressStoreShards; ++s) {
             Region* r = newRegion(static_cast<uint32_t>(s));
             shards_[s].bump = r;
@@ -301,7 +370,9 @@ public:
             for (const Region* r = __atomic_load_n(&shard.current, __ATOMIC_ACQUIRE); r;
                  r = r->next) {
                 *live += r->live_bytes.load(std::memory_order_relaxed);
-                *held += r->offset.load(std::memory_order_relaxed);
+                *held += r->offset.load(std::memory_order_relaxed) -
+                         (static_cast<size_t>(__atomic_load_n(&r->trimmed_pages, __ATOMIC_RELAXED))
+                          << pageShift());
                 ++*regions;
                 if (draining && r->draining.load(std::memory_order_relaxed)) ++*draining;
             }
@@ -375,6 +446,8 @@ public:
         if (r->owner && r->owner != this)
             return r->owner->release(ptr, alloc_size);
 
+        accountSlot(r, static_cast<size_t>(static_cast<char*>(ptr) - r->base), alloc_size, -1);
+        r->released.store(true, std::memory_order_relaxed);
         if (r->live_bytes.fetch_sub(alloc_size, std::memory_order_acq_rel) > alloc_size)
             return;
         // The region looked empty. Under the lock, which every bump into it
@@ -386,6 +459,70 @@ public:
             r->offset.load(std::memory_order_relaxed) != kDataStart)
             resetRegion(r);
     }
+
+    // Returns to the OS the pages below a region's bump pointer that no live
+    // blob has a byte on (from upstream #100, for this store: there is no
+    // free list here, a freed blob's bytes are never handed out again, so
+    // such a page stays dead until its region is reset). Called once per
+    // compressor tick, never from the fault path. Compaction waits until a
+    // region is under SMASH_STORE_DRAIN_PCT live and then copies blobs; this
+    // gives back what needs no copy, in any region, at the next tick.
+    //
+    // The shard lock is held across the madvise calls: a region reset and
+    // refilled between choosing a page and dropping it would lose a live
+    // blob. One hold is at most kTrimRunsPerHold calls in one region; a
+    // region nothing was released from since the last look is not read.
+    static constexpr int kTrimRunsPerHold = 32;
+    size_t trim() {
+        if (!trim_) return 0;
+        const size_t sh = pageShift();
+        const size_t ps = size_t{1} << sh;
+        const size_t first = (kDataStart + ps - 1) >> sh;  // the header's pages stay
+        size_t total = 0;
+        for (Shard& shard : shards_) {
+            for (Region* r = __atomic_load_n(&shard.current, __ATOMIC_ACQUIRE); r; r = r->next) {
+                if (!r->released.exchange(false, std::memory_order_relaxed)) continue;
+                // One hold per kTrimRunsPerHold runs. Between holds the
+                // region may be reset and refilled: every hold reads the
+                // bump pointer and the bits again, and `p` only moves up.
+                size_t p = first;
+                for (bool more = true; more;) {
+                    more = false;
+                    LockGuard guard(shard.lock);
+                    // Pages wholly below the bump pointer: nothing is stored
+                    // there again before a reset.
+                    const size_t end = r->offset.load(std::memory_order_relaxed) >> sh;
+                    int runs = 0;
+                    while (p < end) {
+                        if (r->page_live[p].load(std::memory_order_relaxed) != 0 ||
+                            ((r->trimmed_bits[p >> 6] >> (p & 63)) & 1)) {
+                            ++p;
+                            continue;
+                        }
+                        if (runs == kTrimRunsPerHold) { more = true; break; }
+                        size_t q = p;
+                        while (q < end && r->page_live[q].load(std::memory_order_relaxed) == 0 &&
+                               !((r->trimmed_bits[q >> 6] >> (q & 63)) & 1)) {
+                            r->trimmed_bits[q >> 6] |= 1ULL << (q & 63);
+                            ++q;
+                        }
+                        const size_t len = (q - p) << sh;
+                        decommitStore(r->base + (p << sh), len);
+                        __atomic_store_n(&r->trimmed_pages,
+                                         r->trimmed_pages + static_cast<uint32_t>(q - p),
+                                         __ATOMIC_RELAXED);
+                        g_blob_held_bytes.fetch_sub(len, std::memory_order_relaxed);
+                        total += q - p;
+                        ++runs;
+                        p = q;
+                    }
+                }
+            }
+        }
+        if (total) trimmed_total_.fetch_add(total, std::memory_order_relaxed);
+        return total;
+    }
+    size_t trimmedPages() const { return trimmed_total_.load(std::memory_order_relaxed); }
 };
 
 } // namespace smash

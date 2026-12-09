@@ -8321,6 +8321,17 @@ private:
         return n;
     }
 
+    // Each store returns the pages its released blobs left wholly dead
+    // (CompressStore::trim). End of tick, on the coordinator.
+    void trimStores() {
+        if (store_) store_->trim();
+#if defined(__linux__)
+        for (uint32_t g = 0; g < vm::kMaxNumaNodes; ++g)
+            if (NodeGroup* ng = __atomic_load_n(&node_groups_[g], __ATOMIC_ACQUIRE))
+                if (ng->store) ng->store->trim();
+#endif
+    }
+
     // Phase 1, for a compressed or shadow page while some region drains: if
     // its blob is in a draining region, copy it into the same store's
     // survivor region (storeMoved), repoint the page and release the old blob, so
@@ -8810,6 +8821,11 @@ private:
         // Runs after all phase work so the sweeper observes the freshly
         // queued pages from this tick at full TTL on the next pass.
         { StepTimer st(pc_, kStepSweep); sweepDeferredMadvise(); }
+
+        // Give back the blob-store pages whose blobs were all released this
+        // tick (restores, frees): a region otherwise keeps every freed byte
+        // resident until it is empty or compaction drains it.
+        { StepTimer st(pc_, kStepSweep); trimStores(); }
 
         if (cfg_test_tick_delay_ms_ > 0) {
             struct timespec ts{cfg_test_tick_delay_ms_ / 1000,

@@ -21,15 +21,23 @@
 //   - markDraining(0) marks nothing;
 //   - stores and releases from several threads at once (release takes the
 //     lock only when a region empties) keep every live blob intact and
-//     leave nothing held once all are released.
+//     leave nothing held once all are released;
+//   - trim() returns the pages no live blob has a byte on (from upstream
+//     #100): with one blob in 16 kept, most of a full region leaves RSS and
+//     the count of held bytes, the kept blobs stay intact, a second trim
+//     finds nothing, and the region still resets and refills afterwards.
 #include "compress/compress_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace smash;
 
@@ -131,6 +139,14 @@ void testThreads() {
     constexpr int kThreads = 4;
     std::vector<std::thread> t;
     int bad[kThreads] = {};
+    // trim() runs throughout, as the compressor's tick does: it must never
+    // return a page a live blob is on, whatever resets and refills the
+    // region meanwhile.
+    std::atomic<bool> done{false};
+    size_t trimmed = 0;
+    std::thread trimmer([&s, &done, &trimmed] {
+        while (!done.load(std::memory_order_relaxed)) trimmed += s.trim();
+    });
     for (int w = 0; w < kThreads; ++w) {
         t.emplace_back([&s, &bad, w] {
             // Every thread stores into and releases from the same shard, so
@@ -163,8 +179,12 @@ void testThreads() {
         });
     }
     for (auto& th : t) th.join();
+    done.store(true, std::memory_order_relaxed);
+    trimmer.join();
     int total = 0;
     for (int b : bad) total += b;
+    std::printf("threads: trim() returned %zu pages while 4 threads stored and released\n", trimmed);
+    check(trimmed > 0, "concurrent trim found pages to return");
     char what[96];
     std::snprintf(what, sizeof(what), "concurrent stores and releases keep blobs intact (%d read back wrong)", total);
     check(total == 0, what);
@@ -172,8 +192,9 @@ void testThreads() {
     s.usage(&live, &held, &n);
     std::snprintf(what, sizeof(what), "all released: nothing live or held (live %zu, held %zu over %zu regions)",
                   live, held, n);
-    // A reset region holds its header; the two bump slots keep theirs too.
-    check(live == 0 && held <= n * 4096, what);
+    // A reset region holds its header (under three pages, most of it the
+    // per-page counts trim() reads); the two bump slots keep theirs too.
+    check(live == 0 && held <= n * 3 * 4096, what);
 }
 
 void testReuseOfEmptiedRegion() {
@@ -253,6 +274,125 @@ void testDraining() {
     check(s.markDraining(50) == 0, "nothing left to drain");
 }
 
+// Resident bytes of the 16 MiB region at `r` (Linux: mincore; elsewhere
+// unknown, -1).
+long residentBytes(uintptr_t r) {
+#if defined(__linux__)
+    const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    std::vector<unsigned char> vec(kRegion / ps);
+    if (mincore(reinterpret_cast<void*>(r), kRegion, vec.data()) != 0) return -1;
+    long n = 0;
+    for (unsigned char v : vec) n += v & 1;
+    return n * static_cast<long>(ps);
+#else
+    (void)r;
+    return -1;
+#endif
+}
+
+void testTrim() {
+    CompressStore s;
+    s.init();
+    Blob first = put(s, 1);
+    const uintptr_t r = regionOf(first.p);
+    Blob spill{};
+    std::vector<Blob> in = fillRegion(s, r, &spill, 2);
+    in.insert(in.begin(), first);
+    check(in.size() > 4000, "trim: a region takes over 4000 blobs of 4000 bytes");
+    size_t held_full = 0;
+    regions(s, &held_full);
+    const long res_full = residentBytes(r);
+
+    // Keep one blob in 16: runs of 15 freed blobs are 60000 bytes, 13 or 14
+    // whole pages each.
+    std::vector<Blob> kept;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (i % 16 == 0) kept.push_back(in[i]);
+        else s.release(in[i].p, in[i].alloc);
+    }
+    size_t held_before = 0;
+    regions(s, &held_before);
+    check(held_before == held_full, "trim: releasing blobs alone gives nothing back");
+
+    const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t pages = s.trim();
+    size_t held_after = 0;
+    regions(s, &held_after);
+    const long res_after = residentBytes(r);
+    std::printf("trim: %zu blobs, %zu kept; trim returned %zu pages; held %zu -> %zu KiB; "
+                "resident %ld -> %ld KiB\n", in.size(), kept.size(), pages, held_full >> 10,
+                held_after >> 10, res_full >> 10, res_after >> 10);
+    // 15 of 16 blobs are gone; a run of 15 loses at most 2 partial pages.
+    check(pages * ps > kRegion * 3 / 4, "trim: over three quarters of the region's pages are returned");
+    check(held_full - held_after == pages * ps, "trim: the held bytes drop by exactly the pages returned");
+    check(s.trimmedPages() == pages, "trim: trimmedPages() counts them");
+    if (res_full >= 0)
+        check(res_full - res_after >= static_cast<long>(pages * ps * 9 / 10),
+              "trim: the region's resident memory drops by the pages returned");
+    bool ok = true;
+    for (const Blob& b : kept) ok = ok && intact(b);
+    check(ok, "trim: every kept blob is intact");
+    check(intact(spill), "trim: the blob in the next region is intact");
+    check(s.trim() == 0, "trim: a second trim finds nothing");
+
+    // A blob stored now goes to the bump region, never onto a returned page.
+    Blob later = put(s, 9);
+    check(regionOf(later.p) != r, "trim: a new blob does not land in the trimmed region");
+    check(s.trim() == 0, "trim: a store alone gives trim nothing to do");
+
+    // The region still empties, resets and refills.
+    for (const Blob& b : kept) s.release(b.p, b.alloc);
+    size_t held_reset = 0;
+    regions(s, &held_reset);
+    s.release(spill.p, spill.alloc);
+    s.release(later.p, later.alloc);
+    Blob again{};
+    bool reused = false;
+    std::vector<Blob> refill;
+    for (int i = 0; i < 9000 && !reused; ++i) {
+        again = put(s, static_cast<unsigned char>(20 + i % 200));
+        refill.push_back(again);
+        reused = regionOf(again.p) == r;
+    }
+    check(reused, "trim: the emptied region is bumped into again");
+    ok = true;
+    for (const Blob& b : refill) ok = ok && intact(b);
+    check(ok, "trim: blobs stored after the reset are intact");
+    // Second generation: the reset forgot which pages were returned, so the
+    // refilled region trims like a new one.
+    Blob spill2{};
+    std::vector<Blob> in2 = fillRegion(s, r, &spill2, 7);
+    refill.push_back(spill2);
+    std::vector<Blob> kept2;
+    for (size_t i = 0; i < in2.size(); ++i) {
+        if (i % 16 == 0) kept2.push_back(in2[i]);
+        else s.release(in2[i].p, in2[i].alloc);
+    }
+    const size_t pages2 = s.trim();
+    check(in2.size() > 4000 && pages2 * ps > kRegion * 3 / 4,
+          "trim: the refilled region gives back over three quarters of its pages again");
+    ok = true;
+    for (const Blob& b : kept2) ok = ok && intact(b);
+    check(ok, "trim: the refilled region's kept blobs are intact");
+    for (const Blob& b : kept2) s.release(b.p, b.alloc);
+    for (const Blob& b : refill) s.release(b.p, b.alloc);
+    size_t live = 0, held_end = 0, n = 0;
+    s.usage(&live, &held_end, &n);
+    check(live == 0, "trim: nothing is live at the end");
+
+    // SMASH_STORE_TRIM=0 switches it off.
+    setenv("SMASH_STORE_TRIM", "0", 1);
+    CompressStore off;
+    off.init();
+    unsetenv("SMASH_STORE_TRIM");
+    Blob a = put(off, 3), b = put(off, 4);
+    std::vector<Blob> many;
+    for (int i = 0; i < 64; ++i) many.push_back(put(off, 5));
+    for (const Blob& m : many) off.release(m.p, m.alloc);
+    check(off.trim() == 0, "trim: SMASH_STORE_TRIM=0 returns nothing");
+    check(intact(a) && intact(b), "trim: blobs of the store with trim off are intact");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +401,7 @@ int main() {
     testDraining();
     testSurvivorRegion();
     testThreads();
+    testTrim();
     if (failures) return 1;
     std::printf("compress_store_test: all checks passed\n");
     return 0;
