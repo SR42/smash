@@ -1052,6 +1052,16 @@ if(NOT APPLE)
   set_tests_properties(test_read_check test_read_check_control test_read_check_ticks
     test_read_check_stop PROPERTIES TIMEOUT 120)
 
+  # The smash-idled client (upstream #100): the test is the daemon, and its
+  # preloaded child must take the read signal from it. _drop: the daemon
+  # closes the connection at the first query and the child carries on.
+  add_executable(idled_client_test idled_client_test.cpp)
+  target_include_directories(idled_client_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  target_link_libraries(idled_client_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_idled_client COMMAND $<TARGET_FILE:idled_client_test> $<TARGET_FILE:smash> serve)
+  add_test(NAME test_idled_client_drop COMMAND $<TARGET_FILE:idled_client_test> $<TARGET_FILE:smash> drop)
+  set_tests_properties(test_idled_client test_idled_client_drop PROPERTIES TIMEOUT 120)
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env

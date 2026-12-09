@@ -68,6 +68,9 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <sys/mman.h>         // mmap/munmap for the spill mapping
 #include <sys/vfs.h>          // statfs — reject tmpfs/ramfs spill dirs
 #include <sys/syscall.h>      // SYS_membarrier
+#include <sys/socket.h>       // smash-idled client
+#include <sys/un.h>
+#include "smash/idled_protocol.h"
 #include <linux/membarrier.h> // MEMBARRIER_CMD_*
 #include <linux/futex.h>      // FUTEX_* for the NUMA group handshake
 #include <sched.h>            // cpu_set_t, sched_getcpu
@@ -1812,6 +1815,13 @@ public:
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
         if (kpageflags_fd_ >= 0) { close(kpageflags_fd_); kpageflags_fd_ = -1; }
         idle_read_ok_ = -1;
+        // The smash-idled socket is the parent's connection, registered for
+        // the parent's pid: drop this copy and let the child connect afresh.
+        if (idled_fd_ >= 0) { close(idled_fd_); idled_fd_ = -1; }
+        idled_ = false;
+        idled_tried_ = false;
+        idled_armn_ = 0;
+        pthread_mutex_init(&idled_mu_, nullptr);
         // The youngtrace descriptors' open files are shared with the parent,
         // and each holds one scan's output: the child opens its own.
         ytCloseAll();
@@ -2399,10 +2409,24 @@ private:
                 // stays clear until the page is armed again.
                 if (!accessed && idle_armed_ && idle_armed_[i] &&
                     (st == PageState::ACTIVE_MONITORING || (read_armed_ && read_armed_[i]))) {
-                    uint64_t pfn = pfnForPage(i);
-                    if (pfn && !isPageIdle(pfn)) {           // read since armed
-                        accessed = true;
+                    if (idled_) {
+                        // The daemon's answer, asked for before this phase.
+                        if (i < idled_npages_ && idle_hit_[i]) {
+                            accessed = true;
+                            idle_armed_[i] = 0;
+                        }
+                    } else if (idle_read_ok_ == 1) {
+                        uint64_t pfn = pfnForPage(i);
+                        if (pfn && !isPageIdle(pfn)) {           // read since armed
+                            accessed = true;
+                            idle_armed_[i] = 0;
+                        }
+                    } else {
+                        // Armed through a daemon that is gone: nothing can
+                        // answer for the arm. The page is armed afresh
+                        // (PROT_NONE now) at its next turn.
                         idle_armed_[i] = 0;
+                        if (read_armed_) read_armed_[i] = 0;
                     }
                 }
 #endif
@@ -2871,7 +2895,7 @@ private:
 #ifdef __linux__
         // Escalations are batched (escalateBatch) unless the idle-bit path is
         // in use (root: no mprotect to batch).
-        const bool batch_escalations = !(idle_read_ok_ == 1 && idle_armed_);
+        const bool batch_escalations = !haveIdleBit();
 #else
         const bool batch_escalations = false;
 #endif
@@ -3404,6 +3428,14 @@ private:
     // PROT_NONE instead.
     bool armReadIdle(size_t i) {
 #ifdef __linux__
+        if (idled_) {
+            if (!idle_armed_ || i >= idled_npages_) return false;
+            idledArm(i);
+            idle_armed_[i] = 1;
+            read_armed_[i] = 1;
+            arm_cc_[i] = cold_count_[i];
+            return true;
+        }
         if (idle_read_ok_ != 1 || !idle_armed_) return false;
         const uint64_t pfn = pfnForPage(i);
         if (pfn) {
@@ -3480,6 +3512,11 @@ private:
         // avoids both the mprotect arm here and the per-read SIGSEGV. Only taken
         // when the privileged probe passed — otherwise falls through to the
         // legacy PROT_NONE path below, byte-identical to before.
+        if (idled_ && idle_armed_ && page_idx < idled_npages_) {
+            idledArm(page_idx);   // the daemon's answer is the read signal
+            idle_armed_[page_idx] = 1;
+            return;
+        }
         if (idle_read_ok_ == 1 && idle_armed_) {
             uint64_t pfn = pfnForPage(page_idx);
             if (pfn) {
@@ -6536,6 +6573,216 @@ private:
         }();
         return mode;
     }
+#ifdef __linux__
+    // ── smash-idled client (from upstream #100) ──────────────────────────
+    // An unprivileged process cannot use the idle bitmap. A root daemon
+    // (tools/smash_idled.cpp, include/smash/idled_protocol.h) serves it over
+    // a socket: arms are queued as Phase 2 makes them and sent kArmQ at a
+    // time (Phase 2 can run for over a second, and an arm sent late shortens
+    // the window a read has to show up in), and the pages armed are asked
+    // about in batches before Phase 1 (idle_hit_). Only the pages armed are
+    // asked about, found from the live bitmap; upstream walks every
+    // committed page's state each tick.
+    //
+    // The daemon cannot say that a mark did not take (a page not on the LRU
+    // yet): it answers "accessed", the page counts as read once and is armed
+    // again later. The local path falls back to PROT_NONE there.
+    bool idled_ = false, idled_tried_ = false;
+    int idled_fd_ = -1;
+    pid_t idled_pid_ = 0;
+    size_t idled_npages_ = 0;
+    uint8_t* idle_hit_ = nullptr;      // 1 = accessed since armed, or unknown
+    uint32_t* idled_buf_ = nullptr;
+    uint8_t* idled_out_ = nullptr;
+    std::atomic<uint64_t> idled_arms_sent_{0}, idled_queried_{0};
+    static constexpr uint32_t kArmQ = 512;
+    pthread_mutex_t idled_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t idled_armq_[kArmQ];
+    uint32_t idled_armn_ = 0;
+
+    bool idledSend(uint32_t op, uint32_t n, uint32_t* buf) {
+        using namespace smash::idled;
+        Req q{kMagic, op, n, 0};
+        struct iovec iov[2] = {{&q, sizeof(q)}, {buf, n * sizeof(uint32_t)}};
+        struct msghdr mh{};
+        mh.msg_iov = iov;
+        mh.msg_iovlen = n ? 2 : 1;
+        size_t want = sizeof(q) + n * sizeof(uint32_t);
+        while (want) {  // sendmsg may be partial on a stream socket
+            ssize_t r = sendmsg(idled_fd_, &mh, MSG_NOSIGNAL);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            want -= static_cast<size_t>(r);
+            size_t adv = static_cast<size_t>(r);
+            while (adv && mh.msg_iovlen) {
+                if (adv >= mh.msg_iov[0].iov_len) {
+                    adv -= mh.msg_iov[0].iov_len;
+                    ++mh.msg_iov;
+                    --mh.msg_iovlen;
+                } else {
+                    mh.msg_iov[0].iov_base = static_cast<char*>(mh.msg_iov[0].iov_base) + adv;
+                    mh.msg_iov[0].iov_len -= adv;
+                    adv = 0;
+                }
+            }
+        }
+        return true;
+    }
+    bool idledRecv(void* p, size_t n) {
+        auto* c = static_cast<char*>(p);
+        while (n) {
+            ssize_t r = recv(idled_fd_, c, n, 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            c += r;
+            n -= static_cast<size_t>(r);
+        }
+        return true;
+    }
+    // The daemon is gone or misbehaves: no read signal for the rest of the
+    // process's life (what an unprivileged process has without a daemon);
+    // never retried. Pages armed through it are disarmed by Phase 1.
+    void idledDrop() {
+        if (idled_fd_ >= 0) close(idled_fd_);
+        idled_fd_ = -1;
+        idled_ = false;
+        if (s_debug_enabled_) {
+            const char m[] = "[smash] smash-idled connection lost; read tracking through it is off\n";
+            (void)!::write(2, m, sizeof(m) - 1);
+        }
+    }
+    bool idledLive() {
+        if (!idled_) return false;
+        if (getpid() != idled_pid_) {  // a fork child the atfork handler did not see
+            idled_fd_ = -1;
+            idled_ = false;
+            return false;
+        }
+        return true;
+    }
+    void idledConnect() {
+        using namespace smash::idled;
+        idled_tried_ = true;
+        if (kPageSize != 4096) return;        // the protocol's page index is 4 KiB
+        if (idleReadTrackMode() == -1) return;
+        const char* path = std::getenv("SMASH_IDLED_SOCK");
+        if (!path || !*path) path = kDefaultSock;
+        const size_t np = vm_->contigPages();
+        if (np == 0 || np > kMaxPages) return;
+        struct sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        if (std::strlen(path) >= sizeof(sa.sun_path)) return;
+        std::strcpy(sa.sun_path, path);
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return;
+        struct timeval tv{2, 0};  // a stuck daemon must not stall the tick for long
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) { close(fd); return; }
+        Req q{kMagic, kOpRegister, 0, 0};
+        uint64_t a[2] = {reinterpret_cast<uintptr_t>(vm_->base()), np};
+        Resp r{};
+        if (send(fd, &q, sizeof(q), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(q)) ||
+            send(fd, a, sizeof(a), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(a))) {
+            close(fd);
+            return;
+        }
+        idled_fd_ = fd;
+        if (!idledRecv(&r, sizeof(r)) || r.status != 0) {
+            close(fd);
+            idled_fd_ = -1;
+            if (r.status == -EPERM && s_debug_enabled_) {
+                const char m[] = "[smash] smash-idled refused this process (not its launcher's descendant); no read tracking through it\n";
+                (void)!::write(2, m, sizeof(m) - 1);
+            }
+            return;
+        }
+        if (!idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np);
+        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch);
+        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch);
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (!idle_hit_ || !idled_buf_ || !idled_out_ || !idle_armed_) {
+            close(fd);
+            idled_fd_ = -1;
+            return;
+        }
+        idled_npages_ = np;
+        idled_pid_ = getpid();
+        idled_ = true;
+        if (s_debug_enabled_) {
+            const char m[] = "[smash] read tracking through smash-idled\n";
+            (void)!::write(2, m, sizeof(m) - 1);
+        }
+    }
+    // Caller holds idled_mu_.
+    void idledArmSendLocked() {
+        const uint32_t n = idled_armn_;
+        idled_armn_ = 0;
+        if (!n || !idled_ || idled_fd_ < 0) return;
+        smash::idled::Resp r{};
+        if (!idledSend(smash::idled::kOpArm, n, idled_armq_) || !idledRecv(&r, sizeof(r))) {
+            idledDrop();
+            return;
+        }
+        idled_arms_sent_.fetch_add(n, std::memory_order_relaxed);
+    }
+    // Phase 2, any worker: queue an arm for page i (i < idled_npages_).
+    void idledArm(size_t i) {
+        pthread_mutex_lock(&idled_mu_);
+        idled_armq_[idled_armn_++] = static_cast<uint32_t>(i);
+        if (idled_armn_ == kArmQ) idledArmSendLocked();
+        pthread_mutex_unlock(&idled_mu_);
+    }
+    // After Phase 2 (coordinator): send the arms still queued.
+    void idledFlushArms() {
+        if (!idledLive()) return;
+        pthread_mutex_lock(&idled_mu_);
+        idledArmSendLocked();
+        pthread_mutex_unlock(&idled_mu_);
+    }
+    bool idledQueryBatch(uint32_t n) {
+        smash::idled::Resp r{};
+        if (!idledSend(smash::idled::kOpQuery, n, idled_buf_) || !idledRecv(&r, sizeof(r)) ||
+            r.status != 0 || r.n != n || !idledRecv(idled_out_, n)) {
+            idledDrop();
+            return false;
+        }
+        // 1 = accessed or not eligible (hot); 0 = idle; 2 = not present,
+        // which the local path counts as not accessed too.
+        for (uint32_t k = 0; k < n; ++k) idle_hit_[idled_buf_[k]] = idled_out_[k] == 1;
+        idled_queried_.fetch_add(n, std::memory_order_relaxed);
+        return true;
+    }
+    // Before Phase 1 (coordinator): the answer for every armed page.
+    void idledQuery(size_t committed) {
+        if (!idledLive()) return;
+        const size_t end = committed < idled_npages_ ? committed : idled_npages_;
+        const auto* words = states_->liveWords();
+        uint32_t n = 0;
+        for (size_t w = 0; w < (end + 63) / 64 && idled_; ++w) {
+            uint64_t bits = words[w].load(std::memory_order_relaxed);
+            while (bits && idled_) {
+                const size_t i = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                bits &= bits - 1;
+                if (i >= end || !idle_armed_[i]) continue;
+                idle_hit_[i] = 1;   // unknown until answered
+                idled_buf_[n++] = static_cast<uint32_t>(i);
+                if (n == smash::idled::kMaxBatch) {
+                    idledQueryBatch(n);
+                    n = 0;
+                }
+            }
+        }
+        if (n && idled_) idledQueryBatch(n);
+    }
+    // A read signal other than faults is to be had: the local bitmap or the
+    // daemon.
+    bool haveIdleBit() const { return (idle_read_ok_ == 1 || idled_) && idle_armed_; }
+#else
+    void idledFlushArms() {}
+    bool haveIdleBit() const { return false; }
+#endif
+
     bool ensureIdleReadFds() {
 #ifdef __linux__
         if (idle_read_ok_ >= 0) return idle_read_ok_ == 1;
@@ -8921,7 +9168,8 @@ private:
         // kernel lacks CONFIG_IDLE_PAGE_TRACKING or we lack CAP_SYS_ADMIN (the
         // common unprivileged/LD_PRELOAD case). When active, phase1 reads the
         // idle bit for ACTIVE_MONITORING pages as the fault-free read signal.
-        (void)ensureIdleReadFds();
+        if (!ensureIdleReadFds() && !idled_tried_) idledConnect();
+        if (idled_) idledQuery(committed);
 #endif
         if (!unit_decided_) decideUnitMode();
 
@@ -8949,6 +9197,7 @@ private:
         }
 
         if (!defer_phases) dispatch(2);  // Phase 2: compression
+        idledFlushArms();
 #if defined(__linux__)
         // Phase 5: every node group compresses the pages the other workers
         // handed to it, on its own CPUs and into its own store.
