@@ -60,7 +60,14 @@
 // Recursion guard: if dlsym triggers one of our wrappers, skip the
 // dlsym attempt and let the wrapper fall through to raw syscall().
 // This is safe because during early init no pages are compressed.
-static std::atomic<bool> g_resolving_syscalls{false};
+// Per THREAD: recursion is a thread re-entering itself. A process-wide flag
+// made another thread's first call to a different wrapper skip resolution
+// while one thread was resolving, and fail with ENOSYS (the nightly's
+// test_log_sinks: fopen in an exec'd child whose compressor thread was
+// starting; tests/lazy_resolve_race_test.cpp: 92-95 of 200 processes).
+// initial-exec: libsmash is loaded at startup (static TLS), so this is a
+// plain %fs-relative access with no __tls_get_addr.
+static __attribute__((tls_model("initial-exec"))) thread_local bool g_resolving_syscalls = false;
 
 // Global disable: SMASH_NO_SYSCALL_WRAP=1 makes all wrappers pass-through
 static const bool g_syscall_wrap_disabled = [] {
@@ -74,11 +81,11 @@ static const bool g_syscall_wrap_disabled = [] {
 #define SMASH_LAZY_RESOLVE(fn_type, name) \
     static fn_type real_##name = nullptr; \
     if (__builtin_expect(!real_##name, 0)) { \
-        if (!g_resolving_syscalls.load(std::memory_order_relaxed) && \
+        if (!g_resolving_syscalls && \
             !smash::g_heap_constructing.load(std::memory_order_relaxed)) { \
-            g_resolving_syscalls.store(true, std::memory_order_relaxed); \
+            g_resolving_syscalls = true; \
             real_##name = reinterpret_cast<fn_type>(dlsym(RTLD_NEXT, #name)); \
-            g_resolving_syscalls.store(false, std::memory_order_relaxed); \
+            g_resolving_syscalls = false; \
         } \
     }
 

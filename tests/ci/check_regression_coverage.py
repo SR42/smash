@@ -53,6 +53,7 @@ REQUIRED = [
      r"test_sysguard_.*", "macos", 7),
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
      r"test_symbol_versions", "linux", 1),
+    ("Lazily resolved wrappers: ENOSYS on concurrent first calls", r"test_lazy_resolve_race", "linux", 1),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
     ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),

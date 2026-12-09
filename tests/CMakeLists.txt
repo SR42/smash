@@ -1391,6 +1391,15 @@ endforeach()
 # nested pointers (EFAULT, no crash). Each case parks the user memory on a
 # compressed page first. Linux for now (the macOS descriptions come next).
 if(NOT APPLE)
+  # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
+  # recursion guard was process-wide: ENOSYS for the other thread).
+  add_executable(lazy_resolve_race_test lazy_resolve_race_test.cpp)
+  set_target_properties(lazy_resolve_race_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(lazy_resolve_race_test PRIVATE Threads::Threads)
+  add_test(NAME test_lazy_resolve_race
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" $<TARGET_FILE:lazy_resolve_race_test>)
+  set_tests_properties(test_lazy_resolve_race PROPERTIES TIMEOUT 300)
+
   add_executable(sysguard_test sysguard_test.cpp)
   set_target_properties(sysguard_test PROPERTIES CXX_STANDARD 20)
   target_link_libraries(sysguard_test PRIVATE ${CMAKE_DL_LIBS})
