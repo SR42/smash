@@ -548,6 +548,16 @@ else()
 endif()
 set_tests_properties(test_arena_routing PROPERTIES TIMEOUT 30)
 
+# The lean entries (xxmalloc, xxfree, xxcalloc, xxrealloc) start on a cache
+# line: their speed depended on where the linker put them.
+if(NOT APPLE)
+  add_executable(lean_entry_align_test lean_entry_align_test.cpp)
+  target_link_libraries(lean_entry_align_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_lean_entry_align COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" $<TARGET_FILE:lean_entry_align_test>)
+  set_tests_properties(test_lean_entry_align PROPERTIES TIMEOUT 30)
+endif()
+
 # The stack depth is part of the routing on the memo's hit path too (upstream
 # #100): one call site at 16 depths uses more than one arena, and one arena
 # at each depth.

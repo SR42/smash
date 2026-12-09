@@ -1473,6 +1473,19 @@ struct SmashFastRedirect : SmashRedirect {
     }
 };
 
+// The lean entries start on a cache line. Where the linker put xxmalloc
+// decided the speed of a malloc+free pair: the same instructions measured
+// 7.4 ns with the entry 0 or 16 bytes into a line and 9.6 ns with it 32 bytes
+// in (Zen 3; two commits that touched neither entry, each built with
+// -falign-functions=32 and =64, agents/performance.md). Any relink could move
+// it, and every such move read as a 29 % change on the fast path.
+extern "C" {
+__attribute__((aligned(64))) void* xxmalloc(size_t sz);
+__attribute__((aligned(64))) void xxfree(void* ptr);
+__attribute__((aligned(64))) void* xxcalloc(size_t count, size_t sz);
+__attribute__((aligned(64))) void* xxrealloc(void* ptr, size_t sz);
+}
+
 // When SMASH_NO_THREAD_HOOKS_BUILD is defined (via -D), use ALLOC8_REDIRECT
 // which doesn't register xxthread_init/xxthread_cleanup. This avoids alloc8's
 // pthread_create interposition which can cause crashes during process shutdown.

@@ -1080,3 +1080,45 @@ instructions per pair are the same in all three libraries (within 1 %); the
 cycles per instruction are not. It is where the code landed, and it will
 move again with the next unrelated edit: read a difference under 15 % on
 that pair with that in mind.
+
+## The lean entries' alignment (2026-12-09)
+
+`malloc(64)` + `free` in a loop (the harness's `small_pair`, one thread, AMD
+Zen 3) measured 8.6, 7.5 and 9.6 ns on three consecutive commits. The second
+change (the routing memo keyed on the stack depth) added instructions to the
+lean `malloc` and was faster; the third (migration hints) touched neither
+entry and was 29 % slower. The instructions of `xxmalloc` and `xxfree` in
+the last two libraries are identical; `perf stat` shows the same cycles and
+3.35 against 2.58 instructions per cycle, with no difference in branch or
+cache misses, and the result does not depend on where the stack is.
+
+What differed is where the linker put the entries:
+
+| Build | `xxfree` | `xxmalloc` | pair |
+|---|---|---|---|
+| depth-keyed memo | line + 0 | line + 16 | 7.4 ns |
+| the same, `-falign-functions=64` | + 0 | + 0 | 7.4 |
+| the same, `-falign-functions=32` | + 0 | + 32 | 9.6 |
+| migration hints | + 0 | + 32 | 9.6 |
+| the same, `-falign-functions=64` | + 0 | + 0 | 7.5 |
+| the same, `-falign-functions=32` | + 32 | + 32 | 9.6 |
+| migration hints, the four entries `aligned(64)` | + 0 | + 0 | 7.4 |
+
+So `xxmalloc` 32 bytes into a cache line costs 2.2 ns per pair, and 0 or 16
+bytes in does not. The pair is one dependency chain through memory (`free`
+stores the lane's count and slot, `malloc` loads them back), and how fast the
+processor forwards those stores depends on where the instructions sit; which
+mechanism it is was not established. The mixed-size benchmark does not show
+it (35-36 ns in every build).
+
+`xxmalloc`, `xxfree`, `xxcalloc` and `xxrealloc` are now declared
+`aligned(64)` in front of `ALLOC8_REDIRECT`, so their placement no longer
+depends on what was linked before them (`test_lean_entry_align`).
+
+What it means for measuring: a difference on this path between two builds
+says nothing until the entries' instructions (`objdump -d`, addresses
+masked) and addresses (`nm`) have been compared. The earlier "12 % faster"
+of the depth-keyed memo was the same effect in the other direction: the
+commit before it has `xxfree` and `xxmalloc` both 32 bytes in (8.6 ns).
+Not measured: other processors, and the alloc8 wrappers (`malloc`, `free`)
+in front of the entries, which are not pinned.
