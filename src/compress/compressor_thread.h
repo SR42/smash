@@ -2874,12 +2874,25 @@ private:
         int cmp_node[kCompressBatch];   // the node whose store takes the blob (-1: this worker's)
         size_t n_cmp = 0;
         const bool deferred_mode = isDeferredReclaimMode();
+        // The end (exclusive) of the run of pages this range has charged to
+        // the VMA budget for compression; ~0 = no run (from upstream #100).
+        // The range is walked in ascending order, so page i == run end means
+        // page i-1 is getting the same protection change and the kernel
+        // merges the two: no new VMA, no charge. Charged 2 per page, a
+        // contiguous cold wave of watched pages spent the budget on
+        // accounting: at the default vm.max_map_count that is 28 K pages
+        // (110 MiB) a tick, however few VMAs the wave made. A page that
+        // fails to compress ends the run (it keeps another protection).
+        size_t charge_run_end = ~size_t{0};
         auto flushCompress = [&] {
             if (n_cmp == 0) return;
             bool readable[kCompressBatch] = {};
             if (deferred_mode) makeReadableForSnapshot(cmp, n_cmp, readable);
             for (size_t k = 0; k < n_cmp; ++k) {
-                if (!compressPageTo(cmp[k], worker, readable[k], cmp_node[k])) continue;
+                if (!compressPageTo(cmp[k], worker, readable[k], cmp_node[k])) {
+                    charge_run_end = ~size_t{0};
+                    continue;
+                }
                 pages_compressed.fetch_add(1, std::memory_order_relaxed);
                 // Periodic flush so the pending list doesn't get too long
                 // and so the cap is never hit inside a hot inner loop.
@@ -3011,10 +3024,17 @@ private:
                 // Compressing it changes its protection: PROT_READ for the
                 // snapshot in standard mode; PROT_RW in deferred mode, which
                 // splits a VMA only if the page is not already RW (watched).
-                // A deferred-mode ACTIVE page costs nothing.
-                if ((st == PageState::ACTIVE_MONITORING || !isDeferredReclaimMode()) &&
-                    !chargeVmaBudget(2))
-                    return;  // VMA budget spent this tick
+                // A deferred-mode ACTIVE page costs nothing, and neither
+                // does a page that extends the run charged before it.
+                if (st == PageState::ACTIVE_MONITORING || !deferred_mode) {
+                    if (charge_run_end != i && !chargeVmaBudget(2)) {
+                        charge_run_end = ~size_t{0};
+                        return;  // VMA budget spent this tick
+                    }
+                    charge_run_end = i + 1;
+                } else {
+                    charge_run_end = ~size_t{0};
+                }
                 // Hand the page to its own node's group when that is not this
                 // worker. routeByNode also defers pages whose node is still
                 // unknown to the end-of-range batch below.
@@ -11033,6 +11053,9 @@ public:
             return false;
         }
     }
+
+    // Test hook: protection changes Phases 2 and 3 skipped for the budget.
+    uint64_t vmaBudgetSkips() const { return vma_budget_skips_.load(std::memory_order_relaxed); }
 
     // Blobs the store refused and faults that had to retry at the VMA cap (capStall), so far
     // (diagnostic; smash_resilience_info).

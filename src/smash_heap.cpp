@@ -1816,6 +1816,17 @@ int smash_tick_budget_info(uint64_t* budget, uint64_t* max_per_tick, uint64_t* t
     return ok ? 0 : -1;
 }
 
+// Diagnostic / test hook (not public API): protection changes Phases 2 and 3
+// skipped because the tick's VMA budget was spent (tests/vma_run_charge_test.cpp).
+extern "C" __attribute__((visibility("default")))
+int smash_vma_budget_info(uint64_t* skips) {
+    uint64_t n = 0;
+    auto* heap = SmashRedirect::getHeap();
+    const bool ok = heap && heap->vmaBudgetInfo(&n);
+    if (skips) *skips = n;
+    return ok ? 0 : -1;
+}
+
 // Diagnostic / test hook (not public API): pages compressed by the default
 // workers over the run, in total and by the busiest one, and the active
 // worker count (tests/worker_balance_test.cpp).

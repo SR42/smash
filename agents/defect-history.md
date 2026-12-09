@@ -986,7 +986,12 @@ variant and fixed it in #94; the port, adapted to this branch:
   was released with the rest; it now keeps its blob and its state.
 - **A VMA budget for Phases 2 and 3 within a tick** (`chargeVmaBudget`), armed
   from the shared estimate after Phase B: before, only the tick-start check
-  bounded them.
+  bounded them. Phase 2 charges a run of compressed pages once (upstream
+  #100, `charge_run_end`): pages compressed in address order merge into one
+  VMA, and charged 2 each a contiguous cold wave of watched pages spent the
+  budget on accounting, 28 K pages a tick at the default cap however few
+  VMAs it made (`test_vma_run_charge`). The budget is a throttle only; the
+  estimate it starts from counts real protection changes.
 - **`readVmaCount` uses raw syscalls**: upstream found the stdio version read 0
   at high counts on Graviton (stdio buffers on watched pages), which turned
   every VMA guard off. Not measured here, where stdio buffers come from the

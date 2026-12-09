@@ -1018,6 +1018,16 @@ if(NOT APPLE)
     "SMASH_MAX_WORKERS=4" $<TARGET_FILE:compressor_idle_test>)
   set_tests_properties(test_compressor_idle PROPERTIES TIMEOUT 60)
 
+  # The VMA budget charges a run of compressed pages once (upstream #100):
+  # a contiguous 64 MiB block under the PROT_READ tracker and a budget of
+  # about 12000 has nothing skipped.
+  add_executable(vma_run_charge_test vma_run_charge_test.cpp)
+  target_link_libraries(vma_run_charge_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_vma_run_charge COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_SOFTDIRTY=0" $<TARGET_FILE:vma_run_charge_test>)
+  set_tests_properties(test_vma_run_charge PROPERTIES TIMEOUT 120)
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env

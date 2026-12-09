@@ -2539,6 +2539,11 @@ public:
         if (!compression_inited_) return -1;
         return compressor_.idleScanCounters(pagemap_reads, pages, ticks);
     }
+    bool vmaBudgetInfo(uint64_t* skips) const {
+        if (!compression_inited_) return false;
+        *skips = compressor_.vmaBudgetSkips();
+        return true;
+    }
     bool tickBudgetInfo(uint64_t* budget, uint64_t* max_per_tick, uint64_t* turned_away) const {
         if (!compression_inited_) return false;
         compressor_.tickBudgetCounters(budget, max_per_tick, turned_away);
