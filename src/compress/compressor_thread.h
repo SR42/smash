@@ -6355,23 +6355,26 @@ private:
         if (mode == -1) return false;
         if (!ensurePagemapFd()) return false;  // need pagemap for PFNs
 
-        // (2) Can we read a real PFN? Probe our own region's first committed page.
-        if (vm_) {
-            void* pa = vm_->pageAddress(0);
-            if (pa) {
-                uint64_t off = (reinterpret_cast<uintptr_t>(pa) / kPageSize) * sizeof(uint64_t);
-                uint64_t e = 0;
-                if (pread(pagemap_fd_, &e, sizeof(e), off) == (ssize_t)sizeof(e)) {
-                    bool present = (e >> 63) & 1;
-                    uint64_t pfn = e & ((1ULL << 55) - 1);
-                    if (!present || pfn == 0) {
-                        if (mode == 1) {
-                            const char m[] = "[smash] SMASH_IDLE_READ_TRACK=1 but PFN redacted (need CAP_SYS_ADMIN); falling back\n";
-                            (void)!::write(2, m, sizeof(m) - 1);
-                        }
-                        return false;
-                    }
+        // (2) Can we read a real PFN? Probe a page that is certainly present,
+        // a stack byte just written: only then does a PFN of 0 mean the
+        // kernel redacted it. The arena's page 0 (probed until upstream #100)
+        // read as "redacted" whenever it had not been touched yet or had
+        // already been dropped, and that switched read tracking off for the
+        // life of the process, root or not.
+        {
+            volatile char probe = 1;
+            probe = probe + 1;
+            uint64_t off = (reinterpret_cast<uintptr_t>(&probe) / kPageSize) * sizeof(uint64_t);
+            uint64_t e = 0;
+            if (pread(pagemap_fd_, &e, sizeof(e), off) != (ssize_t)sizeof(e)) return false;
+            const bool present = (e >> 63) & 1;
+            const uint64_t pfn = e & ((1ULL << 55) - 1);
+            if (present && pfn == 0) {
+                if (mode == 1) {
+                    const char m[] = "[smash] SMASH_IDLE_READ_TRACK=1 but PFN redacted (need CAP_SYS_ADMIN); falling back\n";
+                    (void)!::write(2, m, sizeof(m) - 1);
                 }
+                return false;
             }
         }
         // (1) Open the idle bitmap O_RDWR (the tracker's probe may have).
