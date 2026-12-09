@@ -267,6 +267,9 @@ __attribute__((tls_model("initial-exec")))
 constinit thread_local uintptr_t smash::g_arena_stack_base = 0;
 
 __attribute__((tls_model("initial-exec")))
+constinit thread_local uintptr_t smash::g_arena_entry_frame = 0;
+
+__attribute__((tls_model("initial-exec")))
 constinit thread_local smash::ArenaMemo smash::g_arena_memo[smash::kArenaMemoSlots] = {};
 #endif  // !SMASH_USE_TSD
 
@@ -1392,7 +1395,8 @@ struct SmashFastRedirect : SmashRedirect {
             const auto ra = reinterpret_cast<uintptr_t>(alloc8_caller_ra);
 #endif
             const uint8_t sc = sizeToClass(sz);
-            const uintptr_t key = ra ^ (static_cast<uintptr_t>(sc) << 56);
+            const uintptr_t frame = currentStackPointer();
+            const uintptr_t key = arenaMemoKey(ra, sc, arenaKeyDepth(frame));
             const size_t slot = (key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
             const ArenaMemo& m = g_arena_memo[slot];
             // kStdioArena: a stdio stream's buffer, which the full path hands
@@ -1404,6 +1408,9 @@ struct SmashFastRedirect : SmashRedirect {
                     return p;
                 }
             }
+            // The full path measures depth from this frame too, so that it
+            // fills the memo under this key (takeArenaEntryFrame).
+            g_arena_entry_frame = frame;
         }
         return mallocFull(sz);
     }

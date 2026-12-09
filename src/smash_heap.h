@@ -100,7 +100,8 @@ extern PageLockTable* g_smash_page_locks_for_external;
 // Without this, the compiler emits __tls_get_addr indirections for
 // every static-local thread_local in an inline function, costing one
 // dependent indirect call per TLS access on the hot path.
-// Per-thread memo of callsiteArena()'s result, keyed on (ra, size class); see
+// Per-thread memo of callsiteArena()'s result, keyed on (ra, size class,
+// stack-depth bucket: arenaMemoKey()); see
 // callsiteArena(). Shared by the inlined hit path and the out-of-line miss
 // path: a thread_local below, or a ThreadState field on macOS arm64.
 struct ArenaMemo { uintptr_t key; uint8_t base; bool valid; };
@@ -123,6 +124,7 @@ struct ThreadState {
     ThreadCache* thread_cache = nullptr;
     ThreadCache* fast_tc = nullptr;     // see g_fast_tc
     uintptr_t arena_stack_base = 0;
+    uintptr_t arena_entry_frame = 0;    // see g_arena_entry_frame
     int full_mode_cached = -1;
     uint64_t magic = kThreadStateMagic; // identifies our object in the slot
     ThreadState* next_free = nullptr;   // free-list link after thread exit
@@ -147,6 +149,7 @@ Spinlock& threadStateFreeLock();
 #define g_fast_tc          (::smash::threadState()->fast_tc)
 #define g_full_mode_cached (::smash::threadState()->full_mode_cached)
 #define g_arena_stack_base (::smash::threadState()->arena_stack_base)
+#define g_arena_entry_frame (::smash::threadState()->arena_entry_frame)
 #define g_arena_memo       (::smash::threadState()->arena_memo)
 #else
 // Every extern thread_local below is constinit — see the note on
@@ -197,6 +200,11 @@ extern __attribute__((tls_model("initial-exec")))
 extern __attribute__((tls_model("initial-exec")))
     constinit thread_local uintptr_t g_arena_stack_base;
 
+// The lean malloc entry's stack pointer, handed to the full path when the
+// lean entry falls through (takeArenaEntryFrame). 0 = none.
+extern __attribute__((tls_model("initial-exec")))
+    constinit thread_local uintptr_t g_arena_entry_frame;
+
 extern __attribute__((tls_model("initial-exec")))
     constinit thread_local ArenaMemo g_arena_memo[kArenaMemoSlots];
 #endif  // SMASH_USE_TSD
@@ -241,6 +249,82 @@ inline uintptr_t threadStackBase() {
         base = computeThreadStackBase(
             reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
     return base;
+}
+
+// ── Arena routing key: (call site, stack-depth bucket, size class) ──────────
+// From upstream #100. The depth bucket is the allocation's frame offset below
+// the thread's stack base in 2^kArenaDepthShift-byte units (16 KiB;
+// -DSMASH_ARENA_DEPTH_SHIFT=N changes it). It is part of the routing hash and
+// of the per-thread memo key: with the memo keyed on (ra, sc) alone, a call
+// site kept, on each thread, the arena of the depth it first allocated at.
+//
+// The stack pointer must be read at the same point on every path, or the lean
+// entry (inlined into xxmalloc) and the full path (some frames deeper) would
+// compute different buckets for one call site near a bucket boundary and the
+// lean entry would never hit the memo there. So the lean entry passes its SP
+// to the full path in g_arena_entry_frame, set only when it falls through.
+//
+// A thread's stack never moves, so the memo key uses the absolute bucket
+// (sp >> shift): one register read, no TLS load. The miss path's hash needs
+// the depth relative to the thread; it measures from the stack base rounded
+// up to a bucket boundary, so that relative and absolute buckets coincide and
+// one key always names one arena.
+#ifndef SMASH_ARENA_DEPTH_SHIFT
+#define SMASH_ARENA_DEPTH_SHIFT 14
+#endif
+inline constexpr unsigned kArenaDepthShift = SMASH_ARENA_DEPTH_SHIFT;
+
+[[gnu::always_inline]]
+inline uintptr_t currentStackPointer() {
+    uintptr_t sp;
+#if defined(__x86_64__)
+    __asm__("mov %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__)
+    __asm__("mov %0, sp" : "=r"(sp));
+#else
+    sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#endif
+    return sp;
+}
+
+// Memo-key component: absolute bucket of the stack pointer.
+[[gnu::always_inline]]
+inline uint8_t arenaKeyDepth(uintptr_t sp) {
+#if defined(SMASH_ABLATION_NO_DEPTH)
+    (void)sp;
+    return 0;
+#else
+    return static_cast<uint8_t>((sp >> kArenaDepthShift) & 0xFF);
+#endif
+}
+
+// Routing-hash component (miss path): the bucket relative to the thread's
+// stack base, a function of arenaKeyDepth() within a thread.
+inline uint8_t arenaDepthBucket(uintptr_t sp) {
+#if defined(SMASH_ABLATION_NO_DEPTH)
+    (void)sp;
+    return 0;
+#else
+    const uintptr_t top = (threadStackBase() >> kArenaDepthShift) + 1;  // bucket above the base
+    const uintptr_t b = sp >> kArenaDepthShift;
+    return top > b ? static_cast<uint8_t>((top - b - 1) & 0xFF) : 0;
+#endif
+}
+
+// User-space addresses fit in 48 bits, so the depth (bits 48-55) and the
+// size class (56-63) never alias the return address.
+[[gnu::always_inline]]
+inline uintptr_t arenaMemoKey(uintptr_t ra, uint8_t sc, uint8_t depth) {
+    return ra ^ (static_cast<uintptr_t>(sc) << 56) ^ (static_cast<uintptr_t>(depth) << 48);
+}
+
+// The frame the full malloc path measures depth from: the lean entry's when
+// it fell through, else its own.
+[[gnu::always_inline]]
+inline uintptr_t takeArenaEntryFrame(uintptr_t own_frame) {
+    uintptr_t f = g_arena_entry_frame;
+    if (f) { g_arena_entry_frame = 0; return f; }
+    return own_frame;
 }
 
 [[gnu::always_inline]]
@@ -877,9 +961,9 @@ class SmashHeap {
     // register spills and stack-protector canary on every call (x86-64 perf:
     // callsiteArena was 13% of malloc+free cycles, almost all prologue/epilogue).
     [[gnu::always_inline]]
-    uint8_t callsiteArena(uint8_t sc, uintptr_t ra) {
+    uint8_t callsiteArena(uint8_t sc, uintptr_t ra, uintptr_t sp) {
 #if !defined(SMASH_ABLATION_NO_CALLSITE_ARENA) && !defined(SMASH_NO_ARENA_MEMO)
-        const uintptr_t memo_key = ra ^ (static_cast<uintptr_t>(sc) << 56);
+        const uintptr_t memo_key = arenaMemoKey(ra, sc, arenaKeyDepth(sp));
         const size_t memo_slot =
             (memo_key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
         const ArenaMemo& memo = g_arena_memo[memo_slot];
@@ -894,11 +978,12 @@ class SmashHeap {
             return base;
         }
 #endif
-        return callsiteArenaSlow(sc, ra);
+        return callsiteArenaSlow(sc, ra, sp);
     }
 
     [[gnu::noinline, gnu::cold]]
-    uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra) {
+    uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra, uintptr_t sp) {
+        [[maybe_unused]] const uint8_t depth_bucket = arenaDepthBucket(sp);
 #ifdef SMASH_ABLATION_NO_CALLSITE_ARENA
         if (g_stdio_buffer_caller.contains(ra)) [[unlikely]] return kStdioArena;
         uint8_t base = 0;
@@ -909,15 +994,14 @@ class SmashHeap {
         // murmur3 finalizer that computes it is a chain of dependent 64-bit
         // multiplies that stalls the pipeline on EVERY malloc (measured: 1-thread
         // IPC 1.26 vs glibc 1.66, the whole contention-free deficit — see PLAN).
-        // Memoize `base` in a tiny direct-mapped TLS cache keyed on (ra, sc) so the
-        // hash runs once per call-site/class per thread. Routing is unchanged: the
-        // hash is deterministic in (ra, sc) within a thread (depth_bucket only
-        // varies with recursion depth at the same call site, a rare corner we
-        // accept — the arena is a compression-homogeneity hint, not correctness).
+        // Memoize `base` in a tiny direct-mapped TLS cache keyed on (ra, sc, SP
+        // bucket) so the hash runs once per call-site/class/depth per thread.
+        // Routing is unchanged: within a thread the SP bucket determines
+        // depth_bucket (arenaDepthBucket), so the key determines the arena.
         // The cold-bias check below is intentionally NOT memoized (must stay live).
         // (Memo hit is handled inline in callsiteArena(); this re-check is
         // the miss path's own lookup so it can fill the same slot below.)
-        const uintptr_t memo_key = ra ^ (static_cast<uintptr_t>(sc) << 56);
+        const uintptr_t memo_key = arenaMemoKey(ra, sc, arenaKeyDepth(sp));
         const size_t memo_slot =
             (memo_key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
         ArenaMemo& memo = g_arena_memo[memo_slot];
@@ -964,19 +1048,9 @@ class SmashHeap {
         // measurement gate for quantifying how much depth segregation buys on
         // sub-page objects; production always builds with depth ON. Do NOT make
         // this the default — see feedback_llama_segregation.
-#ifdef SMASH_ABLATION_NO_DEPTH
-        uint8_t depth_bucket = 0;
-#else
-        // Depth bucket: current frame's offset below the thread's true stack
-        // base, in 16 KB units, truncated to 8 bits. Anchored to a fixed,
-        // ASLR-invariant base (threadStackBase()) so the same call path always
-        // yields the same bucket — no history drift.
-        uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-        uintptr_t stack_base = threadStackBase();
-        uint8_t depth_bucket = (stack_base > frame)
-            ? static_cast<uint8_t>(((stack_base - frame) >> 14) & 0xFF)
-            : 0;
-#endif
+        // depth_bucket: computed at entry (arenaDepthBucket) from the
+        // allocation's entry frame, in 2^kArenaDepthShift-byte units below
+        // the thread's stack base.
 
         // Mix with murmur3 finalizer to spread closely-spaced addresses
         // across arenas. Without this, adjacent noinline functions (differing
@@ -1796,7 +1870,7 @@ public:
     // block is a large one whose pages read as zero already; every other path
     // leaves it as the caller set it.
     [[gnu::noinline, gnu::cold]]
-    void* mallocSlow(size_t size, uintptr_t caller_ra = 0, bool* zeroed = nullptr) {
+    void* mallocSlow(size_t size, uintptr_t caller_ra = 0, bool* zeroed = nullptr, uintptr_t frame = 0) {
         // SMASH_PASSTHROUGH=1: pass ALL allocations to system malloc.
         // Lazy-resolve if needed so we never fall through to smash's heap —
         // a smash-allocated pointer leaking into passthrough mode causes
@@ -1854,7 +1928,7 @@ public:
                 return nullptr;
             }
             uintptr_t ra_for_arena = caller_ra ? caller_ra : appCallerRA();
-            uint8_t arena = callsiteArena(sc, ra_for_arena);
+            uint8_t arena = callsiteArena(sc, ra_for_arena, frame ? frame : currentStackPointer());
             if (arena == kStdioArena) [[unlikely]] {   // a stdio stream's buffer
                 if (!g_system_alloc.malloc) g_system_alloc.resolve();
                 if (g_system_alloc.malloc) return g_system_alloc.malloc(size);
@@ -1932,11 +2006,12 @@ public:
         // App call site for arena routing, captured by the alloc8 wrapper
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
+        const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
         if (fullMallocPath() && size > 0 && size <= kMaxSmallSize) [[likely]] {
             uint8_t sc = sizeToClass(size);
             if (ThreadCache* tc = currentThreadCache()) [[likely]] {
-                uint8_t arena = callsiteArena(sc, caller_ra);
-                if (arena == kStdioArena) [[unlikely]] return mallocSlow(size, caller_ra);
+                uint8_t arena = callsiteArena(sc, caller_ra, frame);
+                if (arena == kStdioArena) [[unlikely]] return mallocSlow(size, caller_ra, nullptr, frame);
                 if (void* ptr = tc->allocate(sc, arena)) [[likely]] {
                     noteBlockOnHeldPages(ptr, classSize(sc));
                     return ptr;
@@ -1947,7 +2022,7 @@ public:
                 }
             }
         }
-        return mallocSlow(size, caller_ra);
+        return mallocSlow(size, caller_ra, nullptr, frame);
     }
 
     // A non-null, full-mode, smash-owned pointer is resolved to its span via
@@ -2204,7 +2279,7 @@ public:
                     // Every slot of this class is already aligned.
                     return this->malloc(size);
                 }
-                uint8_t arena = callsiteArena(nc, appCallerRA());
+                uint8_t arena = callsiteArena(nc, appCallerRA(), currentStackPointer());
                 if (arena == kStdioArena) arena = 0;
                 // Bypasses the thread cache on purpose: a cached pointer is an
                 // arbitrary slot of the class and cannot be assumed aligned.

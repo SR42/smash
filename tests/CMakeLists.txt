@@ -548,6 +548,18 @@ else()
 endif()
 set_tests_properties(test_arena_routing PROPERTIES TIMEOUT 30)
 
+# The stack depth is part of the routing on the memo's hit path too (upstream
+# #100): one call site at 16 depths uses more than one arena, and one arena
+# at each depth.
+if(NOT APPLE)
+  add_executable(arena_depth_test arena_depth_test.cpp)
+  target_link_libraries(arena_depth_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_arena_depth COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_CPU_ARENA=0"
+    $<TARGET_FILE:arena_depth_test>)
+  set_tests_properties(test_arena_depth PROPERTIES TIMEOUT 30)
+endif()
+
 # vm.max_map_count regression guard (#94): with the process held 12K VMAs
 # below the cap (the test uses them up itself; no root), a teardown-like
 # stride walk over 128 MiB of compressed large blocks must neither hang nor
