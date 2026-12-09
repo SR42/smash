@@ -460,6 +460,9 @@ inline bool leanEntriesAllowed() {
     return false;
 #else
     if constexpr (kMeasureCohorts) return false;
+    // SMASH_AGE_ORDER 1 and 2 route frees by the span (Span::aged), which the
+    // lean free never loads; 3 and 4 publish what it needs in the page tag.
+    if (Slab::ageOrderEnabled()) return false;
     return fullMallocPath() && !freeDiagnosticsActive() && !coldArenaFeedback() &&
            !doubleFreeChecksEnabled();
 #endif
@@ -1599,6 +1602,9 @@ public:
             log_time("compress_store_init");
             compress_engine_.init();
             log_time("compress_engine_init");
+            Slab::initAgeOrder();
+            g_refault_probation = Slab::tapEnabled();
+            g_tag_density = Slab::densityEnabled();
             if (const char* e = std::getenv("SMASH_MIGRATE_PAGE_PCT")) {
                 const int v = std::atoi(e);
                 migrate_page_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
@@ -2029,6 +2035,18 @@ public:
         return mallocSlow(size, caller_ra, nullptr, frame);
     }
 
+    // SMASH_AGE_ORDER (placement experiments, Slab::initAgeOrder): true when
+    // the slot being freed must not go to a thread cache, which would hand
+    // it to the next allocation of its size. Folds to false without
+    // -DSMASH_PLACEMENT_EXPERIMENTS.
+    [[gnu::always_inline]]
+    static bool placementKeepsHole(const Span* span, const void* ptr) {
+        if (!Slab::placementEnabled()) [[likely]] return false;
+        return (Slab::ageOrderEnabled() && span->aged && !Slab::hotHoleReuse(span, ptr)) ||
+               (Slab::tapEnabled() && Slab::tapColdSlot(span, ptr)) ||
+               (Slab::densityEnabled() && Slab::densityKeepHole(span, ptr));
+    }
+
     // A non-null, full-mode, smash-owned pointer is resolved to its span via
     // the flat table (or the radix tree outside the arena) and pushed to the
     // thread cache. Everything
@@ -2061,6 +2079,10 @@ public:
         if (span->is_mid) [[unlikely]] { mid_alloc_.deallocate(span, ptr); return; }
         const auto sc = span->size_class;
         const uint8_t arena = span->arena_id;
+        if (placementKeepsHole(span, ptr)) [[unlikely]] {
+            slab(arena, sc).deallocateDirect(span, ptr);
+            return;
+        }
         ThreadCache* tc = currentThreadCache();
         if (!tc) [[unlikely]] return freeSlow(ptr);
         if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs_, &page_map_); tc->deallocate(sc, arena, ptr); }
@@ -2184,6 +2206,10 @@ public:
         if (span->is_mid) { mid_alloc_.deallocate(span, ptr); return; }
         uint8_t sc = span->size_class;
         uint8_t arena = span->arena_id;
+        if (placementKeepsHole(span, ptr)) [[unlikely]] {
+            slab(arena, sc).deallocateDirect(span, ptr);
+            return;
+        }
         ThreadCache* tc = getOrCreateThreadCache();
         if (!tc) [[unlikely]] { slab(arena, sc).deallocate(span, ptr); return; }
         if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs_, &page_map_); tc->deallocate(sc, arena, ptr); }

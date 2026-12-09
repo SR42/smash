@@ -609,7 +609,45 @@ if(APPLE)
 endif()
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
+# ── Placement policies (SMASH_AGE_ORDER, from upstream #100) ─────────────────
+# Compiled out by default: Slab::kPlacementExperiments folds every check on
+# the allocation and free paths to false. -DSMASH_PLACEMENT_EXPERIMENTS=ON
+# builds libsmash with them (for benchmarks); the tests always get their own
+# copy, libsmash_placement, so that the policies are tested in every build.
+option(SMASH_PLACEMENT_EXPERIMENTS "Compile the SMASH_AGE_ORDER placement policies into libsmash" OFF)
+if(SMASH_PLACEMENT_EXPERIMENTS)
+  target_compile_definitions(smash PRIVATE SMASH_PLACEMENT_EXPERIMENTS=1)
+endif()
+
 option(SMASH_BUILD_TESTS "Build smash tests" ON)
+if(SMASH_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(smash_placement SHARED
+    src/smash_heap.cpp
+    src/linux_syscall_wrappers.cpp
+    ${printf_SOURCE_DIR}/printf.cpp
+    ${ALLOC8_INTERPOSE_SOURCES}
+    ${ALLOC8_THREAD_SOURCES}
+    ${_SMASH_COMMON_SOURCES}
+  )
+  target_include_directories(smash_placement PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${printf_SOURCE_DIR}
+  )
+  target_link_libraries(smash_placement PRIVATE alloc8::headers pthread dl
+    lz4_static libzstd_static Threads::Threads ${CMAKE_DL_LIBS})
+  target_link_options(smash_placement PRIVATE
+    "LINKER:--version-script=${SMASH_VERSION_SCRIPT}"
+    "LINKER:-Bsymbolic"
+    "LINKER:-z,now"
+  )
+  set_target_properties(smash_placement PROPERTIES
+    LINK_DEPENDS "${SMASH_VERSION_SCRIPT}"
+    OUTPUT_NAME "smash_placement"
+    PREFIX "lib"
+  )
+  target_compile_definitions(smash_placement PRIVATE SMASH_PLACEMENT_EXPERIMENTS=1)
+endif()
 if(SMASH_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)

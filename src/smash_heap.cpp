@@ -1466,6 +1466,11 @@ struct SmashFastRedirect : SmashRedirect {
             if (tag & VmRegion::kPageTagSmall) [[likely]] {
                 const uint8_t sc = tag & 63;
                 const uint8_t arena = static_cast<uint8_t>(tag >> 6);
+                // SMASH_AGE_ORDER 3, 4: a page whose holes are kept. The bit
+                // is only ever set under those modes, and the test is only
+                // compiled with -DSMASH_PLACEMENT_EXPERIMENTS.
+                if (Slab::kPlacementExperiments && (tag & VmRegion::kPageTagCold)) [[unlikely]]
+                    return freeFull(p);
                 if (tc->deallocateLean(sc, arena, p)) [[likely]] return;
             }
         }

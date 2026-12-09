@@ -97,6 +97,19 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 
 namespace smash {
 
+// SMASH_AGE_ORDER=3 (TAP) refault probation, set by SmashHeap at init. A page
+// a fault just restored is not proof of a hot page: the access may be the
+// application reading an object header on its way to free(), or the page may
+// be a prefetched or near-cap neighbour nobody touched. With probation the
+// page restarts its cold count at the cooling threshold instead of 0, so
+// placement treats it as cooling (its holes are not refilled) until a write
+// or a read proves it hot again; if nothing does, it is compressed again.
+inline bool g_refault_probation = false;
+// SMASH_AGE_ORDER=4: publish "dense page of an aged span" in the page tag
+// (VmRegion::kPageTagCold, which the lean free reads as "do not cache").
+inline bool g_tag_density = false;
+
+
 // ── Optional remote-core store-drain barrier ───────────────────────────────
 // SMASH_PROT_READ_BARRIER=1 enables a syscall after mprotect(PROT_READ)
 // (and before the snapshot memcpy) that forces all other application threads
@@ -2446,6 +2459,7 @@ private:
         // groups save; the idle tracker watches nothing.
         const size_t wg = idle_track ? 1 : watch_group_;
         const bool mig = mig_on_.load(std::memory_order_relaxed);
+        const bool placement_tags = g_tag_density || g_refault_probation;
         size_t grp = ~size_t{0};
         size_t gbuf[kMaxWatchGroup];
         size_t gn = 0;
@@ -2472,7 +2486,10 @@ private:
             if (st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) {
                 ++n_resident;
                 if (settle_ticks_[i]) settle_ticks_[i] = 0;
-                if (idle_track && !idleSliceDue(i)) return;
+                if (idle_track && !idleSliceDue(i)) {
+                    if (placement_tags) [[unlikely]] publishPlacementTag(i);
+                    return;
+                }
                 // A compressor thread read this page since its last scan,
                 // so this scan found its mark gone whatever the application
                 // did (noteOwnRead): an access, but not one that makes the
@@ -2526,7 +2543,12 @@ private:
 #endif
                 if (accessed) {
                     ++n_accessed;
-                    cold_count_[i] = 0;
+                    // Refault probation lasts the restore window: an access
+                    // seen here is usually the burst that faulted the page
+                    // in, and a count of 0 would let that burst's own frees
+                    // refill the page's holes with hot objects.
+                    cold_count_[i] = (g_refault_probation && restore_mark_[i])
+                        ? refaultColdStart() : 0;
                     // Access can change contents — the incompressibility
                     // verdict behind the ratio-gate backoff is stale.
                     if (!own_read) compress_fail_count_[i] = 0;
@@ -2587,6 +2609,7 @@ private:
             } else if (st == PageState::COMPRESSED_SHADOW) {
                 if (draining_regions_) moveBlobOutOfDraining(i);
             }
+            if (placement_tags) [[unlikely]] publishPlacementTag(i);
         });
         finishGroup();
         pcAdd(pc_.p1_accessed, n_accessed);
@@ -2671,6 +2694,46 @@ private:
     // One recompress_count_ decrement per multiple of kRcDecayColdTicks the
     // cold count crossed on its way from `prev` (a count now advances by
     // several per tick), and a reset once it saturates.
+    // The cold count a page starts again with after a fault restores it (see
+    // g_refault_probation): 0, or the cooling threshold under TAP.
+    static uint8_t refaultColdStart() {
+        if (!g_refault_probation) [[likely]] return 0;
+        const int t = getCoolingCloseTicks();
+        return static_cast<uint8_t>(t > 0 && t < 255 ? t : 0);
+    }
+
+    // SMASH_AGE_ORDER 3, 4: publish in the page's tag whether a free on it
+    // keeps the hole (VmRegion::kPageTagCold), for the lean free. Phase 1,
+    // once per page per tick, after the page's cold count is up to date.
+    void publishPlacementTag(size_t i) {
+        if (g_tag_density) {
+            // Density: a dense page of an aged span. Approximate (the bitmap
+            // is read without the slab lock; a stale bit costs one cached or
+            // one direct free).
+            bool keep = false;
+            if (page_map_) {
+                if (void* pa = vm_->pageAddress(i)) {
+                    Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(pa));
+                    if (sp && !sp->is_large && !sp->is_mid && sp->object_size && sp->bitmap &&
+                        sp->aged) {
+                        const size_t po = reinterpret_cast<uintptr_t>(pa) -
+                                          reinterpret_cast<uintptr_t>(sp->base);
+                        keep = sp->pageLiveBytes(po) >= Span::dense_bytes_;
+                    }
+                }
+            }
+            vm_->markPageCold(i, keep);
+        } else {
+            // TAP: the page's temperature.
+            const PageState s2 = states_->get(i);
+            const int close = getCoolingCloseTicks();
+            const bool cold = s2 == PageState::COMPRESSED || s2 == PageState::COMPRESSING ||
+                              s2 == PageState::COMPRESSED_SHADOW ||
+                              (close > 0 && cold_count_[i] >= static_cast<uint8_t>(close));
+            vm_->markPageCold(i, cold);
+        }
+    }
+
     inline void decayRecompressCount(size_t i, uint8_t prev) {
         const uint8_t cc = cold_count_[i];
         if (cc == 255) {
@@ -5142,7 +5205,7 @@ private:
                 // Restore to active
                 pstats::onExit(adj, pstats::kPrefetch);
                 states_->set(adj, PageState::ACTIVE);
-                cold_count_[adj] = 0;
+                cold_count_[adj] = refaultColdStart();
                 noteRestored(adj);
             }
 
@@ -8234,7 +8297,7 @@ private:
                 compressed_[k] = {};
                 if (shadow_tick_) shadow_tick_[k] = 0;
                 if (page_tier_) page_tier_[k] = kTierNone;
-                cold_count_[k] = 0;
+                cold_count_[k] = refaultColdStart();
                 states_->set(k, PageState::ACTIVE);
                 noteRestored(k);
             } else if (st == PageState::ACTIVE_MONITORING) {
@@ -9772,6 +9835,9 @@ public:
             const int v = std::atoi(e);
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
         }
+        // TAP's refault probation lasts as long as a page's restore mark, so
+        // it needs the marks kept from the start.
+        if (g_refault_probation) migrateActivate();
         if (const char* e = std::getenv("SMASH_MIGRATE_PROBE_PCT")) {
             const int v = std::atoi(e);
             probe_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
@@ -11410,7 +11476,7 @@ public:
                         dec_t1 - dec_t0).count()), std::memory_order_relaxed);
             }
             states_->set(page_idx, PageState::ACTIVE);
-            cold_count_[page_idx] = 0;
+            cold_count_[page_idx] = refaultColdStart();
             noteRestored(page_idx);
             compress_fail_count_[page_idx] = 0;  // access → verdict stale
             locks_->unlock(page_idx);

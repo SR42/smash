@@ -1098,6 +1098,32 @@ if(NOT APPLE)
     $<TARGET_FILE:migrate_hint_test> probe)
   set_tests_properties(test_migrate_hint test_migrate_hint_probe PROPERTIES TIMEOUT 180)
 
+  # The placement policies of SMASH_AGE_ORDER (upstream #100), against the
+  # copy of the library that has them compiled in. `off` is the same run
+  # without a policy: the control that shows the freed slots are otherwise
+  # handed out again.
+  if(TARGET smash_placement)
+    add_executable(placement_test placement_test.cpp)
+    target_link_libraries(placement_test PRIVATE ${CMAKE_DL_LIBS})
+    set(_placement_env "LD_PRELOAD=$<TARGET_FILE:smash_placement>" "SMASH_LARGE_ONLY=0"
+      "SMASH_DEFER_PHASES_MS=0")
+    add_test(NAME test_placement_tap COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> tap)
+    add_test(NAME test_placement_tap_control COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> off)
+    add_test(NAME test_placement_tap_sparse COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> sparse)
+    add_test(NAME test_placement_age COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_AGE_ORDER=1" "SMASH_COLD_TIMEOUT_SEC=100" $<TARGET_FILE:placement_test> age)
+    add_test(NAME test_placement_age_hot_reuse COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_AGE_ORDER=2" "SMASH_COLD_TIMEOUT_SEC=2" $<TARGET_FILE:placement_test> age2)
+    add_test(NAME test_placement_density COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
+      "SMASH_AGE_ORDER=4" "SMASH_COLD_TIMEOUT_SEC=100" "SMASH_TEST_TICK_MS=50"
+      $<TARGET_FILE:placement_test> density)
+    set_tests_properties(test_placement_tap test_placement_tap_control test_placement_tap_sparse
+      test_placement_age test_placement_age_hot_reuse test_placement_density PROPERTIES TIMEOUT 120)
+  endif()
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env

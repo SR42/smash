@@ -62,6 +62,28 @@ class alignas(64) Slab {
     PageMap* page_map_;   // set during init, shared across all slabs
     VmRegion* vm_region_ = nullptr;
     PageStateTable* page_states_ = nullptr;
+    // Per-page cold-tick counter array owned by CompressorThread.  Plumbed
+    // into Span so the bitmap walk can clear the cold counter on the page
+    // it just handed out a chunk on — pages still receiving allocations
+    // should not be eligible for compression yet.
+    uint8_t* cold_counts_ = nullptr;
+    // A list with a head and nothing else: 8 bytes, which is what lines 1-2
+    // had room for once cold_counts_ moved to line 0.
+    struct HeadList {
+        Span* head = nullptr;
+        void pushFront(Span* s) {
+            s->list_prev = nullptr;
+            s->list_next = head;
+            if (head) head->list_prev = s;
+            head = s;
+        }
+        void remove(Span* s) {
+            if (s->list_prev) s->list_prev->list_next = s->list_next;
+            else head = s->list_next;
+            if (s->list_next) s->list_next->list_prev = s->list_prev;
+            s->list_prev = s->list_next = nullptr;
+        }
+    };
     // ── Lines 1-2: the span lists, under lock_ ──────────────────────────────
     alignas(64) IntrusiveList<Span> partial_;
     IntrusiveList<Span> full_;
@@ -72,12 +94,11 @@ class alignas(64) Slab {
     // takeEmptySpan() serves from resident_ first.
     IntrusiveList<Span> resident_;
     IntrusiveList<Span> empty_;
+    // SMASH_AGE_ORDER 1, 2, 4: spans that filled up once and have had frees
+    // since (4: and have no reusable slot). Never allocated from; a span
+    // leaves when it becomes empty (2, 4: or gets a reusable hole).
+    HeadList aged_;
     std::atomic<uint32_t> resident_empty_count_{0};  // spans in resident_, or being purged
-    // Per-page cold-tick counter array owned by CompressorThread.  Plumbed
-    // into Span so the bitmap walk can clear the cold counter on the page
-    // it just handed out a chunk on — pages still receiving allocations
-    // should not be eligible for compression yet.
-    uint8_t* cold_counts_ = nullptr;
     bool (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
 
@@ -236,17 +257,40 @@ class alignas(64) Slab {
     // Caller holds lock_. Shared by deallocateBatch (resolves spans itself)
     // and deallocateBatchResolved (spans pre-resolved by the caller).
     void deallocateOne(void* ptr, Span* span) {
+        if (densityEnabled()) [[unlikely]] return deallocateOneDensity(ptr, span);
         const bool was_full = span->full();
+        const bool reuse = ageOrderEnabled() && span->aged && hotHoleReuse(span, ptr);
         span->deallocate(ptr);
 
         if (was_full) {
             full_.remove(span);
+            if (ageOrderEnabled() && !reuse) [[unlikely]] {
+                span->aged = true;
+                if (!span->empty()) { aged_.pushFront(span); return; }
+                span->aged = false;
+                putEmpty(span);
+                return;
+            }
+            if (ageOrderEnabled()) span->aged = false;
             partial_.pushFront(span);
         } else if (span->empty()) {
-            partial_.remove(span);
-            if (retireEmptySpan(span)) resident_.pushFront(span);
-            else empty_.pushFront(span);
+            if (ageOrderEnabled() && span->aged) { aged_.remove(span); span->aged = false; }
+            else partial_.remove(span);
+            putEmpty(span);
+        } else if (reuse) [[unlikely]] {
+            // SMASH_AGE_ORDER=2: a hole on a warm page of an aged span. The
+            // page is resident anyway, so let new objects fill it: back to
+            // partial_ (allocateWarm still skips its cooling/compressed pages).
+            aged_.remove(span);
+            span->aged = false;
+            partial_.pushFront(span);
         }
+    }
+
+    // A span that just became empty: onto the list its pages' state calls for.
+    void putEmpty(Span* span) {
+        if (retireEmptySpan(span)) resident_.pushFront(span);
+        else empty_.pushFront(span);
     }
 
     // An empty span to put back into service, or nullptr. A resident one
@@ -698,7 +742,7 @@ public:
             if (void* ptr = span->allocateAligned(stride)) {
                 if (span->full()) {
                     partial_.remove(span);
-                    full_.pushFront(span);
+                    pushFull(span);
                 }
                 return ptr;
             }
@@ -719,7 +763,7 @@ public:
             empty_.pushFront(span);
             return nullptr;
         }
-        if (span->full()) full_.pushFront(span);
+        if (span->full()) pushFull(span);
         else partial_.pushFront(span);
         return ptr;
     }
@@ -728,12 +772,30 @@ public:
         LockGuard guard(lock_);
         drainPending();  // apply any deferred cross-thread frees first
 
-        // Try partial spans first
-        Span* span = partial_.front();
-        if (span) {
+        // Try partial spans first. A loop only for SMASH_AGE_ORDER=4, which
+        // parks a span with no reusable slot and looks at the next (upstream
+        // calls allocate() again there, with lock_ held).
+        Span* span;
+        while ((span = partial_.front()) != nullptr) {
             maybeWiden(span);
             Span::AllocFallback fb;
             void* ptr = span->allocateWarm(&fb);
+            if (!ptr && fb.any() && tapEnabled() &&
+                span->fallbackPageLivePct(fb) >= tap_sparse_pct_) {
+                // TAP: never fill a hole on a cold page that is not sparse;
+                // use an empty or a new span (no scan of the partial list on
+                // this rare path).
+                Span* ns = takeEmptySpan();
+                if (ns) recommitEmptySpan(ns);
+                else ns = allocateNewSpan();
+                if (ns) {
+                    partial_.remove(span);
+                    partial_.pushBack(span);
+                    void* p = ns->allocate();
+                    if (ns->full()) pushFull(ns); else partial_.pushFront(ns);
+                    return p;
+                }
+            }
             if (!ptr && fb.any()) {
                 // The span's only free slots are on cooling/compressed pages.
                 // Prefer a decommitted empty span: committing one of its
@@ -755,9 +817,13 @@ public:
                     ptr = span->consumeFallback(fb);
                 }
             }
+            if (!ptr && densityEnabled() && !span->full()) {
+                parkSpan(span);   // only holes on dense pages; use another span
+                continue;
+            }
             if (span->full()) {
                 partial_.remove(span);
-                full_.pushFront(span);
+                pushFull(span);
             }
             return ptr;
         }
@@ -774,7 +840,7 @@ public:
 
         void* ptr = span->allocate();
         if (span->full()) {
-            full_.pushFront(span);
+            pushFull(span);
         } else {
             partial_.pushFront(span);
         }
@@ -784,13 +850,33 @@ public:
     // Free one object back to its span. Caller must hold no locks.
     void deallocate(Span* span, void* ptr) {
         LockGuard guard(lock_);
+        // Upstream sends a density-mode free down the generic branches below,
+        // which take a parked span off partial_, a list it is not on.
+        if (densityEnabled()) [[unlikely]] return deallocateOneDensity(ptr, span);
 
         bool was_full = span->full();
+        const bool reuse = ageOrderEnabled() && span->aged && hotHoleReuse(span, ptr);
         span->deallocate(ptr);
 
         if (was_full) {
-            // Transition: full → partial
+            // Transition: full → partial (or → aged under SMASH_AGE_ORDER)
             full_.remove(span);
+            if (ageOrderEnabled() && !reuse) [[unlikely]] {
+                span->aged = true;
+                if (!span->empty()) { aged_.pushFront(span); return; }
+                span->aged = false;
+                empty_.pushFront(span);
+                return;
+            }
+            if (ageOrderEnabled()) span->aged = false;
+            partial_.pushFront(span);
+        } else if (ageOrderEnabled() && span->empty() && span->aged) [[unlikely]] {
+            aged_.remove(span);
+            span->aged = false;
+            empty_.pushFront(span);
+        } else if (reuse) [[unlikely]] {
+            aged_.remove(span);
+            span->aged = false;
             partial_.pushFront(span);
         } else if (span->empty()) {
             // Transition: partial → empty.  Move to empty list; the
@@ -821,6 +907,8 @@ public:
         // refill can't churn the empty list; after that, fallbacks are
         // consumed normally. Never allocates a NEW span for this.
         bool redirected = false;
+        int tap_scans = 0;
+        bool parked_now = false;
 
         while (allocated < count) {
             Span* span = partial_.front();
@@ -841,6 +929,21 @@ public:
             while (allocated < count) {
                 Span::AllocFallback fb;
                 void* ptr = span->allocateWarm(&fb);
+                if (!ptr && fb.any() && tapEnabled() &&
+                    span->fallbackPageLivePct(fb) >= tap_sparse_pct_) {
+                    // TAP: don't fill a hole on a cold page that is not
+                    // sparse. Rotate this span back and try others, then an
+                    // empty span, then a new one (the outer loop reads
+                    // front() again).
+                    partial_.remove(span);
+                    partial_.pushBack(span);
+                    if (++tap_scans <= kTapScan && partial_.front() != span) break;
+                    Span* ns = takeEmptySpan();
+                    if (ns) recommitEmptySpan(ns);
+                    else ns = allocateNewSpan();
+                    if (!ns) { ptr = span->consumeFallback(fb); }  // out of memory: fall back
+                    else { partial_.pushFront(ns); tap_scans = 0; break; }
+                }
                 if (!ptr && fb.any()) {
                     if (!redirected && hasEmptySpan()) {
                         // Rotate the warmless span to the back so it cools
@@ -855,6 +958,11 @@ public:
                         break;  // outer loop re-reads partial_.front()
                     }
                     ptr = span->consumeFallback(fb);
+                }
+                if (!ptr && !fb.any() && densityEnabled() && !span->full()) {
+                    parkSpan(span);   // only holes on dense pages left
+                    parked_now = true;
+                    break;
                 }
                 if (!ptr) break;
                 if (kPageLocalBatch) {
@@ -872,12 +980,148 @@ public:
                 out[allocated++] = ptr;
             }
 
+            if (parked_now) { parked_now = false; continue; }
             if (span->full()) {
                 partial_.remove(span);
-                full_.pushFront(span);
+                pushFull(span);
             }
         }
         return allocated;
+    }
+
+    // ── Placement policies (SMASH_AGE_ORDER; from upstream #100) ────────────
+    // Compiled in only with -DSMASH_PLACEMENT_EXPERIMENTS: without it every
+    // check below folds to false and the allocation and free paths are what
+    // they were.
+    //
+    // 1: age order, after Archipelago. A span that has filled once never has
+    //    its freed slots handed out again until every object in it is gone,
+    //    so new objects go only to the allocation frontier (a span that never
+    //    filled) or to empty spans, and objects written at the same time
+    //    share pages. Old spans are left with holes; the compressor zeroes
+    //    free slots, so when such a span cools its holes compress to almost
+    //    nothing. Frees into aged spans bypass the thread cache
+    //    (SmashHeap::free), which would hand an old slot straight to the next
+    //    allocation of that size.
+    // 2: 1, and a hole on a WARM page of an aged span (not cooling, not
+    //    compressed: Span::classifySlotPage) is reused as usual, since that
+    //    page is resident whether or not the hole is filled.
+    // 3: temperature-aware placement (TAP). No aged spans.
+    //    (a) a free on a cooling or compressed page bypasses the thread cache
+    //        (SmashHeap::free), so the slot is not handed straight back out:
+    //        the path by which a rewrite plants a hot object on a cold page;
+    //    (b) when a span's only free slots are on cooling or compressed
+    //        pages, allocation tries up to kTapScan other partial spans, then
+    //        an empty span, then a NEW span, instead of filling the cold hole;
+    //    (c) except when that page is under SMASH_AGE_SPARSE_PCT (default 25)
+    //        percent live: heating a nearly empty page again costs little,
+    //        and refilling it bounds growth.
+    //    Warm pages behave as without the flag, so churn reuses slots.
+    // 4: density. A span is aged once it has been full; in an aged span a
+    //    free slot is reusable only if its page is below SMASH_AGE_DENSE_PCT
+    //    (default 50) percent live, whatever the page's temperature. Frees
+    //    that leave a page dense bypass the thread cache. An aged span with
+    //    no reusable slot is parked on aged_ until a free makes one of its
+    //    pages sparse.
+    //
+    // Plain flags, set once by initAgeOrder() at heap init, before any slab
+    // is used.
+#ifdef SMASH_PLACEMENT_EXPERIMENTS
+    static constexpr bool kPlacementExperiments = true;
+#else
+    static constexpr bool kPlacementExperiments = false;
+#endif
+    static inline bool age_order_ = false;
+    static inline bool age_hot_reuse_ = false;
+    static inline bool tap_ = false;
+    static inline int tap_sparse_pct_ = 25;
+    static inline bool density_ = false;
+    static constexpr int kTapScan = 4;
+    static void initAgeOrder() {
+        const char* v = std::getenv("SMASH_AGE_ORDER");
+        age_order_ = v && (v[0] == '1' || v[0] == '2');
+        age_hot_reuse_ = v && v[0] == '2';
+        tap_ = v && v[0] == '3';
+        if (const char* p = std::getenv("SMASH_AGE_SPARSE_PCT")) tap_sparse_pct_ = std::atoi(p);
+        density_ = v && v[0] == '4';
+        int pct = 50;
+        if (const char* p = std::getenv("SMASH_AGE_DENSE_PCT")) pct = std::atoi(p);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        Span::dense_bytes_ = (kPlacementExperiments && density_)
+            ? static_cast<uint32_t>(kPageSize * static_cast<size_t>(pct) / 100) : 0;
+    }
+    static bool ageOrderEnabled() { return kPlacementExperiments && age_order_; }
+    static bool tapEnabled() { return kPlacementExperiments && tap_; }
+    static bool densityEnabled() { return kPlacementExperiments && density_; }
+    // Any policy that routes frees by the span or the page (SmashHeap::free).
+    static bool placementEnabled() { return ageOrderEnabled() || tapEnabled() || densityEnabled(); }
+    // 2: true if a free of `ptr` (in an aged span) should go the usual way.
+    static bool hotHoleReuse(const Span* span, const void* ptr) {
+        if (!kPlacementExperiments || !age_hot_reuse_) return false;
+        const size_t off = static_cast<size_t>(
+            static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
+        return span->classifySlotPage(off, getCoolingCloseTicks()) == Span::SlotPageClass::WARM;
+    }
+    // 3: true if `ptr`'s page is cooling or compressed.
+    static bool tapColdSlot(const Span* span, const void* ptr) {
+        const size_t off = static_cast<size_t>(
+            static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
+        return span->classifySlotPage(off, getCoolingCloseTicks()) != Span::SlotPageClass::WARM;
+    }
+    // 4: true if, after freeing `ptr`, its page stays dense.
+    static bool densityKeepHole(const Span* span, const void* ptr) {
+        if (!span->aged) return false;
+        const size_t off = static_cast<size_t>(
+            static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
+        const size_t live = span->pageLiveBytes(off / kPageSize * kPageSize);
+        const size_t obj = span->object_size < kPageSize ? span->object_size : kPageSize;
+        return live >= obj && live - obj >= Span::dense_bytes_;
+    }
+    // 4: list upkeep; caller holds lock_. span->parked means "on aged_":
+    // aged, not full, no reusable slot.
+    void deallocateOneDensity(void* ptr, Span* span) {
+        const bool was_full = span->full();
+        const size_t off = static_cast<size_t>(
+            static_cast<char*>(ptr) - static_cast<char*>(span->base));
+        span->deallocate(ptr);
+        if (span->empty()) {
+            if (was_full) full_.remove(span);
+            else if (span->parked) aged_.remove(span);
+            else partial_.remove(span);
+            span->parked = false;
+            span->aged = false;
+            putEmpty(span);
+            return;
+        }
+        const bool sparse = !span->aged ||
+            span->pageLiveBytes(off / kPageSize * kPageSize) < Span::dense_bytes_;
+        if (was_full) {
+            full_.remove(span);
+            if (sparse) partial_.pushFront(span);
+            else { span->parked = true; aged_.pushFront(span); }
+        } else if (span->parked && sparse) {
+            aged_.remove(span);
+            span->parked = false;
+            partial_.pushFront(span);
+        }
+    }
+    // 4: in partial_ with nothing reusable left (every free slot on a dense page).
+    void parkSpan(Span* span) {
+        partial_.remove(span);
+        span->parked = true;
+        aged_.pushFront(span);
+    }
+    // A span just filled. Under 1, 2 and 4 it is aged from now on.
+    void pushFull(Span* span) {
+        if (ageOrderEnabled() || densityEnabled()) span->aged = true;
+        full_.pushFront(span);
+    }
+    // Free one object straight to its span, past the thread cache.
+    void deallocateDirect(Span* span, void* ptr) {
+        LockGuard guard(lock_);
+        drainPending();
+        deallocateOne(ptr, span);
     }
 
     // Batch deallocate: return `count` pointers to their spans.

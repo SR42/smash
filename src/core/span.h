@@ -100,6 +100,14 @@ struct Span {
     // cache's grid: deallocate() may cache it (LargeBlockCache). Never set
     // for a malloc_numa block, which must not be handed to another caller.
     bool            block_cacheable;
+    // SMASH_AGE_ORDER 1, 2 and 4 (Slab::ageOrderEnabled, densityEnabled): the
+    // span has been full since it last left the empty list; its freed slots
+    // are not handed out again as they would be otherwise. `parked`
+    // (SMASH_AGE_ORDER=4): on Slab::aged_, with no reusable slot. Two bits
+    // of the one byte of padding left here; both written under the slab's
+    // lock only, and by nothing for a large span.
+    bool            aged : 1;
+    bool            parked : 1;
     // Optional: per-page cold-tick counter array owned by CompressorThread.
     // allocate() resets the counter for the page that just received a chunk,
     // so phase2 doesn't compress pages that are still being filled.
@@ -140,6 +148,8 @@ struct Span {
         is_large = false;
         is_mid = explicit_object_size != 0;
         block_cacheable = false;
+        aged = false;
+        parked = false;
         arena_id = arena;
         object_size = explicit_object_size ? explicit_object_size : kSizeClasses[sc].size;
         full_capacity = (pages * kPageSize) / object_size;
@@ -273,6 +283,8 @@ struct Span {
         is_large = true;
         is_mid = false;
         block_cacheable = false;
+        aged = false;
+        parked = false;
         arena_id = arena;
         object_size = 0;
         full_capacity = 0;
@@ -352,6 +364,37 @@ struct Span {
         return SlotPageClass::WARM;
     }
 
+    // SMASH_AGE_ORDER=4 (density): live bytes per page at and above which a
+    // page of an aged span counts as dense; 0 = off. Set once by
+    // Slab::initAgeOrder().
+    static inline uint32_t dense_bytes_ = 0;
+
+    // Live bytes of the page at span byte offset `page_off` (page-aligned).
+    size_t pageLiveBytes(size_t page_off) const {
+        const size_t page_end = page_off + kPageSize;
+        size_t live = 0;
+        for (size_t slot = page_off / object_size; slot < object_count; ++slot) {
+            const size_t a = slot * object_size;
+            if (a >= page_end) break;
+            if (bitmap[slot / 64] & (1ULL << (slot % 64))) continue;  // free
+            const size_t lo = a > page_off ? a : page_off;
+            const size_t hi = a + object_size < page_end ? a + object_size : page_end;
+            live += hi - lo;
+        }
+        return live;
+    }
+    // Density rule: a slot of an aged span is reusable only on a page below
+    // dense_bytes_ live. `cache_page`/`cache_dense` remember the last page.
+    bool slotOnDensePage(size_t off, size_t* cache_page, bool* cache_dense) const {
+        if (!dense_bytes_ || !aged) return false;
+        const size_t pg = off / kPageSize;
+        if (pg != *cache_page) {
+            *cache_page = pg;
+            *cache_dense = pageLiveBytes(pg * kPageSize) >= dense_bytes_;
+        }
+        return *cache_dense;
+    }
+
     // Walk one bitmap word, picking the first free slot on a WARM page.
     // Returns the chosen bit (0..63), or -1 if this word has no warm free
     // slot. As a side effect, records the first COOLING-page slot and the
@@ -360,11 +403,16 @@ struct Span {
     // order, when the whole span has no warm slot.
     inline int pickActiveBit(size_t word_idx, uint64_t word, int close_ticks,
                              int* cool_word, int* cool_bit,
-                             int* comp_word, int* comp_bit) const {
+                             int* comp_word, int* comp_bit,
+                             size_t* cache_page, bool* cache_dense) const {
         while (word) {
             int bit = ctz(word);
             size_t slot = word_idx * 64 + bit;
             size_t off  = slot * object_size;
+            if (slotOnDensePage(off, cache_page, cache_dense)) [[unlikely]] {  // not reusable
+                word &= word - 1;
+                continue;
+            }
             switch (classifySlotPage(off, close_ticks)) {
             case SlotPageClass::WARM:
                 return bit;
@@ -420,13 +468,16 @@ struct Span {
         size_t num_words = (full_capacity + 63) / 64;
         const int close_ticks = cold_counts ? getCoolingCloseTicks() : 0;
         const int telem_ticks = cold_counts ? coolingCloseDefaultTicks() : 0;
+        size_t cache_page = SIZE_MAX;
+        bool cache_dense = false;
 
         for (size_t i = free_hint_word; i < num_words; ++i) {
             uint64_t w = bitmap[i];
             if (!w) continue;
             int bit = pickActiveBit(i, w, close_ticks,
                                     &fb->cool_word, &fb->cool_bit,
-                                    &fb->comp_word, &fb->comp_bit);
+                                    &fb->comp_word, &fb->comp_bit,
+                                    &cache_page, &cache_dense);
             if (bit < 0) continue;
             return takeSlot(static_cast<int>(i), bit, true, telem_ticks);
         }
@@ -435,7 +486,8 @@ struct Span {
             if (!w) continue;
             int bit = pickActiveBit(i, w, close_ticks,
                                     &fb->cool_word, &fb->cool_bit,
-                                    &fb->comp_word, &fb->comp_bit);
+                                    &fb->comp_word, &fb->comp_bit,
+                                    &cache_page, &cache_dense);
             if (bit < 0) continue;
             return takeSlot(static_cast<int>(i), bit, true, telem_ticks);
         }
@@ -486,6 +538,17 @@ struct Span {
         if (fb.comp_word >= 0)
             return takeSlot(fb.comp_word, fb.comp_bit, false, 0);
         return nullptr;  // full
+    }
+
+    // Live share (0..100) of the page holding the slot a fallback would hand
+    // out (cooling first, as consumeFallback). For SMASH_AGE_ORDER=3's
+    // sparse-page exception; off the fast path.
+    int fallbackPageLivePct(const AllocFallback& fb) const {
+        const int w = fb.cool_word >= 0 ? fb.cool_word : fb.comp_word;
+        const int b = fb.cool_word >= 0 ? fb.cool_bit : fb.comp_bit;
+        if (w < 0 || object_size == 0) return 100;
+        const size_t off = (static_cast<size_t>(w) * 64 + static_cast<size_t>(b)) * object_size;
+        return static_cast<int>(pageLiveBytes(off / kPageSize * kPageSize) * 100 / kPageSize);
     }
 
     // Allocate one object. Returns nullptr if span is full.
