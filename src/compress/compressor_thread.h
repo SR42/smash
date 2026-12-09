@@ -646,6 +646,34 @@ class CompressorThread {
     // (slow_tick_test). nominal_clock_ is the running total.
     uint32_t tick_inc_ = 1;
     uint32_t nominal_clock_ = 0;
+    // SMASH_ADAPTIVE_COLD=1 (opt-in, from upstream #100): the cold floor
+    // shrinks as the uncompressed heap grows past a reference size, since
+    // the memory a fixed wait keeps resident scales with the heap:
+    //   floor = clamp(base * ref / resident, kAdaptiveMinTicks, base)
+    // with ref = SMASH_ADAPTIVE_COLD_REF_MB (default 64) and `resident` the
+    // ACTIVE and watched pages Phase 1 counted the tick before. As
+    // compression shrinks the resident set the wait lengthens again, so a
+    // hot working set of the reference size is left alone. One value per
+    // tick (cold_floor_now_), read by every phase: Phase 1 stops a count at
+    // the floor Phase 2 escalates at.
+    static constexpr uint32_t kAdaptiveMinTicks = 2;
+    size_t adaptive_ref_pages_ = 0;            // 0 = off
+    std::atomic<size_t> p1_resident_acc_{0};   // this tick's count so far
+    size_t resident_pages_last_ = 0;
+    uint32_t cold_floor_now_ = 0;
+    uint32_t effectiveColdFloor(uint32_t base) const {
+        const size_t ref_pages = adaptive_ref_pages_;
+        if (ref_pages == 0 || base <= kAdaptiveMinTicks) return base;
+        const size_t res = resident_pages_last_;
+        if (res <= ref_pages) return base;
+        const uint64_t f = static_cast<uint64_t>(base) * ref_pages / res;
+        return f < kAdaptiveMinTicks ? kAdaptiveMinTicks : static_cast<uint32_t>(f);
+    }
+    // The cold floor in force: the configured one unless SMASH_ADAPTIVE_COLD
+    // lowered it for this tick.
+    uint32_t coldFloor() const {
+        return adaptive_ref_pages_ ? cold_floor_now_ : ROIConfig::instance().cold_ticks_floor;
+    }
     // SMASH_WRITE_TRACK=idle: nominal ticks of the last ticks (a ring), and
     // their sum over the scan period: what a slice scanned this tick credits.
     uint32_t idle_inc_ring_[64] = {};
@@ -2307,7 +2335,8 @@ private:
         getrusage(RUSAGE_THREAD, &ru0);
 #endif
         const auto range_t0 = std::chrono::steady_clock::now();
-        const uint32_t cold_floor = ROIConfig::instance().cold_ticks_floor;
+        const uint32_t cold_floor = coldFloor();
+        size_t n_resident = 0;   // SMASH_ADAPTIVE_COLD's measure
         // SMASH_WRITE_TRACK=idle|yt: the scan supplies accessed_ for the
         // slices due this tick; the others are left for their own tick.
         const bool idle_track = scanTracker();
@@ -2337,6 +2366,7 @@ private:
             }
             PageState st = states_->get(i);
             if (st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) {
+                ++n_resident;
                 if (settle_ticks_[i]) settle_ticks_[i] = 0;
                 if (idle_track && !idleSliceDue(i)) return;
                 // A compressor thread read this page since its last scan,
@@ -2433,6 +2463,7 @@ private:
         finishGroup();
         pcAdd(pc_.p1_accessed, n_accessed);
         pcAdd(pc_.p1_idle, n_idle);
+        if (adaptive_ref_pages_) p1_resident_acc_.fetch_add(n_resident, std::memory_order_relaxed);
 #ifdef __linux__
         struct rusage ru1{};
         getrusage(RUSAGE_THREAD, &ru1);
@@ -2824,7 +2855,7 @@ private:
                                            std::atomic<uint32_t>& pages_compressed,
                                            size_t start, size_t end) {
         const ROIConfig& cfg = ROIConfig::instance();
-        uint32_t floor = cfg.cold_ticks_floor;
+        uint32_t floor = coldFloor();
         bool backoff_enabled = cfg.recompress_backoff;
         uint64_t n_at_floor = 0, n_escalated = 0, n_eligible = 0, n_hint_skip = 0, n_routed = 0;
 #ifdef __linux__
@@ -3723,7 +3754,7 @@ private:
                 worker.sc_stats[stats_idx].redirtyDiscountX256(streak_relief);
         }
 
-        bool roi_ok = CompressionROI::shouldCompress(cold_count_[page_idx], stats_count, stats_sum,
+        bool roi_ok = CompressionROI::shouldCompress(cold_count_[page_idx], coldFloor(), stats_count, stats_sum,
                                                      redirty_discount_x256);
         // SMASH_THP_UNIT: the ratio that counts is the unit's, and the
         // window holds what the codec made of other units. A window that
@@ -3740,7 +3771,7 @@ private:
         // and the page the gate then declines backs the unit off.
         if (!roi_ok && worker.unit_mode && (page_idx & (kUnitPages - 1)) == 0 &&
             have_span && sc < kTotalBucketsPerArena && redirty_discount_x256 >= 256 &&
-            cold_count_[page_idx] >= ROIConfig::instance().cold_ticks_floor) {
+            cold_count_[page_idx] >= coldFloor()) {
             worker.sc_stats[stats_idx].restartRatios();
             stats_count = 0;
             stats_sum = 0;
@@ -3770,7 +3801,7 @@ private:
                               writesReported();
             reads_zero = readsAsZero(page_idx, st, readable, seen, worker, looked);
             if (reads_zero && redirty_discount_x256 >= 256 &&
-                cold_count_[page_idx] >= ROIConfig::instance().cold_ticks_floor) {
+                cold_count_[page_idx] >= coldFloor()) {
                 roi_ok = roi_zero = true;
                 pc_.cp_roi_zero.fetch_add(1, std::memory_order_relaxed);
             }
@@ -3786,7 +3817,7 @@ private:
         // after it are judged by what the bucket holds now.
         bool roi_probe = false;
         if (!roi_ok && have_span && sc < kTotalBucketsPerArena &&
-            cold_count_[page_idx] >= ROIConfig::instance().cold_ticks_floor &&
+            cold_count_[page_idx] >= coldFloor() &&
             ++worker.sc_stats[stats_idx].declined_run >= kRoiProbeEvery) {
             worker.sc_stats[stats_idx].declined_run = 0;
             roi_ok = roi_probe = true;
@@ -5599,6 +5630,7 @@ private:
         enterSmashThread();   // before anything here can allocate
         tl_numa_worker_ = true;
         blockAsyncSignalsOnSelf();
+        maybeIdleSched();
         exit_guard::ThreadRegistration exit_reg;  // not an application thread
         auto* nw = static_cast<NodeWorker*>(arg);
         CompressorThread* self = nw->self;
@@ -8521,6 +8553,10 @@ private:
             if (inc > 255) inc = 255;
             tick_inc_ = static_cast<uint32_t>(inc);
             nominal_clock_ += tick_inc_;
+            if (adaptive_ref_pages_) {
+                resident_pages_last_ = p1_resident_acc_.exchange(0, std::memory_order_relaxed);
+                cold_floor_now_ = effectiveColdFloor(ROIConfig::instance().cold_ticks_floor);
+            }
             // SMASH_WRITE_TRACK=idle scans a slice every K ticks: what it
             // credits is the nominal time of the last K ticks.
             idle_inc_ring_[tick_counter_ % kIdleScanMaxTicks] = tick_inc_;
@@ -9031,9 +9067,31 @@ private:
         pthread_sigmask(SIG_BLOCK, &set, nullptr);
     }
 
+    // SMASH_COMPRESSOR_IDLE=1 (opt-in, from upstream #100; Linux): the
+    // compressor's threads (coordinator, workers, node groups) run at
+    // SCHED_IDLE, so they use only CPU nothing else wants and never preempt
+    // an application thread. The price: on a host with no idle CPU a
+    // compressor thread can be left off the CPU while it holds a page lock
+    // or a store shard's lock, and a faulting thread then waits for it; and
+    // compression itself can stop. Not for a host that is always saturated.
+    static void maybeIdleSched() {
+#ifdef __linux__
+        static const bool idle = [] {
+            const char* e = std::getenv("SMASH_COMPRESSOR_IDLE");
+            return e && e[0] == '1';
+        }();
+        if (idle) {
+            struct sched_param sp{};
+            sp.sched_priority = 0;
+            (void)pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+        }
+#endif
+    }
+
     __attribute__((cold)) static void* coordEntry(void* arg) {
         enterSmashThread();   // before anything here can allocate
         blockAsyncSignalsOnSelf();
+        maybeIdleSched();
         exit_guard::ThreadRegistration exit_reg;  // not an application thread
         auto* self = static_cast<CompressorThread*>(arg);
         while (self->running_.load(std::memory_order_relaxed)) {
@@ -9121,6 +9179,7 @@ private:
     __attribute__((cold)) static void* helperEntry(void* arg) {
         enterSmashThread();   // before anything here can allocate
         blockAsyncSignalsOnSelf();
+        maybeIdleSched();
         exit_guard::ThreadRegistration exit_reg;  // not an application thread
         auto* ha = static_cast<HelperArg*>(arg);
         auto* self = ha->self;
@@ -9634,6 +9693,12 @@ public:
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
+        v = std::getenv("SMASH_ADAPTIVE_COLD");
+        if (v && std::atoi(v) != 0) {
+            const char* r = std::getenv("SMASH_ADAPTIVE_COLD_REF_MB");
+            const long mb = r ? std::atol(r) : 64;
+            adaptive_ref_pages_ = static_cast<size_t>(mb > 0 ? mb : 64) * 1024 * 1024 / kPageSize;
+        }
         v = std::getenv("SMASH_VMA_MARGIN");
         cfg_vma_margin_ = v ? std::atol(v) : 8192L;
         v = std::getenv("SMASH_SPILL");

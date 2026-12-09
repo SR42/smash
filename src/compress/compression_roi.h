@@ -707,16 +707,18 @@ namespace CompressionROI {
 // a run that must compress every page past the floor; the cold timeout does
 // not (issue #10).
 // cold_count: ticks without access
+// cold_floor: the floor in force this tick (the configured one, or what
+//   SMASH_ADAPTIVE_COLD lowered it to)
 // stats_count: SizeClassStats::count (sliding window sample count)
 // stats_sum: SizeClassStats::sum (sum of ratio_255 values)
 // redirty_discount_x256: soft-dirty ROI survival multiplier (256 = no discount)
-inline bool shouldCompress(uint8_t cold_count,
+inline bool shouldCompress(uint8_t cold_count, uint32_t cold_floor,
                             uint8_t stats_count, uint16_t stats_sum,
                             uint32_t redirty_discount_x256 = 256) {
     auto& cfg = ROIConfig::instance();
 
     // Hard floor: never compress before minimum ticks
-    if (cold_count < cfg.cold_ticks_floor) return false;
+    if (cold_count < cold_floor) return false;
 
 #ifdef SMASH_ABLATION_NO_SKIP_STATS
     return true;

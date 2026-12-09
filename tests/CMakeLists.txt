@@ -998,6 +998,26 @@ if(NOT APPLE)
     "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:numa_queue_overflow_test>)
   set_tests_properties(test_numa_queue_overflow PROPERTIES TIMEOUT 300)
 
+  # Two opt-in knobs from upstream #100. SMASH_ADAPTIVE_COLD: a heap 16
+  # times the reference is compressed within 15 s under a 30 s cold timeout;
+  # one under the reference keeps the timeout. SMASH_COMPRESSOR_IDLE: the
+  # compressor's threads, and only they, run at SCHED_IDLE.
+  add_executable(adaptive_cold_test adaptive_cold_test.cpp)
+  target_link_libraries(adaptive_cold_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(mode big small)
+    add_test(NAME test_adaptive_cold_${mode} COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=30"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_ADAPTIVE_COLD=1" "SMASH_ADAPTIVE_COLD_REF_MB=8"
+      $<TARGET_FILE:adaptive_cold_test> ${mode})
+    set_tests_properties(test_adaptive_cold_${mode} PROPERTIES TIMEOUT 120)
+  endforeach()
+  add_executable(compressor_idle_test compressor_idle_test.cpp)
+  target_link_libraries(compressor_idle_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_compressor_idle COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COMPRESSOR_IDLE=1"
+    "SMASH_MAX_WORKERS=4" $<TARGET_FILE:compressor_idle_test>)
+  set_tests_properties(test_compressor_idle PROPERTIES TIMEOUT 60)
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env
