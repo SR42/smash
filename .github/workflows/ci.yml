@@ -64,6 +64,19 @@ jobs:
         working-directory: smash
         run: cmake --build build -j
 
+      # Never build for the host CPU: CI caches builds and GitHub runners
+      # vary (Intel Xeon 6975P / AMD EPYC 7763), so -march=native output can
+      # SIGILL on the next runner. Scan every generated CMake compile/link
+      # flag file, including the ExternalProjects under build/bench/deps.
+      - name: Check no native-CPU flags
+        working-directory: smash
+        run: |
+          if grep -rlE --include=flags.make --include=link.txt \
+               --include=build.ninja -e '-m(arch|cpu|tune)=native' build; then
+            echo "::error::build uses -march/-mcpu/-mtune=native (files above)"
+            exit 1
+          fi
+
       # External-mapping + malloc-compression tests exercise the live
       # compressor under DYLD_INSERT_LIBRARIES / LD_PRELOAD; other tests
       # cover the unit-level invariants.
