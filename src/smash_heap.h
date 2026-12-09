@@ -1599,6 +1599,10 @@ public:
             log_time("compress_store_init");
             compress_engine_.init();
             log_time("compress_engine_init");
+            if (const char* e = std::getenv("SMASH_MIGRATE_PAGE_PCT")) {
+                const int v = std::atoi(e);
+                migrate_page_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
+            }
             compressor_.init(&vm_region_, &page_states_, &page_locks_,
                              &compress_store_, &compress_engine_,
                              compress_only ? nullptr : &page_map_, &fault_handler_);
@@ -2613,6 +2617,33 @@ public:
     int idleScanInfo(uint64_t* pagemap_reads, uint64_t* pages, uint64_t* ticks) const {
         if (!compression_inited_) return -1;
         return compressor_.idleScanCounters(pagemap_reads, pages, ticks);
+    }
+    // Hints for applications that move their own objects (smash_migrate_hint
+    // and smash_migrate_map in smash_heap.cpp; upstream #100).
+    unsigned migrate_page_pct_ = 25;  // SMASH_MIGRATE_PAGE_PCT, read at init
+    int migrateMap(const uint64_t** bits, uintptr_t* base, size_t* npages) {
+        if (!compression_inited_ || isCompressOnlyMode() || isPassthroughMode()) return 0;
+        if (!vm_region_.hasSpanTable() || !compressor_.migrateActivate()) return 0;
+        static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "bitset layout");
+        *bits = reinterpret_cast<const uint64_t*>(compressor_.migBits());
+        *base = reinterpret_cast<uintptr_t>(vm_region_.base());
+        *npages = vm_region_.contigPages();
+        return 1;
+    }
+    int migrateHint(const void* ptr) {
+        if (!ptr || !compression_inited_ || isCompressOnlyMode() || isPassthroughMode()) return 0;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (!vm_region_.inContigArena(addr)) return 0;
+        if (!compressor_.migrateActivate()) return 0;
+        const size_t page = vm_region_.contigPageIndex(addr);
+        if (!compressor_.migrateCandidate(page)) return 0;  // the common case: a hot page
+        if (!vm_region_.hasSpanTable()) return 0;
+        const Span* span = vm_region_.getSpan(page);
+        if (!span || span->object_size == 0 || span->object_size >= kPageSize) return 0;
+        // At most SMASH_MIGRATE_PAGE_PCT % of a page's slots (default 25).
+        unsigned cap = static_cast<unsigned>(kPageSize / span->object_size) * migrate_page_pct_ / 100;
+        if (cap > 255) cap = 255;
+        return compressor_.migrateHint(page, cap) ? 1 : 0;
     }
     bool vmaBudgetInfo(uint64_t* skips) const {
         if (!compression_inited_) return false;

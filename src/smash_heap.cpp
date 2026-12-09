@@ -1823,6 +1823,31 @@ int smash_tick_budget_info(uint64_t* budget, uint64_t* max_per_tick, uint64_t* t
     return ok ? 0 : -1;
 }
 
+// Hint for applications that can move their own objects (from upstream #100):
+// 1 if the object at `ptr` sits on a page that is mostly cold (compressed, or
+// restored from compressed within the last few compressor ticks), so that an
+// application touching it now, for which it is hot, should move it to a
+// fresh allocation. Two loads when the answer is 0. It limits itself: once
+// hot objects share fresh pages those pages are not compressed, and the hint
+// stays 0 for them. The first call switches the bookkeeping on and answers
+// 0; hints are granted from the next compressor tick.
+extern "C" __attribute__((visibility("default")))
+int smash_migrate_hint(const void* ptr) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap ? heap->migrateHint(ptr) : 0;
+}
+
+// Pre-filter for smash_migrate_hint: on success (1) *bits is a bit set with
+// one bit per page of [*base, *base + *npages * 4096); a clear bit means the
+// hint would return 0, a set bit only that it may not. The pointers stay
+// valid for the life of the process; the bits are read racily by design.
+// 0 when unavailable.
+extern "C" __attribute__((visibility("default")))
+int smash_migrate_map(const uint64_t** bits, uintptr_t* base, size_t* npages) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap && bits && base && npages ? heap->migrateMap(bits, base, npages) : 0;
+}
+
 // Diagnostic / test hook (not public API): protection changes Phases 2 and 3
 // skipped because the tick's VMA budget was spent (tests/vma_run_charge_test.cpp).
 extern "C" __attribute__((visibility("default")))

@@ -1074,6 +1074,20 @@ if(NOT APPLE)
   add_test(NAME test_idled_client_drop COMMAND $<TARGET_FILE:idled_client_test> $<TARGET_FILE:smash> drop)
   set_tests_properties(test_idled_client test_idled_client_drop PROPERTIES TIMEOUT 120)
 
+  # smash_migrate_hint / smash_migrate_map (upstream #100): a compressed or
+  # just restored page grants a hint for a quarter of its objects, a hot one
+  # none; with probing, hot pages grant some and back off.
+  add_executable(migrate_hint_test migrate_hint_test.cpp)
+  target_link_libraries(migrate_hint_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_migrate_hint COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1"
+    "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:migrate_hint_test> hint)
+  add_test(NAME test_migrate_hint_probe COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=100"
+    "SMASH_TEST_TICK_MS=50" "SMASH_MIGRATE_PROBE_PCT=100" "SMASH_DEFER_PHASES_MS=0"
+    $<TARGET_FILE:migrate_hint_test> probe)
+  set_tests_properties(test_migrate_hint test_migrate_hint_probe PROPERTIES TIMEOUT 180)
+
   add_executable(tick_budget_test tick_budget_test.cpp)
   target_link_libraries(tick_budget_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME test_tick_budget COMMAND ${CMAKE_COMMAND} -E env

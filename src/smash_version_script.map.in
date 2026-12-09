@@ -102,6 +102,9 @@
     smash_numa_route_info;
     smash_tick_budget_info;
     smash_vma_budget_info;
+    # Hints for applications that move their own objects (upstream #100).
+    smash_migrate_hint;
+    smash_migrate_map;
     smash_worker_balance_info;
     smash_work_share_info;
     smash_write_tracker;

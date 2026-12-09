@@ -362,6 +362,93 @@ class CompressorThread {
     CompressedPageInfo* compressed_ = nullptr;
     std::atomic<bool>* accessed_ = nullptr;
     uint8_t* cold_count_ = nullptr;
+
+    // ── Migration hints (smash_migrate_hint; from upstream #100) ─────────
+    // An application that is touching an object may ask whether the object
+    // sits on a page that is mostly cold: compressed, or restored within the
+    // last few ticks (the object is then a hot passenger on a cold page) and
+    // worth moving to a fresh allocation. Once hot objects share fresh pages
+    // those pages are not compressed and the hint stays 0 for them.
+    //
+    // Off until asked for. Upstream keeps the marks and the bit set for
+    // every process on every tick; here nothing is touched until the first
+    // smash_migrate_hint / smash_migrate_map call (or a probe percentage)
+    // switches it on, and the first tick after that builds the bit set.
+    std::atomic<bool> mig_on_{false};
+    // Ticks left in which page i counts as just restored (set by a restore,
+    // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
+    // init(), since it is used on the fault path.
+    uint8_t* restore_mark_ = nullptr;
+    uint8_t restore_mark_ticks_ = 3;
+    // Hints granted for page i since its last restore. A page whose objects
+    // are all being read (a scan) is hot, not a cold page with hot
+    // passengers: past `cap` grants the page gives no more.
+    uint8_t* migrate_count_ = nullptr;
+    // Pre-filter, one bit per page: set while the page may grant a hint
+    // (compressing, compressed, shadow, or its restore mark open). Kept by
+    // Phase 1 page by page, and set at once by a restore. Upstream clears a
+    // range's words and sets them again; here a node group's thread may
+    // have walked some of those pages already, and a store of zeros over a
+    // set that is all zero would make every page of it the process's own.
+    std::atomic<uint64_t>* mig_bits_ = nullptr;
+    void migBitPut(size_t i, bool on) {
+        std::atomic<uint64_t>& w = mig_bits_[i >> 6];
+        const uint64_t bit = 1ULL << (i & 63);
+        const bool is = (w.load(std::memory_order_relaxed) & bit) != 0;
+        if (is == on) return;
+        if (on) w.fetch_or(bit, std::memory_order_relaxed);
+        else w.fetch_and(~bit, std::memory_order_relaxed);
+    }
+    // A restore of page i (fault, prefetch, near the VMA cap, a unit): its
+    // migration window opens. Page lock held.
+    void noteRestored(size_t i) {
+        if (!mig_on_.load(std::memory_order_relaxed)) return;
+        restore_mark_[i] = restore_mark_ticks_;
+        migrate_count_[i] = 0;
+        if (probed_) probed_[i] = 0;
+        migBitPut(i, true);
+    }
+    // Probing (SMASH_MIGRATE_PROBE_PCT, default 0 = off). A page with a few
+    // hot objects among many cold ones never goes cold, is never compressed,
+    // and so never grants a hint. Each tick the window is opened on a
+    // rotating share of the resident pages without compressing them: hot
+    // objects the application reads in the window move off, cold ones stay.
+    // A page that gives up its whole cap is dense with hot objects (a
+    // migration's destination, say) and backs off exponentially.
+    unsigned probe_pct_ = 0;
+    size_t probe_cursor_ = 0;
+    uint8_t* probe_level_ = nullptr;
+    uint8_t* probe_skip_ = nullptr;
+    uint8_t* probed_ = nullptr;
+    void probeMigration() {
+        if (probe_pct_ == 0 || !mig_on_.load(std::memory_order_relaxed)) return;
+        const size_t committed = vm_->committedPages();
+        if (committed == 0) return;
+        size_t budget = committed * probe_pct_ / 100;
+        if (budget < 64) budget = 64;
+        size_t scanned = 0, opened = 0;
+        while (scanned < committed && opened < budget) {
+            if (probe_cursor_ >= committed) probe_cursor_ = 0;
+            const size_t i = probe_cursor_++;
+            ++scanned;
+            const PageState st = states_->get(i);
+            if (st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING) continue;
+            if (restore_mark_[i]) continue;
+            if (probe_skip_[i]) { --probe_skip_[i]; continue; }
+            restore_mark_[i] = restore_mark_ticks_;
+            migBitPut(i, true);
+            migrate_count_[i] = 0;
+            probed_[i] = 1;
+            ++opened;
+        }
+    }
+    // Page i's cap is reached.
+    void probeCapHit(size_t i) {
+        if (!probed_ || !probed_[i]) return;
+        probed_[i] = 0;
+        if (probe_level_[i] < 6) ++probe_level_[i];
+        probe_skip_[i] = static_cast<uint8_t>((1u << probe_level_[i]) - 1);
+    }
     // NUMA bookkeeping, one byte per page. page_node_ is a hint: the node the
     // page was last seen on (0 = unknown, node+1 otherwise), used only to pick
     // a compressor group, so a stale value costs locality and never
@@ -2358,6 +2445,7 @@ private:
         // the group's lowest cold count (see watch_group_). Watching is what
         // groups save; the idle tracker watches nothing.
         const size_t wg = idle_track ? 1 : watch_group_;
+        const bool mig = mig_on_.load(std::memory_order_relaxed);
         size_t grp = ~size_t{0};
         size_t gbuf[kMaxWatchGroup];
         size_t gn = 0;
@@ -2375,6 +2463,12 @@ private:
                 grp = i / wg;
             }
             PageState st = states_->get(i);
+            if (mig) [[unlikely]] {
+                uint8_t rm = restore_mark_[i];
+                if (rm) restore_mark_[i] = --rm;
+                migBitPut(i, rm != 0 || st == PageState::COMPRESSED || st == PageState::COMPRESSING ||
+                                 st == PageState::COMPRESSED_SHADOW);
+            }
             if (st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) {
                 ++n_resident;
                 if (settle_ticks_[i]) settle_ticks_[i] = 0;
@@ -5049,6 +5143,7 @@ private:
                 pstats::onExit(adj, pstats::kPrefetch);
                 states_->set(adj, PageState::ACTIVE);
                 cold_count_[adj] = 0;
+                noteRestored(adj);
             }
 
             locks_->unlock(adj);
@@ -8141,6 +8236,7 @@ private:
                 if (page_tier_) page_tier_[k] = kTierNone;
                 cold_count_[k] = 0;
                 states_->set(k, PageState::ACTIVE);
+                noteRestored(k);
             } else if (st == PageState::ACTIVE_MONITORING) {
                 // Made writable with no write seen: like a group restore's
                 // neighbours, its cold count must not grow while unwatched.
@@ -9183,6 +9279,7 @@ private:
         if (write_tracker_ == WriteTracker::kYt && yt_whole_ && idleSliceDue(0)) ytScanWhole(committed);
 #endif
         dispatch(1);  // Phase 1: access tracking
+        probeMigration();
 
         if (!defer_phases && isDeferredReclaimMode())
             dispatch(4);  // Phase B: reclaim confirmed-cold shadow pages
@@ -9667,6 +9764,24 @@ public:
         compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
         cold_count_ = bootstrapArray<uint8_t>(max_pages);
+        // Migration hints: untouched zero pages until something asks.
+        restore_mark_ = bootstrapArray<uint8_t>(max_pages);
+        migrate_count_ = bootstrapArray<uint8_t>(max_pages);
+        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64);
+        if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
+            const int v = std::atoi(e);
+            restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
+        }
+        if (const char* e = std::getenv("SMASH_MIGRATE_PROBE_PCT")) {
+            const int v = std::atoi(e);
+            probe_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
+        }
+        if (probe_pct_) {
+            probe_level_ = bootstrapArray<uint8_t>(max_pages);
+            probe_skip_ = bootstrapArray<uint8_t>(max_pages);
+            probed_ = bootstrapArray<uint8_t>(max_pages);
+            if (!probe_level_ || !probe_skip_ || !probed_) probe_pct_ = 0, probed_ = nullptr;
+        }
         if (const char* e = std::getenv("SMASH_READ_CHECK"); !(e && std::atoi(e) == 0)) {
             read_armed_ = bootstrapArray<uint8_t>(max_pages);
             arm_cc_ = bootstrapArray<uint8_t>(max_pages);
@@ -11120,6 +11235,7 @@ public:
             cold_count_[q] = 0;
             notePageNode(q);
             states_->set(q, PageState::ACTIVE);
+            noteRestored(q);
         }
         compress_fail_count_[i] = 0;   // access → verdict stale
         // The faulting page carries the unit's thrash signal, as a faulting
@@ -11295,6 +11411,7 @@ public:
             }
             states_->set(page_idx, PageState::ACTIVE);
             cold_count_[page_idx] = 0;
+            noteRestored(page_idx);
             compress_fail_count_[page_idx] = 0;  // access → verdict stale
             locks_->unlock(page_idx);
             if (pst_t0) [[unlikely]]
@@ -11458,6 +11575,30 @@ public:
             locks_->unlock(page_idx);
             return false;
         }
+    }
+
+    // smash_migrate_hint / smash_migrate_map (see mig_on_). The first call
+    // switches the bookkeeping on; hints are granted from the next tick.
+    bool migrateActivate() {
+        if (!restore_mark_ || !migrate_count_ || !mig_bits_) return false;
+        if (!mig_on_.load(std::memory_order_relaxed)) mig_on_.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    const std::atomic<uint64_t>* migBits() const { return mig_bits_; }
+    // Could page i grant a hint at all? One bit; most calls end here.
+    bool migrateCandidate(size_t i) const {
+        if (i >= vm_->totalPages()) return false;
+        return (mig_bits_[i >> 6].load(std::memory_order_relaxed) >> (i & 63)) & 1;
+    }
+    // At most `cap` grants for a page per restore (migrate_count_).
+    bool migrateHint(size_t i, unsigned cap) {
+        if (i >= vm_->totalPages()) return false;
+        if (migrate_count_[i] >= cap) { probeCapHit(i); return false; }
+        const PageState st = states_->get(i);
+        const bool cold = st == PageState::COMPRESSED || st == PageState::COMPRESSING ||
+                          st == PageState::COMPRESSED_SHADOW || restore_mark_[i] != 0;
+        if (cold) ++migrate_count_[i];
+        return cold;
     }
 
     // Test hook: protection changes Phases 2 and 3 skipped for the budget.
