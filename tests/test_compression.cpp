@@ -1180,7 +1180,10 @@ static long residentKb() {
 // wrote 30 MB and took 2700 page faults in every process, 8.6 MiB of RSS
 // before the first allocation. The tables are zero mappings now, which only
 // works while zero bytes are a bucket's initial state.
-static void testLazyBucketStats() {
+//
+// Returns false where the process's RSS cannot be read (no /proc/self/statm):
+// the checks that do not need it have run, the two that do have not.
+static bool testLazyBucketStats() {
     using Stats = std::remove_reference_t<
         decltype(std::declval<CompressorThread&>().bucketStatsForTest(0, 0, 0))>;
 
@@ -1221,12 +1224,13 @@ static void testLazyBucketStats() {
     const size_t table_kb = static_cast<size_t>(kNumArenas) * kTotalBucketsPerArena * sizeof(Stats) / 1024;
     const int made = kMaxCompressorWorkers - kCompressorWorkers;
     const long before = residentKb();
+    const bool rss_known = before > 0;
     for (int w = kCompressorWorkers; w < kMaxCompressorWorkers; ++w)
         (void)&compressor.bucketStatsForTest(w, 0, 0);
     const long grew = residentKb() - before;
     fprintf(stderr, "lazy stats: %d workers made, each with a %zu KiB table: RSS grew by %ld KiB\n",
             made, table_kb, grew);
-    CHECK(before > 0 && grew < static_cast<long>(made * table_kb / 8),
+    CHECK(!rss_known || grew < static_cast<long>(made * table_kb / 8),
           "lazy stats: making %d workers grew RSS by %ld KiB, %zu KiB of tables among them: "
           "the tables must stay untouched until a bucket is used", made, grew, made * table_kb);
 
@@ -1247,7 +1251,7 @@ static void testLazyBucketStats() {
     const long recompute_grew = residentKb() - before_recompute;
     fprintf(stderr, "lazy stats: a recompute over %d workers' tables grew RSS by %ld KiB\n",
             kMaxCompressorWorkers, recompute_grew);
-    CHECK(recompute_grew < static_cast<long>(kMaxCompressorWorkers * table_kb / 8),
+    CHECK(!rss_known || recompute_grew < static_cast<long>(kMaxCompressorWorkers * table_kb / 8),
           "lazy stats: the periodic recompute grew RSS by %ld KiB of %zu KiB of tables: it must store a "
           "bucket's efficiency and hint only where they change, or the eighth tick touches every table",
           recompute_grew, kMaxCompressorWorkers * table_kb);
@@ -1261,13 +1265,23 @@ static void testLazyBucketStats() {
           "worker (want %u in both), and its neighbour's is %u (want %u)",
           first.budget_decision_hint, last.budget_decision_hint, Stats::kBudgetCompress,
           other.budget_decision_hint, Stats::kBudgetExplore);
+    return rss_known;
 }
 
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "lazystats") == 0) {
-        testLazyBucketStats();
-        fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
-        return failures ? 1 : 0;
+        const bool rss_known = testLazyBucketStats();
+        if (failures) {
+            fprintf(stderr, "compression: %d failures\n", failures);
+            return 1;
+        }
+        if (!rss_known) {
+            fprintf(stderr, "compression: SKIP: this host gives no /proc/self/statm, so whether the tables "
+                            "stay untouched was not measured (the checks that need no RSS passed)\n");
+            return 77;
+        }
+        fprintf(stderr, "compression: all tests passed\n");
+        return 0;
     }
     if (argc > 1 && strcmp(argv[1], "bucketstats") == 0) {
         testInteriorBucketStats();
