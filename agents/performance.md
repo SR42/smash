@@ -1122,3 +1122,49 @@ of the depth-keyed memo was the same effect in the other direction: the
 commit before it has `xxfree` and `xxmalloc` both 32 bytes in (8.6 ns).
 Not measured: other processors, and the alloc8 wrappers (`malloc`, `free`)
 in front of the entries, which are not pinned.
+
+## A read-only flag beside a written counter, and threadtest's two speeds (2026-12-09)
+
+With the placement policies compiled in (`-DSMASH_PLACEMENT_EXPERIMENTS`) and
+none switched on, `bench_alloc_speed --threads 4 --bench threadtest` lost a
+third of its throughput. The checks are three loads of `bool`s that are
+written once at init. `perf stat`: the same cycles, 1.80 against 1.17
+instructions per cycle, fewer cache misses. `nm -n` on the library showed why:
+
+```
+196050 b smash::Slab::slab_tick_
+196058 b smash::Slab::resident_empty_bytes_    <- written at every empty-span transition
+196060 b smash::Slab::age_hot_reuse_           <- read on every free that reaches the slab
+196061 b smash::Slab::age_order_
+196062 b smash::Slab::density_
+```
+
+The flags are now one `alignas(64)` struct (`g_placement`, `span.h`). Twelve
+runs each, interleaved, M ops/s, sorted:
+
+| Build | runs |
+|---|---|
+| commit before the policies | 64 65 65 65 66 66 66 87 88 90 90 92 |
+| default build | 65 65 65 65 65 69 87 87 89 89 89 90 |
+| default build, flags in the struct | 65 65 68 77 87 89 89 89 90 90 90 91 |
+| policies compiled in, flags as separate statics | 56 57 57 57 57 57 57 57 70 70 70 70 |
+| policies compiled in, flags in the struct | 64 64 77 78 84 86 86 87 87 88 88 88 |
+
+Two things to take from the table.
+
+**A static that is read on a hot path must not be placed by the linker.** A
+`static inline` flag lands wherever its neighbours in `.bss` are, and one of
+them may be an atomic that other threads write. Put read-mostly switches that
+hot paths test into an aligned struct of their own. (`Slab::resident_empty_bytes_`
+still shares its line with `VmRegion::numa_region_` and several function-local
+statics; none of those was measured.)
+
+**threadtest at 4 threads has two speeds, about 65 and about 89 M ops/s, for
+one and the same library**, chosen per process. The commit before this work
+shows it too, so it is not the policies. A median over 5 or 7 runs lands on
+either side: the same library read 66, 87 and 88 in three sessions on one
+evening, and a "10 % regression" and a "27 % regression" were both this.
+Compare the runs themselves, twelve or more per build, never the medians.
+What picks the speed was not established (the four threads share one call
+site and so one slab per class either way; thread and memory placement on
+the four NUMA nodes of the dev box is the first thing to look at).

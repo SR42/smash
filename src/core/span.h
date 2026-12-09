@@ -49,6 +49,26 @@ inline constexpr SpanDivMagic kSpanDivMagic = [] {
     return t;
 }();
 
+// The placement switches (SMASH_AGE_ORDER, Slab::initAgeOrder), written once
+// at heap init and read on free and refill paths from then on. On a cache
+// line of their own: as separate statics the linker put them beside
+// Slab::resident_empty_bytes_, which every empty-span transition writes, and
+// four threads churning spans lost 36 % (threadtest 88 -> 57 M ops/s) to
+// reading three bools that never change.
+struct alignas(64) PlacementConfig {
+    bool age_order = false;      // 1, 2
+    bool age_hot_reuse = false;  // 2
+    bool tap = false;            // 3
+    bool density = false;        // 4
+    int tap_sparse_pct = 25;     // SMASH_AGE_SPARSE_PCT
+    // 4: live bytes per page at and above which a page of an aged span
+    // counts as dense; 0 = off.
+    uint32_t dense_bytes = 0;
+};
+inline PlacementConfig g_placement;
+static_assert(sizeof(PlacementConfig) == 64 && alignof(PlacementConfig) == 64,
+              "the placement switches share their cache line with nothing");
+
 struct Span {
     void* base;                 // start of data pages
     uint64_t* bitmap;           // 1 = free, 0 = allocated; from BootstrapAlloc
@@ -364,10 +384,6 @@ struct Span {
         return SlotPageClass::WARM;
     }
 
-    // SMASH_AGE_ORDER=4 (density): live bytes per page at and above which a
-    // page of an aged span counts as dense; 0 = off. Set once by
-    // Slab::initAgeOrder().
-    static inline uint32_t dense_bytes_ = 0;
 
     // Live bytes of the page at span byte offset `page_off` (page-aligned).
     size_t pageLiveBytes(size_t page_off) const {
@@ -384,13 +400,13 @@ struct Span {
         return live;
     }
     // Density rule: a slot of an aged span is reusable only on a page below
-    // dense_bytes_ live. `cache_page`/`cache_dense` remember the last page.
+    // g_placement.dense_bytes live. `cache_page`/`cache_dense` remember the last page.
     bool slotOnDensePage(size_t off, size_t* cache_page, bool* cache_dense) const {
-        if (!dense_bytes_ || !aged) return false;
+        if (!g_placement.dense_bytes || !aged) return false;
         const size_t pg = off / kPageSize;
         if (pg != *cache_page) {
             *cache_page = pg;
-            *cache_dense = pageLiveBytes(pg * kPageSize) >= dense_bytes_;
+            *cache_dense = pageLiveBytes(pg * kPageSize) >= g_placement.dense_bytes;
         }
         return *cache_dense;
     }

@@ -2718,7 +2718,7 @@ private:
                         sp->aged) {
                         const size_t po = reinterpret_cast<uintptr_t>(pa) -
                                           reinterpret_cast<uintptr_t>(sp->base);
-                        keep = sp->pageLiveBytes(po) >= Span::dense_bytes_;
+                        keep = sp->pageLiveBytes(po) >= g_placement.dense_bytes;
                     }
                 }
             }

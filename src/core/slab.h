@@ -781,7 +781,7 @@ public:
             Span::AllocFallback fb;
             void* ptr = span->allocateWarm(&fb);
             if (!ptr && fb.any() && tapEnabled() &&
-                span->fallbackPageLivePct(fb) >= tap_sparse_pct_) {
+                span->fallbackPageLivePct(fb) >= g_placement.tap_sparse_pct) {
                 // TAP: never fill a hole on a cold page that is not sparse;
                 // use an empty or a new span (no scan of the partial list on
                 // this rare path).
@@ -930,7 +930,7 @@ public:
                 Span::AllocFallback fb;
                 void* ptr = span->allocateWarm(&fb);
                 if (!ptr && fb.any() && tapEnabled() &&
-                    span->fallbackPageLivePct(fb) >= tap_sparse_pct_) {
+                    span->fallbackPageLivePct(fb) >= g_placement.tap_sparse_pct) {
                     // TAP: don't fill a hole on a cold page that is not
                     // sparse. Rotate this span back and try others, then an
                     // empty span, then a new one (the outer loop reads
@@ -1024,41 +1024,37 @@ public:
     //    no reusable slot is parked on aged_ until a free makes one of its
     //    pages sparse.
     //
-    // Plain flags, set once by initAgeOrder() at heap init, before any slab
+    // Plain flags in g_placement (span.h: one cache line of their own), set
+    // once by initAgeOrder() at heap init, before any slab
     // is used.
 #ifdef SMASH_PLACEMENT_EXPERIMENTS
     static constexpr bool kPlacementExperiments = true;
 #else
     static constexpr bool kPlacementExperiments = false;
 #endif
-    static inline bool age_order_ = false;
-    static inline bool age_hot_reuse_ = false;
-    static inline bool tap_ = false;
-    static inline int tap_sparse_pct_ = 25;
-    static inline bool density_ = false;
     static constexpr int kTapScan = 4;
     static void initAgeOrder() {
         const char* v = std::getenv("SMASH_AGE_ORDER");
-        age_order_ = v && (v[0] == '1' || v[0] == '2');
-        age_hot_reuse_ = v && v[0] == '2';
-        tap_ = v && v[0] == '3';
-        if (const char* p = std::getenv("SMASH_AGE_SPARSE_PCT")) tap_sparse_pct_ = std::atoi(p);
-        density_ = v && v[0] == '4';
+        g_placement.age_order = v && (v[0] == '1' || v[0] == '2');
+        g_placement.age_hot_reuse = v && v[0] == '2';
+        g_placement.tap = v && v[0] == '3';
+        if (const char* p = std::getenv("SMASH_AGE_SPARSE_PCT")) g_placement.tap_sparse_pct = std::atoi(p);
+        g_placement.density = v && v[0] == '4';
         int pct = 50;
         if (const char* p = std::getenv("SMASH_AGE_DENSE_PCT")) pct = std::atoi(p);
         if (pct < 1) pct = 1;
         if (pct > 100) pct = 100;
-        Span::dense_bytes_ = (kPlacementExperiments && density_)
+        g_placement.dense_bytes = (kPlacementExperiments && g_placement.density)
             ? static_cast<uint32_t>(kPageSize * static_cast<size_t>(pct) / 100) : 0;
     }
-    static bool ageOrderEnabled() { return kPlacementExperiments && age_order_; }
-    static bool tapEnabled() { return kPlacementExperiments && tap_; }
-    static bool densityEnabled() { return kPlacementExperiments && density_; }
+    static bool ageOrderEnabled() { return kPlacementExperiments && g_placement.age_order; }
+    static bool tapEnabled() { return kPlacementExperiments && g_placement.tap; }
+    static bool densityEnabled() { return kPlacementExperiments && g_placement.density; }
     // Any policy that routes frees by the span or the page (SmashHeap::free).
     static bool placementEnabled() { return ageOrderEnabled() || tapEnabled() || densityEnabled(); }
     // 2: true if a free of `ptr` (in an aged span) should go the usual way.
     static bool hotHoleReuse(const Span* span, const void* ptr) {
-        if (!kPlacementExperiments || !age_hot_reuse_) return false;
+        if (!kPlacementExperiments || !g_placement.age_hot_reuse) return false;
         const size_t off = static_cast<size_t>(
             static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
         return span->classifySlotPage(off, getCoolingCloseTicks()) == Span::SlotPageClass::WARM;
@@ -1076,7 +1072,7 @@ public:
             static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
         const size_t live = span->pageLiveBytes(off / kPageSize * kPageSize);
         const size_t obj = span->object_size < kPageSize ? span->object_size : kPageSize;
-        return live >= obj && live - obj >= Span::dense_bytes_;
+        return live >= obj && live - obj >= g_placement.dense_bytes;
     }
     // 4: list upkeep; caller holds lock_. span->parked means "on aged_":
     // aged, not full, no reusable slot.
@@ -1095,7 +1091,7 @@ public:
             return;
         }
         const bool sparse = !span->aged ||
-            span->pageLiveBytes(off / kPageSize * kPageSize) < Span::dense_bytes_;
+            span->pageLiveBytes(off / kPageSize * kPageSize) < g_placement.dense_bytes;
         if (was_full) {
             full_.remove(span);
             if (sparse) partial_.pushFront(span);
