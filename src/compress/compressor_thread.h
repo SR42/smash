@@ -17,6 +17,7 @@
 #include "compression_roi.h"
 #include "worker_scaling.h"
 #include "safety.h"               // kill switch, watchdog, refault budget
+#include "../util/cgroup_monitor.h"  // SMASH_CGROUP: a container's memory limit
 #include "yt_stream.h"
 #include "../vm/vm_region.h"
 #include "../vm/page_state.h"
@@ -1582,6 +1583,7 @@ class CompressorThread {
         uint8_t next = 0;
     };
 
+    static constexpr size_t kResChunk = 64;
     struct CompressWorker {
         SpanCache span_cache;
         void* lz4_state = nullptr;
@@ -1659,6 +1661,12 @@ class CompressorThread {
         static constexpr size_t kPendingNodeCap = 512;
         size_t pending_node_pages[kPendingNodeCap];
         size_t pending_node_count = 0;
+
+        // SMASH_CGROUP: which pages of one kResChunk-page window of the
+        // arena are in memory (pageResident), as of tick res_tick.
+        size_t res_base = 0;
+        uint32_t res_tick = 0;
+        unsigned char res_vec[kResChunk] = {};
 
         // Pages routed to another node's queue, staged per node and handed
         // over kCompressBatch at a time as one aligned reservation
@@ -3178,6 +3186,8 @@ private:
         uint32_t floor = coldFloor();
         bool backoff_enabled = cfg.recompress_backoff;
         uint64_t n_at_floor = 0, n_escalated = 0, n_eligible = 0, n_hint_skip = 0, n_routed = 0;
+        const bool cg_skip = cg_skip_nonresident_.load(std::memory_order_relaxed);
+        uint64_t n_cg_skipped = 0;
 #ifdef __linux__
         // Escalations are batched (escalateBatch) unless the idle-bit path is
         // in use (root: no mprotect to batch).
@@ -3365,6 +3375,15 @@ private:
             } else if (cold_count_[i] > profile_floor && cold_count_[i] >= eff_floor &&
                        (!read_check || readCheckPassed(i) ||
                         (st == PageState::ACTIVE_MONITORING && !read_armed_[i]))) {
+                // SMASH_CGROUP, near the container's limit: the kernel has
+                // swapped this page out already. The snapshot would bring it
+                // back in, charged to the cgroup and at the cost of another
+                // page's eviction, for a blob about the size of the copy
+                // zswap holds. It is left to the kernel; its count stands.
+                if (cg_skip && !pageResident(i, worker)) {
+                    ++n_cg_skipped;
+                    return;
+                }
                 // Page is eligible for compression — count it
                 pages_eligible.fetch_add(1, std::memory_order_relaxed);
                 ++n_eligible;
@@ -3419,6 +3438,7 @@ private:
         pcAdd(pc_.p2_eligible, n_eligible);
         pcAdd(pc_.p2_hint_skip, n_hint_skip);
         pcAdd(pc_.p2_routed, n_routed);
+        if (n_cg_skipped) cg_skipped_nonresident_.fetch_add(n_cg_skipped, std::memory_order_relaxed);
     }
 
     // Which worker should compress page `i`? True means this one must not:
@@ -9375,6 +9395,7 @@ private:
         // clock, no phase), and a wake ahead of the interval does only this.
         if (killSwitchTick()) [[unlikely]] return;
         ++tick_counter_;
+        if (cg_active_) [[unlikely]] cgroupTick();
         {
             const auto now = std::chrono::steady_clock::now();
             uint64_t ms = kCompressIntervalMs;
@@ -10646,6 +10667,7 @@ public:
         // Kill switch, watchdog, refault budget (safety.h). A fork child
         // comes through here again and keeps the state it inherited.
         readSafetyConfig();
+        cgroupInit();
         if (cfg_start_disabled_ && !ks_disabled_.load(std::memory_order_relaxed)) {
             setSafetyReason(safety::kReasonStartup, nullptr);
             ks_disabled_.store(true, std::memory_order_release);
@@ -11071,6 +11093,19 @@ public:
                 (unsigned long long)self->h_last_p99_.load(std::memory_order_relaxed),
                 (unsigned long long)self->faultsServed(),
                 (unsigned long long)self->pc_.f_decomp_fail.load(std::memory_order_relaxed));
+            if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
+        }
+        // SMASH_CGROUP, when a limit was found: the level (0 none, 1
+        // elevated, 2 critical), the headroom, and what the policy did.
+        if (self->cg_level_pub_.load(std::memory_order_relaxed) >= 0 && n > 0 &&
+            static_cast<size_t>(n) < sizeof(buf)) {
+            const CgroupInfo c = self->cgroupInfo();
+            n += smash::safe_snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
+                "[smash cgroup] level=%d headroom_mb=%lld pressure_ticks=%llu skipped=%llu"
+                " warm_pages=%llu readback_pages=%llu\n",
+                c.level, (long long)(c.headroom >> 20), (unsigned long long)c.pressure_ticks,
+                (unsigned long long)c.skipped, (unsigned long long)c.warm_pages,
+                (unsigned long long)c.readback_pages);
             if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
         }
         // Cast to void to silence -Wunused-result on glibc (write is
@@ -11983,6 +12018,152 @@ private:
     bool cfg_fault_timing_ = false;   // keep h_lat_ (SMASH_WATCHDOG_P99_US)
     bool cfg_health_on_ = false;      // a watchdog limit or the budget is set
     bool cfg_slo_on_ = false;         // SMASH_MAX_FAULT_RATE
+    // ── SMASH_CGROUP: a container's memory limit (from upstream #121) ───────
+    // cgroupInit() finds the process's cgroup v2 chain and whether a level
+    // of it has a limit; if none has, nothing below ever runs. cgroupTick()
+    // samples the chain once a tick (util/cgroup_monitor.h: raw system
+    // calls, stack buffers), decides (cgroup::decide) and acts: Phase 2
+    // leaves pages the kernel has swapped out alone (cg_skip_nonresident_),
+    // and the blob stores' resident pages are kept young, with swapped-out
+    // ones asked back while there is room (CompressStore::keepWarm).
+    // Upstream's two opt-ins that it measured as worse (a lower cold floor
+    // under pressure, blobs to the spill store at the critical level) are
+    // not here. Not run while the kill switch is off: there are no blobs to
+    // keep, and nothing is compressed.
+    cgroup::Monitor cg_mon_;
+    bool cg_active_ = false;
+    cgroup::Sample cg_last_{};
+    cgroup::Pressure cg_level_ = cgroup::Pressure::kNone;
+    uint32_t cg_hold_ = 0;
+    cgroup::PolicyParams cg_params_{};       // SMASH_CGROUP_HEADROOM_PCT, _PSI_PCT
+    std::atomic<bool> cg_skip_nonresident_{false};
+    std::atomic<int> cg_level_pub_{-1};      // for the stats line and the test hook; -1 = off
+    std::atomic<int64_t> cg_headroom_pub_{0};
+    std::atomic<uint64_t> cg_skipped_nonresident_{0};
+    std::atomic<uint64_t> cg_pressure_ticks_{0};
+    std::atomic<uint64_t> cg_warm_pages_{0};
+    std::atomic<uint64_t> cg_swapin_pages_{0};
+    int cfg_cgroup_ = -1;                    // SMASH_CGROUP: -1 on when capped, 0 off, 1 on and say so
+    const char* cfg_cgroup_root_ = nullptr;  // SMASH_CGROUP_ROOT: the cgroup's directory (tests)
+    bool cfg_cgroup_skip_swapped_ = true;    // SMASH_CGROUP_SKIP_SWAPPED=0
+    bool cfg_cgroup_warm_ = true;            // SMASH_CGROUP_WARM=0
+    bool cfg_cgroup_swapin_ = true;          // SMASH_CGROUP_SWAPIN=0
+
+    void cgroupInit() {
+        const char* v = std::getenv("SMASH_CGROUP");
+        cfg_cgroup_ = !v || !*v ? -1 : (v[0] == '0' ? 0 : 1);
+        cfg_cgroup_root_ = std::getenv("SMASH_CGROUP_ROOT");
+        v = std::getenv("SMASH_CGROUP_SKIP_SWAPPED");
+        cfg_cgroup_skip_swapped_ = !(v && v[0] == '0');
+        v = std::getenv("SMASH_CGROUP_WARM");
+        cfg_cgroup_warm_ = !(v && v[0] == '0');
+        v = std::getenv("SMASH_CGROUP_SWAPIN");
+        cfg_cgroup_swapin_ = !(v && v[0] == '0');
+        v = std::getenv("SMASH_CGROUP_HEADROOM_PCT");
+        if (v && std::atoi(v) > 0 && std::atoi(v) < 100) {
+            cg_params_.elevated_pct = static_cast<uint32_t>(std::atoi(v));
+            cg_params_.critical_pct = cg_params_.elevated_pct * 3 / 10;
+        }
+        v = std::getenv("SMASH_CGROUP_PSI_PCT");
+        if (v && std::atoi(v) > 0) cg_params_.psi_critical_x100 = static_cast<uint32_t>(std::atoi(v)) * 100;
+
+        cg_active_ = cfg_cgroup_ != 0 && cg_mon_.init(cfg_cgroup_root_);
+        cg_level_ = cgroup::Pressure::kNone;
+        cg_hold_ = 0;
+        cg_skip_nonresident_.store(false, std::memory_order_relaxed);
+        cg_level_pub_.store(cg_active_ ? 0 : -1, std::memory_order_relaxed);
+        if (cfg_cgroup_ == 1) {
+            const cgroup::Sample s = cg_active_ ? cg_mon_.sample() : cgroup::Sample{};
+            char b[cgroup::kPathMax + 160];
+            const int n = smash::safe_snprintf(b, sizeof(b),
+                "[smash] cgroup: %s dir=%s limit=%lld current=%lld depth=%d\n",
+                cg_active_ ? "memory limit found, policy on" : "no memory limit found, policy off",
+                cg_mon_.leafDir(), (long long)s.limit, (long long)s.current, s.binding_depth);
+            if (n > 0) (void)!write(2, b, static_cast<size_t>(n) < sizeof(b) ? static_cast<size_t>(n) : sizeof(b) - 1);
+        }
+    }
+
+    // Coordinator, at the top of a tick, before any phase.
+    void cgroupTick() {
+        cg_last_ = cg_mon_.sample();
+        cgroup::Decision d = cgroup::decide(cg_last_, cg_params_, cg_level_, &cg_hold_, coldFloor(), 1);
+        cg_level_ = d.level;
+        cg_level_pub_.store(static_cast<int>(d.level), std::memory_order_relaxed);
+        cg_headroom_pub_.store(cg_last_.headroom, std::memory_order_relaxed);
+        cg_skip_nonresident_.store(d.skip_nonresident && cfg_cgroup_skip_swapped_, std::memory_order_relaxed);
+        if (d.level != cgroup::Pressure::kNone) cg_pressure_ticks_.fetch_add(1, std::memory_order_relaxed);
+        if (!d.keep_warm || !cfg_cgroup_warm_) return;
+        // Room above half the warm threshold may be spent on reading back
+        // store pages the kernel swapped out earlier: half of it, so that
+        // the reading cannot itself put the cgroup under pressure.
+        size_t budget = 0;
+        if (cfg_cgroup_swapin_ && d.level == cgroup::Pressure::kNone) {
+            const int64_t warm_at = cg_last_.limit / 100 * static_cast<int64_t>(cg_params_.warm_pct);
+            const int64_t spare = cg_last_.headroom - warm_at / 2;
+            if (spare > 0) budget = static_cast<size_t>(spare / 2) / kPageSize;
+        }
+        size_t warm = 0, asked = 0;
+        auto one = [&](CompressStore* st) {
+            if (!st) return;
+            size_t a = 0;
+            warm += st->keepWarm(budget > asked ? budget - asked : 0, &a);
+            asked += a;
+        };
+        one(store_);
+#if defined(__linux__)
+        for (uint32_t n = 0; n < vm::kMaxNumaNodes; ++n)
+            if (NodeGroup* g = __atomic_load_n(&node_groups_[n], __ATOMIC_ACQUIRE)) one(g->store);
+#endif
+        cg_warm_pages_.fetch_add(warm, std::memory_order_relaxed);
+        cg_swapin_pages_.fetch_add(asked, std::memory_order_relaxed);
+    }
+
+    // Is page i in memory? mincore over a kResChunk-page window of the
+    // arena, kept per worker for the tick: one call per window. A page
+    // outside the arena is asked for alone. A mincore that fails says
+    // "resident": only a page the kernel has said is out is skipped.
+    bool pageResident([[maybe_unused]] size_t i, [[maybe_unused]] CompressWorker& worker) {
+#if defined(__linux__)
+        const size_t contig = vm_->contigPages();
+        if (i >= contig) {
+            unsigned char v = 1;
+            void* a = vm_->pageAddress(i);
+            if (!a || mincore(a, kPageSize, &v) != 0) return true;
+            return (v & 1) != 0;
+        }
+        const size_t base = i - (i % kResChunk);
+        if (worker.res_tick != tick_counter_ || worker.res_base != base) {
+            const size_t n = contig - base < kResChunk ? contig - base : kResChunk;
+            if (mincore(vm_->pageAddress(base), n * kPageSize, worker.res_vec) != 0)
+                std::memset(worker.res_vec, 1, sizeof(worker.res_vec));
+            worker.res_base = base;
+            worker.res_tick = tick_counter_;
+        }
+        return (worker.res_vec[i - base] & 1) != 0;
+#else
+        return true;
+#endif
+    }
+
+public:
+    // Test hook (smash_cgroup_info) and the stats line.
+    struct CgroupInfo {
+        int level = -1;                 // -1 policy off, else cgroup::Pressure
+        int64_t headroom = 0;           // bytes, as of the last tick
+        uint64_t pressure_ticks = 0, skipped = 0, warm_pages = 0, readback_pages = 0;
+    };
+    CgroupInfo cgroupInfo() const {
+        CgroupInfo c;
+        c.level = cg_level_pub_.load(std::memory_order_relaxed);
+        c.headroom = cg_headroom_pub_.load(std::memory_order_relaxed);
+        c.pressure_ticks = cg_pressure_ticks_.load(std::memory_order_relaxed);
+        c.skipped = cg_skipped_nonresident_.load(std::memory_order_relaxed);
+        c.warm_pages = cg_warm_pages_.load(std::memory_order_relaxed);
+        c.readback_pages = cg_swapin_pages_.load(std::memory_order_relaxed);
+        return c;
+    }
+private:
+
     int cfg_disable_signal_ = 0;      // SMASH_DISABLE_SIGNAL
     int cfg_enable_signal_ = 0;       // SMASH_ENABLE_SIGNAL
     bool cfg_start_disabled_ = false; // SMASH_START_DISABLED

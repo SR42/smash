@@ -753,6 +753,51 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# SMASH_CGROUP: a container's memory limit (from upstream #121). The unit
+# test: the parsers, the decision, and the monitor on a fake pod/container
+# tree.
+smash_add_test(test_cgroup_monitor cgroup_monitor_test.cpp)
+
+# The policy in a process, against a fake cgroup directory with 1 % headroom
+# (SMASH_CGROUP_ROOT; one directory per test, written afresh by its fixture:
+# the nonresident test rewrites memory.current). test_cgroup_nonresident:
+# what the policy does with heap and store pages that are not in memory.
+# test_cgroup_off: SMASH_CGROUP=0 beside the same directory.
+add_executable(cgroup_policy_test cgroup_policy_test.cpp)
+set_target_properties(cgroup_policy_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(cgroup_policy_test PRIVATE ${CMAKE_DL_LIBS})
+function(add_cgroup_policy_test test_name large_only cgroup)
+  set(_dir ${CMAKE_CURRENT_BINARY_DIR}/fake_cgroup_${test_name})
+  add_test(NAME ${test_name}_setup
+    COMMAND ${CMAKE_COMMAND} -DDIR=${_dir} -P ${CMAKE_CURRENT_SOURCE_DIR}/make_fake_cgroup.cmake)
+  set_tests_properties(${test_name}_setup PROPERTIES FIXTURES_SETUP ${test_name}_dir)
+  if(APPLE)
+    set(_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_preload "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${test_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_preload}
+      "SMASH_LARGE_ONLY=${large_only}" "SMASH_CGROUP=${cgroup}" "SMASH_CGROUP_ROOT=${_dir}"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=2" "SMASH_STATS_SIGNAL=1"
+      $<TARGET_FILE:cgroup_policy_test> ${ARGN})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+  # (Its fixture is required at the end of this file, after the line that
+  # gives every test the libsmash fixture and would replace this one.)
+  set_property(GLOBAL APPEND PROPERTY SMASH_CGROUP_POLICY_TESTS ${test_name})
+endfunction()
+add_cgroup_policy_test(test_cgroup_policy_full 0 1)
+add_cgroup_policy_test(test_cgroup_policy_large_only 1 1)
+add_cgroup_policy_test(test_cgroup_off 1 0 off)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_cgroup_policy_test(test_cgroup_nonresident 1 1 nonresident)
+  # A block that was skipped is compressed once it is written: 64 KiB, the
+  # arena's only block, in one window of the residency check.
+  add_cgroup_policy_test(test_cgroup_window 1 1 window)
+  set_property(TEST test_cgroup_window APPEND PROPERTY
+    ENVIRONMENT "SMASH_LARGE_ALLOC_VM_THRESHOLD=65536")
+endif()
+
 # smash_hint_cold / smash_hint_hot / smash_get_stats, both modes (from
 # upstream #124). A 30 s cold timeout: only a hint makes a page compress
 # within the test. The header is C: public_api_c_check.c has to compile.
@@ -3024,3 +3069,7 @@ set_tests_properties(${_smash_all_tests} PROPERTIES SKIP_RETURN_CODE 77)
 list(REMOVE_ITEM _smash_all_tests test_libsmash_loads)
 set_tests_properties(test_libsmash_loads PROPERTIES FIXTURES_SETUP libsmash)
 set_tests_properties(${_smash_all_tests} PROPERTIES FIXTURES_REQUIRED libsmash)
+get_property(_cg_tests GLOBAL PROPERTY SMASH_CGROUP_POLICY_TESTS)
+foreach(_t ${_cg_tests})
+  set_property(TEST ${_t} APPEND PROPERTY FIXTURES_REQUIRED ${_t}_dir)
+endforeach()

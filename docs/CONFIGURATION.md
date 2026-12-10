@@ -97,6 +97,20 @@ See [agents/safety.md](../agents/safety.md) for the mechanism and what it guaran
 
 C API (`include/smash/smash.h`): `smash_disable()`, `smash_enable()`, `smash_safety_status()`.
 
+## Containers (cgroup v2 memory limits)
+
+At start smash looks for a memory limit on the process's cgroup and its ancestors. With none, nothing here applies.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SMASH_CGROUP=0\|1` | unset | Unset: the policy is on when a limit is found. `0`: off. `1`: on, and one line on stderr says what was found. |
+| `SMASH_CGROUP_HEADROOM_PCT=N` | 10 | Headroom, in percent of the limit, under which pages the kernel has swapped out are no longer compressed. The critical level is 3/10 of it. |
+| `SMASH_CGROUP_PSI_PCT=N` | 10 | The cgroup's PSI memory `some avg10`, in percent, that counts as critical whatever the headroom. |
+| `SMASH_CGROUP_WARM=0` | on | Do not keep the compressed data's pages young (under 25 % headroom smash reads one byte of each such page that is in memory, once a second, so that reclaim takes other pages). |
+| `SMASH_CGROUP_SWAPIN=0` | on | Do not ask swapped-out pages of compressed data back (`MADV_WILLNEED`) while there is room. |
+| `SMASH_CGROUP_SKIP_SWAPPED=0` | on | Compress pages the kernel has swapped out like any other. |
+| `SMASH_CGROUP_ROOT=dir` | unset | Take `dir` as the process's cgroup directory (tests). |
+
 ## Diagnostics
 
 | Variable | Default | Effect |

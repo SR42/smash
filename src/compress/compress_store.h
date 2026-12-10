@@ -523,6 +523,73 @@ public:
         return total;
     }
     size_t trimmedPages() const { return trimmed_total_.load(std::memory_order_relaxed); }
+
+    // Keep the store's resident pages young in the kernel's LRU (SMASH_CGROUP,
+    // near a container's memory limit; from upstream #121): one byte of every
+    // resident page that holds a live blob is read, so its accessed bit is
+    // set and reclaim takes other pages first. A blob page is the worst page
+    // to evict: zswap cannot compress it again and it goes to the swap
+    // device, and it holds the data of several heap pages, each of which then
+    // costs a disk read and a decompression to reach. A hint only: unlike
+    // mlock, the kernel can still take the page.
+    //
+    // A page that is not resident (mincore) is never read, so this swaps
+    // nothing in. swapin_budget > 0: such pages, where they hold live blobs,
+    // are asked back instead (MADV_WILLNEED, which only starts the read), up
+    // to that many; the caller takes the budget from the cgroup's spare
+    // room. *swapin_issued: how many were asked for. Returns the pages read.
+    //
+    // No lock: the chain is walked as trim() and usage() walk it, a region's
+    // mapping is never returned, and a page_live count read late costs one
+    // read of a page that has just been trimmed (the kernel's zero page).
+    size_t keepWarm(size_t swapin_budget = 0, size_t* swapin_issued = nullptr) {
+        if (swapin_issued) *swapin_issued = 0;
+        size_t touched = 0;
+#if defined(__linux__) || defined(__APPLE__)
+        const size_t sh = pageShift();
+        const size_t ps = size_t{1} << sh;
+        // From the page the data starts on: it holds the end of the header
+        // too, and the first blobs (trim() starts one page later, since that
+        // page is never returned).
+        const size_t first = kDataStart >> sh;
+        for (Shard& shard : shards_) {
+            for (Region* r = __atomic_load_n(&shard.current, __ATOMIC_ACQUIRE); r; r = r->next) {
+                if (r->live_bytes.load(std::memory_order_relaxed) == 0) continue;
+                const size_t npages = (r->offset.load(std::memory_order_relaxed) + ps - 1) >> sh;
+                if (npages <= first || npages > kMaxRegionPages) continue;
+                unsigned char vec[kMaxRegionPages];
+#if defined(__APPLE__)
+                char* mvec = reinterpret_cast<char*>(vec);
+#else
+                unsigned char* mvec = vec;
+#endif
+                if (mincore(r->base + (first << sh), (npages - first) << sh, mvec) != 0) continue;
+                for (size_t p = first; p < npages; ++p) {
+                    if (r->page_live[p].load(std::memory_order_relaxed) == 0) continue;
+                    if (vec[p - first] & 1) {
+                        (void)*reinterpret_cast<volatile const char*>(r->base + (p << sh));
+                        ++touched;
+                        continue;
+                    }
+                    if (swapin_budget == 0) continue;
+                    size_t q = p;
+                    while (q < npages && q - p < swapin_budget && !(vec[q - first] & 1) &&
+                           r->page_live[q].load(std::memory_order_relaxed) != 0)
+                        ++q;
+#if defined(__linux__)
+                    (void)madvise(r->base + (p << sh), (q - p) << sh, MADV_WILLNEED);
+#endif
+                    swapin_budget -= q - p;
+                    if (swapin_issued) *swapin_issued += q - p;
+                    p = q - 1;
+                }
+            }
+        }
+#else
+        (void)swapin_budget;
+#endif
+        return touched;
+    }
 };
 
 } // namespace smash

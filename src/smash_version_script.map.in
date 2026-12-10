@@ -102,6 +102,7 @@
     smash_numa_route_info;
     smash_tick_budget_info;
     smash_shadow_cap_info;
+    smash_cgroup_info;
     smash_slab_table_info;
     smash_vma_budget_info;
     # Hints for applications that move their own objects (upstream #100).

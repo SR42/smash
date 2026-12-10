@@ -113,7 +113,7 @@ The defaults are the tuned configuration. Each one targets a way a compressing a
 
 Linux's zswap also compresses memory, but only *reactively*: it compresses pages the kernel has decided to evict, which happens under memory pressure. On a server with spare RAM, zswap does nothing, and idle heap data stays resident. smash compresses idle data *proactively*, with no pressure, no swap device and no system configuration.
 
-Under a tight cgroup memory limit the picture is mixed. smash's compressed data lives in the process and counts against the cgroup, so the kernel can swap it out, and reaching it then costs two faults. Earlier measurements had smash ahead on memcached and zswap ahead on SQLite and Redis inside a tight cap. Those numbers predate the current defaults and are being re-measured; see [docs/ZSWAP.md](docs/ZSWAP.md).
+Under a tight cgroup memory limit the picture is mixed. smash's compressed data lives in the process and counts against the cgroup. zswap cannot compress it again, so when the kernel reclaims it, it goes to the swap device, and reaching it then costs a disk read and a decompression. In a container smash finds the cgroup's limit and, as memory runs short, keeps its compressed data out of reclaim's way and stops compressing pages the kernel has already swapped out (`SMASH_CGROUP`, on by itself when there is a limit; [agents/containers.md](agents/containers.md) has the measurements, which are upstream's and have not been repeated on this branch). Earlier measurements had smash ahead on memcached and zswap ahead on SQLite and Redis inside a tight cap. Those numbers predate the current defaults and are being re-measured; see [docs/ZSWAP.md](docs/ZSWAP.md).
 
 ## Deploying safely, and backing out
 
@@ -165,6 +165,7 @@ Everything below is optional; the defaults are what the results above use.
 | `SMASH_METRICS_FILE=path` (`--metrics`) | Keep a Prometheus-format metrics file up to date (every 10 s), for node_exporter's textfile collector. No network port is opened. |
 | `SMASH_DISABLE_SIGNAL=SIG` / `SMASH_CONTROL_FILE=path` | Kill switch: a signal or a file (`disable` / `enable`) that turns compression off and restores every page, or back on. See "Deploying safely" above. |
 | `SMASH_WATCHDOG_FAULT_RATE=N` / `SMASH_MAX_FAULT_RATE=N` | Switch compression off when smash's faults exceed N/s, or wait longer before compressing so that they stay under N/s. |
+| `SMASH_CGROUP=0` | Switch off what smash does differently under a container's memory limit (cgroup v2). `SMASH_CGROUP=1` prints what limit it found. |
 | `SMASH_AGE_ORDER=3` | Temperature-aware placement (see above). Off unless set. |
 | `SMASH_CODEC=lz4` | Compress with LZ4 instead of zstd level 1 (faster, lower ratio). |
 

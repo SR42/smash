@@ -1843,6 +1843,27 @@ int smash_shadow_cap_info(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max,
     return ok ? 0 : -1;
 }
 
+// Diagnostic / test hook (not public API): SMASH_CGROUP's state. *level is -1
+// when the policy is off (no memory limit on the cgroup chain, or
+// SMASH_CGROUP=0), else 0 none, 1 elevated, 2 critical; counters[0..3] are the
+// ticks under pressure, heap pages left alone because they were swapped out,
+// store pages kept warm and store pages asked back from swap.
+extern "C" __attribute__((visibility("default")))
+int smash_cgroup_info(int* level, long long* headroom_bytes, uint64_t counters[4]) {
+    smash::CompressorThread::CgroupInfo c;
+    auto* heap = SmashRedirect::getHeap();
+    const bool ok = heap && heap->cgroupInfo(&c);
+    if (level) *level = ok ? c.level : -1;
+    if (headroom_bytes) *headroom_bytes = c.headroom;
+    if (counters) {
+        counters[0] = c.pressure_ticks;
+        counters[1] = c.skipped;
+        counters[2] = c.warm_pages;
+        counters[3] = c.readback_pages;
+    }
+    return ok ? 0 : -1;
+}
+
 // Diagnostic / test hook (not public API): where the slab table is, its size,
 // and how much of it belongs to the arenas this process uses
 // (tests/slab_table_test.cpp).

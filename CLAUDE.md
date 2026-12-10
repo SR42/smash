@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 367 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 378 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -73,6 +73,7 @@ Read the relevant file before working in that area; none of it is loaded automat
 | [agents/benchmarks.md](agents/benchmarks.md) | Benchmark procedures, paper experiments, `verify_paper_claims.py` |
 | [agents/estimator.md](agents/estimator.md) | `SMASH_MODE=observe` (the dry run: stages, trackers, what is not modelled) and `smash-estimate`; both against real runs |
 | [agents/safety.md](agents/safety.md) | Kill switch, watchdog, refault budget: what off-and-inert means, how the drain works, differences from upstream, what is not covered |
+| [agents/containers.md](agents/containers.md) | `SMASH_CGROUP`: what goes wrong under a cgroup v2 memory limit, what the policy does, upstream's measurements, what is not verified here |
 | [agents/external-tracking.md](agents/external-tracking.md), [agents/macos-arm64e.md](agents/macos-arm64e.md), [agents/releases.md](agents/releases.md), [agents/neuron-cc-investigation.md](agents/neuron-cc-investigation.md) | As named |
 
 ## Project Structure
@@ -167,6 +168,16 @@ From upstream #120 (interface and `safety.h`); the code in the compressor and th
 - **The drain never waits for a page lock** (`drainLock`); what it could not take it comes back for, 10 ms later. **A restore by the drain is not an access**: no fault count, no back-off, no migration window. It resets every live page's idle count, read-check arm and placement tag, which is why the switch goes on again only from the inert state (`test_kill_switch_*`).
 - **Watchdog** (`SMASH_WATCHDOG_FAULT_RATE`, `_P99_US`, `_DECOMP_FAIL`; all off by default) reads the counters the stats line keeps (`pc_.f_compressed`, `FaultTimer`), never a second count. Every restore's decompression goes through `noteDecompressed`; a new restore path must too.
 - **Refault budget** (`SMASH_MAX_FAULT_RATE=N`): multiplies the cold floor, at most 254 ticks. **It decides once per page cycle (the floor plus 4 ticks) on the average rate.** Upstream's decides each tick, raises the floor on a burst and lowers it on the quiet ticks before the next, and so holds 342 faults/s whether the budget is 50, 200 or 800, which is the storm's rate with no budget; this branch's holds 46 at 50 and 118–182 at 200 (`test_slo_controller`, `test_safety`).
+
+## Containers: cgroup v2 memory limits (`SMASH_CGROUP`)
+
+From upstream #121 (monitor, policy, measurements); the compressor and store code is this branch's. Details: [agents/containers.md](agents/containers.md).
+
+- `cgroupInit()` (in `start()`) finds the process's cgroup v2 chain and whether any level has `memory.high`/`memory.max`. **With no limit the policy is off and nothing below runs.** Otherwise `cgroupTick()` samples the chain at the top of each tick (`src/util/cgroup_monitor.h`: raw system calls, stack buffers, no malloc) and the pure `cgroup::decide()` gives a level that holds for 10 samples.
+- **Under 25 % headroom** every store's resident pages that hold live blobs are read, one byte each, so reclaim takes other pages (`CompressStore::keepWarm`: zswap rejects compressed data, so a reclaimed store page goes to the swap device), and while the level is none, store pages that are out are asked back with `MADV_WILLNEED` within a budget. **Under 10 %, or PSI memory `some avg10` at 10 % or more**, Phase 2 also leaves alone a page `mincore` says is not in memory (`pageResident`, one call per 64-page window per worker per tick): the snapshot would bring it back in.
+- `keepWarm` never reads a page that is not resident, and takes no lock (the chain is walked as `usage()` and `trim()` walk it). Nothing runs while the kill switch is off (no tick).
+- Upstream's opt-ins `SMASH_CGROUP_EARLY` and `SMASH_CGROUP_SPILL`, both measured worse there, are not here.
+- **Verified here only against a fake cgroup directory** (`SMASH_CGROUP_ROOT`; `test_cgroup_*`). Behaviour under a real limit is upstream's measurement on its own library: a capped run needs root (`bench/run_cgroup_compare.py`).
 
 ## Syscall & Buffered I/O Compatibility
 
@@ -334,6 +345,7 @@ Full list of constants and environment variables: [agents/config.md](agents/conf
 
 - `SMASH_PROFILE=latency|balanced|memory`: defaults for the cold timeout, the compressor's scheduling class and the empty-span budget; a variable that is set wins. `SMASH_REPORT=1|path`, `SMASH_METRICS_FILE=path`, `SMASH_METRICS_INTERVAL_SEC=N`: exit report and Prometheus metrics file (`%p` = pid). See "Operability" above.
 - `SMASH_DISABLE_SIGNAL=SIG` / `SMASH_ENABLE_SIGNAL=SIG`, `SMASH_CONTROL_FILE=path`, `SMASH_START_DISABLED=1`: the kill switch's triggers besides the API (no signal is taken unless named). `SMASH_WATCHDOG_FAULT_RATE=N`, `SMASH_WATCHDOG_P99_US=N`, `SMASH_WATCHDOG_DECOMP_FAIL=N` (off), `SMASH_WATCHDOG_WINDOW=N` (5): switch compression off by itself. `SMASH_MAX_FAULT_RATE=N`: refault budget. See "Deployment safety" above.
+- `SMASH_CGROUP=0|1`: the policy under a cgroup v2 memory limit; unset is on when a limit is found, `1` also prints what was found. `SMASH_CGROUP_HEADROOM_PCT`, `SMASH_CGROUP_PSI_PCT`, and `SMASH_CGROUP_WARM=0` / `_SWAPIN=0` / `_SKIP_SWAPPED=0` to measure one part alone. See "Containers" above.
 - `SMASH_MODE=observe`: dry run; cold pages are compressed and the blobs thrown away, nothing is reclaimed or changed, and the projected saving and fault rate are reported (`SMASH_OBSERVE_REPORT=path` for JSON, `SMASH_OBSERVE_INTERVAL=N` seconds, default 10). See "Estimating savings" above.
 - `SMASH_LARGE_ONLY=1`: production-supported mode; allocations ≤ 16 KiB pass through to system malloc.
 - `SMASH_DEFER_MADVISE=1` (default ON): load-bearing for correctness; do not disable in production.
