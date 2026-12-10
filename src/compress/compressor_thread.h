@@ -9966,19 +9966,27 @@ private:
         exit_guard::ThreadRegistration exit_reg;  // not an application thread
         auto* self = static_cast<CompressorThread*>(arg);
         while (self->running_.load(std::memory_order_relaxed)) {
-            // Sleep in 10ms intervals, checking running_ flag each time.
-            // This keeps the tick interval at kCompressIntervalMs (1 second)
-            // while allowing fast shutdown response (~10ms worst case).
-            constexpr int kSleepIntervalMs = 10;
+            // Sleep in 10 ms steps, checking running_ after each: a shutdown
+            // is answered within about 10 ms. The interval
+            // (kCompressIntervalMs, 1 second) ends at a time on the monotonic
+            // clock, not after a count of sleeps (from upstream #126): a
+            // sleep that runs late then costs its own lateness once, where a
+            // hundred of them each added theirs. macOS stretches short timers
+            // of background threads (5 ticks took 26-52 s there); on Linux a
+            // compressor at SCHED_IDLE on a host with no idle CPU waits for
+            // the CPU at every wake.
+            constexpr uint64_t kSleepNs = 10 * 1000000ull;
             const int interval_ms = self->test_tick_ms_ > 0 ? self->test_tick_ms_ : kCompressIntervalMs;
+            const uint64_t deadline_ns = monoNs() + static_cast<uint64_t>(interval_ms) * 1000000ull;
             bool early = false;
-            for (int slept = 0;
-                 slept < interval_ms && self->running_.load(std::memory_order_relaxed);
-                 slept += kSleepIntervalMs) {
-                usleep(static_cast<useconds_t>(std::min(kSleepIntervalMs, interval_ms - slept)) * 1000);
+            while (self->running_.load(std::memory_order_relaxed)) {
+                const uint64_t now = monoNs();
+                if (now >= deadline_ns) break;
+                const uint64_t left = deadline_ns - now;
+                usleep(static_cast<useconds_t>((left < kSleepNs ? left : kSleepNs) / 1000 + 1));
                 // A kill-switch request, or a drain with pages left: now,
                 // not at the next interval.
-                if (slept + kSleepIntervalMs < interval_ms && self->killSwitchWakes()) [[unlikely]] {
+                if (monoNs() + kSleepNs < deadline_ns && self->killSwitchWakes()) [[unlikely]] {
                     early = true;
                     break;
                 }

@@ -1097,6 +1097,25 @@ add_test(
     -P ${CMAKE_CURRENT_SOURCE_DIR}/debug_stats_test.cmake
 )
 set_tests_properties(test_debug_stats PROPERTIES TIMEOUT 90)
+# The tick comes once a second even when every wake of the coordinator is
+# late (from upstream #126). macOS: at background QoS, upstream's test.
+# Linux: the compressor at SCHED_IDLE with every CPU busy, measured against a
+# thread that counts sleeps the way the coordinator did. It keeps every CPU
+# busy for some 8 s, so it runs alone.
+if(APPLE)
+  add_test(NAME test_tick_cadence_background
+    COMMAND ${CMAKE_COMMAND} -DLIB=$<TARGET_FILE:smash> -DPROG=$<TARGET_FILE:debug_stats_payload>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tick_cadence_test.cmake)
+  set_tests_properties(test_tick_cadence_background PROPERTIES TIMEOUT 150)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(tick_cadence_test tick_cadence_test.cpp)
+  set_target_properties(tick_cadence_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(tick_cadence_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  add_test(NAME test_tick_cadence_idle
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_COMPRESSOR_IDLE=1" "SMASH_CALIBRATE=never" $<TARGET_FILE:tick_cadence_test>)
+  set_tests_properties(test_tick_cadence_idle PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
 
 # vm.max_map_count regression guard (#94): with the process held 12K VMAs
 # below the cap (the test uses them up itself; no root), a teardown-like

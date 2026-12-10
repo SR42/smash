@@ -482,6 +482,15 @@ With a 30 s timeout nothing goes cold by itself, so a compressed page was hinted
 
 19 mutants, each failing at least one of the four (results in the commit message of the port). Not covered: the hints under `idle`/`yt` and with `SMASH_THP_UNIT` (root; `hintRestore`'s unit path has never run), a cold mark on a page that is compressed before its scan (only a race sets one; the scan clears it), `SMASH_WATCH_GROUP_PAGES` (a hinted page takes its group's lowest count like any other), a hint that could not be restored quietly at the VMA cap (falls back to a touch), pages outside the arena.
 
+## The tick's cadence (2026-12-10, from upstream #126)
+
+The coordinator sleeps 10 ms at a time between ticks (a shutdown is answered at once) and the interval now ends at a time on the monotonic clock. It was a count of a hundred sleeps, so a tick was as late as all of them together.
+
+- `test_tick_cadence_background` (macOS, upstream's `tick_cadence_test.cmake`) — 5 ticks at background QoS (`taskpolicy -b`), where the kernel stretches short timers, in at most 15 s. Upstream measured 52 s before and 5.5 s after. **Not run on this branch** (no macOS host here).
+- `test_tick_cadence_idle` (Linux, added here; `tick_cadence_test.cpp`, `SMASH_COMPRESSOR_IDLE=1`, `RUN_SERIAL`) — the same defect where Linux has it: a compressor at `SCHED_IDLE` on a host with no idle CPU waits for the CPU at every wake. One spinning thread per CPU; a thread of the test's own at `SCHED_IDLE` counts a hundred 10 ms sleeps five times while the main thread times five ticks (`smash_tick_cost_info`). A tick may be late by half of what the counted sleeps are late by. Dev box, 8 CPUs, six runs each: the counted sleeps 118-202 ms late per hundred; a tick 336-370 ms late with the old loop (the coordinator does a little work at each wake, and that waits too), 2-3 ms with the new one. Fails on the pre-fix source in the same build (and 6 of 6 on the pre-fix library); exits 77 where the counted sleeps are under 30 ms late (the host is not delaying wakes) or `SCHED_IDLE` is refused.
+  - It runs alone (`RUN_SERIAL`): 8 s with every CPU busy would slow whatever ran beside it, and several tests here time things.
+  - Without the spinners nothing shows on Linux: 5 ticks took 5.03 s with the new loop and 5.06 s with the old.
+
 ## Containers: the cgroup policy (2026-12-10, from upstream #121)
 
 Mechanism, upstream's measurements and what is not verified here: [containers.md](containers.md). **No test runs under a real memory limit**: the dev box's session cannot create a cgroup, and CI runs unprivileged. Every preloaded test points `SMASH_CGROUP_ROOT` at a fake cgroup directory of its own (`tests/make_fake_cgroup.cmake`, written afresh by the test's `_setup` fixture: `memory.current` 1 MiB under a 100 MiB `memory.max`, the critical level), cold timeout 2 s. The fixture is required at the end of `tests/CMakeLists.txt`, after the line that gives every test the `libsmash` fixture and would replace it.
