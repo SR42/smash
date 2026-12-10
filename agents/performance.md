@@ -1381,3 +1381,39 @@ from the others) ran malloc(64)+free at 8.6-8.7 ns in two separate runs
 against 7.1 for its siblings: the fast path's sensitivity to placement again
 ("The lean entries' alignment"), not looked into since that variant is not
 the one taken.
+
+## The slab's written counters on their own line; larson and where statics land (2026-12-10, upstream #110)
+
+Upstream #110 pads `Slab::resident_empty_bytes_` and `slab_tick_`, which
+every thread that retires or reuses an empty span writes, to a cache line
+(an unrelated change there had put flags read on every allocation beside
+them: larson -29 %, threadtest -39 % at 8 threads). This branch met the same
+incident from the reader's side and moved the flags (`g_placement`); the
+counters stayed plain statics, on a line with `VmRegion::numa_region_`, two
+function-local values and their guards. They are one aligned struct now
+(`SlabSharedCounters`, `Slab::shared_`).
+
+Nothing on that line was read on a hot path, so nothing was gained: 10 runs
+each, threadtest 144 -> 144 M ops/s at 4 threads and 268 -> 269 at 8,
+malloc(64)+free 7.11 -> 7.07 ns, 64 KiB churn 34.5 -> 34.9, 2 MiB 9.62 ->
+9.56 us.
+
+**larson moved with it, and not because of it.** The padded build ran larson
+at 129 M ops/s against 139 (4 threads; 245 against 263 at 8), with every
+function at the same address and of the same size: the struct is 48 bytes
+larger than the two counters, so the 25 statics behind it sit 32 or 48 bytes
+further on. The same padded build with one unused 16-byte static added,
+which the linker put behind the heap object and which moved another 140
+statics by 16 bytes, ran at 140 and 262 again. So larson has two speeds by
+where the library's statics land, about 7 % apart, as 64 KiB churn has by
+where its code lands. Which pair of statics it is was not found: the
+counters themselves are at the same address in all three builds, the miss,
+store-forwarding and branch counters differ only in proportion to the
+throughput, and no moved static is written on larson's path.
+
+What follows for measuring: **a larson difference under 10 % between two
+builds whose data layout differs says nothing until a second layout of each
+agrees** (an unused `static char[16]` is enough to make one). The step-by-
+step comparisons before this one compared larson between builds without
+that control; the results that were acted on were larger (upstream's span
+lengths: 15-25 %, in every variant).

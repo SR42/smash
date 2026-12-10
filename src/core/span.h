@@ -52,7 +52,7 @@ inline constexpr SpanDivMagic kSpanDivMagic = [] {
 // The placement switches (SMASH_AGE_ORDER, Slab::initAgeOrder), written once
 // at heap init and read on free and refill paths from then on. On a cache
 // line of their own: as separate statics the linker put them beside
-// Slab::resident_empty_bytes_, which every empty-span transition writes, and
+// Slab's resident_empty_bytes, which every empty-span transition writes, and
 // four threads churning spans lost 36 % (threadtest 88 -> 57 M ops/s) to
 // reading three bools that never change.
 struct alignas(64) PlacementConfig {

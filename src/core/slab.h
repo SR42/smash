@@ -25,6 +25,22 @@
 
 namespace smash {
 
+// Slab::shared_: bytes of empty spans kept resident, all slabs, and the tick
+// empty spans are aged by. Written by every thread that retires or reuses an
+// empty span, so they have a cache line to themselves (from upstream
+// #110): as plain statics the linker packs whatever it likes around them,
+// and anything read on an allocation path that lands there is read at
+// the price of a line that other threads keep taking. This branch met
+// that from the other side (the placement switches, g_placement); before
+// this the line also held VmRegion::numa_region_ and two function-local
+// flags with their guards.
+struct alignas(64) SlabSharedCounters {
+    std::atomic<size_t> resident_empty_bytes{0};
+    std::atomic<uint32_t> slab_tick{0};
+};
+static_assert(sizeof(SlabSharedCounters) == 64 && alignof(SlabSharedCounters) == 64,
+              "the written counters share their cache line with nothing");
+
 // Layout. A slab is 256 bytes and cache-line aligned, so what shares a line
 // does not depend on the slab's index:
 //   line 0     lock_, and what init() sets and everyone only reads;
@@ -378,14 +394,13 @@ class alignas(64) Slab {
         }
         return v;
     }
-    static inline std::atomic<size_t> resident_empty_bytes_{0};
-    static inline std::atomic<uint32_t> slab_tick_{0};
+    static inline SlabSharedCounters shared_;   // see the struct
 
     // True if the span stays resident (it then belongs on resident_), false
     // if it was decommitted here (empty_).
     bool retireEmptySpan(Span* span) {
         const size_t bytes = span->page_count * kPageSize;
-        if (resident_empty_bytes_.load(std::memory_order_relaxed) + bytes > residentEmptyMaxBytes()) {
+        if (shared_.resident_empty_bytes.load(std::memory_order_relaxed) + bytes > residentEmptyMaxBytes()) {
             decommitEmptySpan(span);
             return false;
         }
@@ -402,8 +417,8 @@ class alignas(64) Slab {
             page_states_->setRange(idx, span->page_count, PageState::EMPTY);
         }
         span->resident_empty = true;
-        span->empty_tick = slab_tick_.load(std::memory_order_relaxed);
-        resident_empty_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        span->empty_tick = shared_.slab_tick.load(std::memory_order_relaxed);
+        shared_.resident_empty_bytes.fetch_add(bytes, std::memory_order_relaxed);
         resident_empty_count_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -411,13 +426,13 @@ class alignas(64) Slab {
     void clearResident(Span* span) {
         if (!span->resident_empty) return;
         span->resident_empty = false;
-        resident_empty_bytes_.fetch_sub(span->page_count * kPageSize, std::memory_order_relaxed);
+        shared_.resident_empty_bytes.fetch_sub(span->page_count * kPageSize, std::memory_order_relaxed);
         resident_empty_count_.fetch_sub(1, std::memory_order_relaxed);
     }
 
 public:
-    static void advanceTick() { slab_tick_.fetch_add(1, std::memory_order_relaxed); }
-    static size_t residentEmptyBytes() { return resident_empty_bytes_.load(std::memory_order_relaxed); }
+    static void advanceTick() { shared_.slab_tick.fetch_add(1, std::memory_order_relaxed); }
+    static size_t residentEmptyBytes() { return shared_.resident_empty_bytes.load(std::memory_order_relaxed); }
 
     // Compressor tick: decommit the spans that have stayed empty for
     // kResidentEmptyTicks ticks. Cheap when nothing is resident.
@@ -445,7 +460,7 @@ public:
     static constexpr size_t kPurgeBatch = 64;
     void purgeResidentEmpty(const std::atomic<bool>* stop = nullptr) {
         if (resident_empty_count_.load(std::memory_order_relaxed) == 0) return;
-        const uint32_t now = slab_tick_.load(std::memory_order_relaxed);
+        const uint32_t now = shared_.slab_tick.load(std::memory_order_relaxed);
         Span* batch[kPurgeBatch];
         for (;;) {
             if (stop && stop->load(std::memory_order_relaxed)) return;
