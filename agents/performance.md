@@ -1262,3 +1262,34 @@ is why the delay changed with it. Upstream reports about 6 % for Redis at
 1/8; that is the data (its blobs are a smaller share of the heap), not a
 different cap. Steady state at delay 1 against 2 is in
 [config.md](config.md): nothing measured got worse.
+
+## Always-inline lock paths: measured, not taken (2026-12-10, upstream #107)
+
+Upstream marks `Spinlock::lock()`'s uncontended attempt, `unlock()`,
+`tryLock()` and `VmRegion::pageIndex()` `always_inline`, after an unrelated
+change pushed GCC's inliner past a growth limit and every slab lock became a
+call (larson -23 %, threadtest -39 % at 8 threads there). This branch's lock
+is a different one (it parks), its `lock()` is already a fast attempt plus an
+out-of-line `lockSlow()`, and the same attributes measured as follows, dev
+box, medians of 9, three text layouts of each build where a range is given:
+
+| | commit before | attributes as upstream | plus `LockGuard` and the lookup's quick test inline |
+|---|---|---|---|
+| 64 KiB malloc+free | 34.5-35.2 ns | 36.8-37.8 | 34.9-36.9 |
+| 320 KiB malloc+free | 34.6-34.9 ns | 37.2-37.6 | 35.6-36.6 |
+| malloc(64)+free | 7.11-7.22 ns | 7.22-7.28 | 7.11-7.17 |
+| 2 MiB malloc+free | 9.48-9.60 us | 9.54-9.60 | 9.58-9.72 |
+| threadtest, 8 threads, 10 runs | 137-165 M ops/s | 149-168 | 142-165 |
+| larson, 8 threads, 10 runs | 237-254 M ops/s | 235-257 | 230-251 |
+
+Nothing gained, and the cached large blocks lose 1-9 %: forcing `unlock()`
+inline left `LockGuard`'s destructor as the call instead, and forcing
+`pageIndex()` inline put `lookupIdx()` out of line, which a direct-mapped
+block's address reaches on every malloc and free (the tracking hash exists in
+the default mode). An `always_inline` moves the inliner's budget; it does not
+add to it. So the attributes are not on this branch. What they insure against
+is real (at step #102 an untouched `PageMap::set` was compiled differently
+because the unit had grown), and the per-step benchmarks are what watches for
+it here: **when larson or threadtest drops after a change that touches no
+allocation path, look for `Spinlock::lock`/`unlock` or `pageIndex` in
+`nm` or in the profile before anything else.**
