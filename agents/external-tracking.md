@@ -176,8 +176,12 @@ only), which is how the tests wait for compression.
   detach waits.
 - No fork gate, no `sigaltstack` detach (both above).
 - Upstream's check of the `PROT_NONE` result before a shadow page is dropped
-  is not part of this port: the reclaim that drops a page whose `PROT_NONE`
-  the kernel refused is the arena's too, and is fixed on its own.
+  is here for the batched reclaim, the arena's too ("A page dropped while its
+  PROT_NONE was refused" in [defect-history.md](defect-history.md)).
+  Upstream's other half, a VMA count that is read for real whenever external
+  pages are live, concerns its uffd mode and is not here; the estimate here
+  does not see what the application maps, which is how the reclaim gets to
+  the cap at all.
 - The macOS interposers in `smash_heap.cpp` (madvise, mprotect, mlock,
   mlockall, the path calls, stdio first fill) are upstream's text and **have
   not been compiled or run on this branch**.

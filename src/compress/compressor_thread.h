@@ -6616,16 +6616,34 @@ private:
             for (size_t q = b; q < b + kUnitPages; ++q) locks_->unlock(q);
             return false;
         }
+        bool pn;
         {
             SyscallTimer t(pc_.sc_p4_us);
-            if (fixavEnabled()) {
-                vm::protectPages(addr, kUnitBytes, false, false);   // PROT_NONE
-                membarrierSyncCore();
+            // PROT_NONE first and checked, as in reclaimShadowRange's
+            // flush: a unit dropped while still readable reads zero.
+            pn = vm::protectPages(addr, kUnitBytes, false, false);   // PROT_NONE
+            if (pn) {
+                if (fixavEnabled()) membarrierSyncCore();
                 vm::decommitPages(addr, kUnitBytes);
-            } else {
-                vm::decommitPages(addr, kUnitBytes);
-                vm::protectPages(addr, kUnitBytes, false, false);   // PROT_NONE
             }
+        }
+        if (!pn) {
+            // Refused (vm.max_map_count). The frames are the truth: the
+            // unit is in use again, as when its contents had changed.
+            (void)vm::protectPages(addr, kUnitBytes, true, true);   // PROT_RW, whole
+            for (size_t q = b; q < b + kUnitPages; ++q) {
+                releaseBlob(q);
+                compressed_[q] = {};
+                shadow_tick_[q] = 0;
+                if (page_tier_) page_tier_[q] = kTierNone;
+                cold_count_[q] = 0;
+                pstats::onExit(q, pstats::kShadowDiscard);
+                states_->set(q, PageState::ACTIVE);
+            }
+            fl.fetch_and(static_cast<uint8_t>(~kUnitWhole), std::memory_order_seq_cst);
+            for (size_t q = b; q < b + kUnitPages; ++q) locks_->unlock(q);
+            syncVmaEstimate(/*force=*/true);
+            return false;
         }
         for (size_t q = b; q < b + kUnitPages; ++q) {
             shadow_tick_[q] = 0;
@@ -6707,20 +6725,48 @@ private:
         size_t rrun[kReclaimCoalesceMax];
         size_t rrun_n = 0;
         uintptr_t rrun_expect = 0;
+        bool vma_refused = false;
         auto flushReclaimRun = [&]() {
             if (rrun_n == 0) return;
             void* rbase = vm_->pageAddress(rrun[0]);
             const size_t rbytes = rrun_n * kPageSize;
             if (rbase) {
                 SyscallTimer t(pc_.sc_p4_us);
-                if (fixavEnabled()) {
-                    vm::protectPages(rbase, rbytes, false, false);   // PROT_NONE
-                    membarrierSyncCore();                            // once per run
-                    vm::decommitPages(rbase, rbytes);
-                } else {
-                    vm::decommitPages(rbase, rbytes);
-                    vm::protectPages(rbase, rbytes, false, false);   // PROT_NONE
+                // PROT_NONE first, and only what is PROT_NONE is dropped.
+                // At vm.max_map_count the kernel refuses a change that
+                // splits a mapping (ENOMEM), and a page dropped while it is
+                // still readable reads zero with no fault: the result was
+                // not looked at, and a page lost its contents
+                // (test_vma_reclaim_cap; upstream #127 for its per-page
+                // form). The order no longer depends on SMASH_FIXAV, which
+                // adds the membarrier.
+                if (!vm::protectPages(rbase, rbytes, false, false)) {
+                    // Nothing was dropped and the frames are the truth: the
+                    // copies go, the pages are in use again. PROT_READ back
+                    // to read-write is a merge; should it fail, a write
+                    // faults on an ACTIVE page, which the handler puts right.
+                    (void)vm::protectPages(rbase, rbytes, true, true);
+                    for (size_t k = 0; k < rrun_n; ++k) {
+                        const size_t i = rrun[k];
+                        shadow_left -= compressed_[i].alloc_size;
+                        releaseBlob(i);
+                        compressed_[i] = {};
+                        shadow_tick_[i] = 0;
+                        if (page_tier_) page_tier_[i] = kTierNone;
+                        cold_count_[i] = 0;
+                        pstats::onExit(i, pstats::kShadowDiscard);
+                        states_->set(i, PageState::ACTIVE);   // last: see releaseCompressedPages
+                        locks_->unlock(i);
+                    }
+                    ++n_vma_stop;
+                    vma_refused = true;     // the walk below stops reclaiming
+                    syncVmaEstimate(/*force=*/true);
+                    rrun_n = 0;
+                    rrun_expect = 0;
+                    return;
                 }
+                if (fixavEnabled()) membarrierSyncCore();            // once per run
+                vm::decommitPages(rbase, rbytes);
             }
             for (size_t k = 0; k < rrun_n; ++k) {
                 shadow_left -= compressed_[rrun[k]].alloc_size;
@@ -6743,8 +6789,8 @@ private:
 
         for (size_t c = 0; c < num_chunks_range; ++c) {
             if (tickAbortRequested()) [[unlikely]] { flushReclaimRun(); break; }
-            if (!count_only && vma_cap > 0 && vma_now >= vma_cap) {
-                ++n_vma_stop;
+            if (!count_only && (vma_refused || (vma_cap > 0 && vma_now >= vma_cap))) {
+                if (!vma_refused) ++n_vma_stop;
                 flushReclaimRun();
                 if (!counting) break;
                 count_only = true;
@@ -6757,8 +6803,8 @@ private:
             if (ownedByRunningNodeGroup(page_base)) continue;
 
             while (mask) {
-                if (!count_only && vma_cap > 0 && vma_now >= vma_cap) {
-                    ++n_vma_stop;
+                if (!count_only && (vma_refused || (vma_cap > 0 && vma_now >= vma_cap))) {
+                    if (!vma_refused) ++n_vma_stop;
                     flushReclaimRun();
                     if (!counting) break;
                     count_only = true;
@@ -6840,9 +6886,22 @@ private:
                         ++n;
                         ++j;
                     }
+                    bool armed;
                     {
                         SyscallTimer t(pc_.sc_p4_us);
-                        vm::protectPages(page_addr, n * kPageSize, true, false);  // PROT_READ
+                        armed = vm::protectPages(page_addr, n * kPageSize, true, false);  // PROT_READ
+                    }
+                    if (!armed) {
+                        // The kernel refused (vm.max_map_count). Unarmed,
+                        // a write during the compare below would not be
+                        // seen, and a page that is PROT_NONE could not be
+                        // read for it at all. The page stays in shadow, as
+                        // it is, and this pass reclaims nothing more.
+                        ++n_vma_stop;
+                        vma_refused = true;
+                        syncVmaEstimate(/*force=*/true);
+                        locks_->unlock(i);
+                        continue;
                     }
                     armed_hi = i + n;
                 }
@@ -9716,9 +9775,15 @@ private:
             void* base = vm_->pageAddress(run[0]);
             if (base) {
                 size_t bytes = n * kPageSize;
-                if (!vm::protectPages(base, bytes, false, false))
-                    vm::remapPages(base, bytes, false, false);
-                vm::decommitPages(base, bytes);
+                // Dropped only once it is PROT_NONE (a fresh PROT_NONE
+                // mapping has nothing left to drop): at vm.max_map_count
+                // both can be refused, and a page dropped while accessible
+                // reads zero with no fault. Its pending bit is clear, so it
+                // keeps its frame beside its blob until it is used or freed.
+                if (vm::protectPages(base, bytes, false, false))
+                    vm::decommitPages(base, bytes);
+                else
+                    (void)vm::remapPages(base, bytes, false, false);
                 // One contiguous PROT_NONE run splits at most ~2 VMAs (a slice
                 // out of the middle of a larger RW region). Charge 2 to stay
                 // conservative; resync to the real count periodically.

@@ -1258,6 +1258,24 @@ if(NOT APPLE)
   )
   set_tests_properties(test_vma_cap test_vma_cap_no_prefetch test_vma_cap_at_cap
     PROPERTIES TIMEOUT 150 SKIP_RETURN_CODE 77)
+
+  # The reclaim phase drops a shadow page only once its PROT_NONE holds
+  # (vma_reclaim_cap_test.cpp). The VMA guard off and the reclaim 12 ticks
+  # late, so the test can fill the map while a block is all in shadow.
+  add_executable(vma_reclaim_cap_test vma_reclaim_cap_test.cpp)
+  set_target_properties(vma_reclaim_cap_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(vma_reclaim_cap_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(
+    NAME test_vma_reclaim_cap
+    COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_LARGE_ONLY=1"
+      "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_VMA_MARGIN=-100000"
+      "SMASH_DEFERRED_RECLAIM_DELAY=12"
+      $<TARGET_FILE:vma_reclaim_cap_test>
+  )
+  set_tests_properties(test_vma_reclaim_cap PROPERTIES TIMEOUT 200 SKIP_RETURN_CODE 77)
 endif()
 
 # Per-thread state in a TSD slot (macOS SMASH_TSD_SLOT): ThreadStates are

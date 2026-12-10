@@ -1977,3 +1977,63 @@ here had one).
 
 Guarded by `test_worker_scaling` (the policy) and `test_worker_count_light` /
 `test_worker_count_burst` (the library) ([tests.md](tests.md)).
+
+## A page dropped while its PROT_NONE was refused (fixed 2026-12-10)
+
+In the default mode a compressed page keeps its frame, read-only, in state
+COMPRESSED_SHADOW until the reclaim phase has seen it unwritten; the phase
+then makes a run of such pages PROT_NONE and drops their frames
+(`reclaimShadowRange`'s `flushReclaimRun`). A change of protection that
+splits a mapping needs a free slot in the process's map, and at
+`vm.max_map_count` the kernel refuses it with `ENOMEM`. **The result was not
+looked at.** The frames were dropped all the same, the pages stayed readable,
+and from then on they read zero: no fault, so no restore, and state
+COMPRESSED with a good blob that nothing would ever use.
+
+Found by `test_external_patterns`' `vmacap` case in the UBSan build with
+three instances running: "page 2998 lost its data" in 3 of 3 (the test
+leaves 3000 mappings of headroom, so that is the page at which the map was
+full). The same build and test alone passed, and the normal build passed with
+2596 refused `mprotect` calls: whether the reclaim reaches the cap is a
+matter of timing, because it is the VMA guard that normally stops it.
+
+Why the guard does not always: it works from an estimate of the map's size
+that is read from `/proc/self/maps` at most once a second, and at most every
+20 times what the last read cost (0.3 s at a million lines: 6 s). smash
+counts its own splits in between, so "the estimate only errs high"; it does
+not see what the application maps. A process that fills its own map while
+smash reclaims gets there. So does any process with `SMASH_VMA_MARGIN` below
+zero, which is how the test reaches it at will.
+
+Not specific to external mappings. `test_vma_reclaim_cap` does it with a
+malloc'd block in the default configuration but for the guard: 4 MiB all in
+shadow, the map filled by the test, and the library before the fix returned
+**1024 of 1024 pages as zeros**. Upstream fixed the per-page form of this in
+#127; here the reclaim is batched, and the same omission was in three more
+places.
+
+The fix (`src/compress/compressor_thread.h`):
+
+- **`flushReclaimRun`**: PROT_NONE first, and only a run that is PROT_NONE is
+  dropped. A refused run is handed back: the blobs go (the frames are the
+  truth), the pages are ACTIVE and read-write again, and the pass reclaims
+  nothing more (`vma_refused`), with the estimate read again at once. The
+  order no longer depends on `SMASH_FIXAV`; that switch now only adds the
+  membarrier. It used to choose drop-then-protect when off.
+- **The PROT_READ arming before the compare** is checked too. Refused, a
+  write during the compare would not be seen (and a page still PROT_NONE
+  could not be read for it); the page stays in shadow and the pass stops.
+- **`reclaimUnit`** (`SMASH_THP_UNIT`): the same check for the 2 MiB unit; a
+  refused unit is handed back like one whose contents had changed.
+- **The deferred-madvise sweep** (only reached with deferred reclaim off):
+  drops a run only when its PROT_NONE holds; otherwise it maps a fresh
+  PROT_NONE run over it, which has nothing left to drop.
+
+Not fixed: the non-deferred paths of `compressPage`
+(`SMASH_DEFERRED_RECLAIM=0`) still drop first and protect second in two of
+their four branches, with a `MAP_FIXED` remap as the only fallback. They are
+not the default and nothing here runs them at the cap.
+
+Not shown by a test: the arming check and the unit's (the unit needs root and
+the idle tracker). `test_vma_reclaim_cap` and `vmacap` guard the run.
+

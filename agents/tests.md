@@ -519,7 +519,7 @@ claim is about protection (the guard page, locked memory, untouched pages).
 | `thp` | `MADV_DONTNEED` of a 2 MiB-aligned part | not zero |
 | `sbrk` | break growth is tracked and compressed | never compressed |
 | `ucstack` | a suspended `makecontext` stack is compressed and resumed | (passed: this branch's alternate stack) |
-| `vmacap` | 32 MiB with every other page kept hot, the map 3000 short of `vm.max_map_count` | (passed) |
+| `vmacap` | 32 MiB with every other page kept hot, the map 3000 short of `vm.max_map_count` | (passed; lost a page under UBSan with three instances running, see "The reclaim at the VMA cap") |
 | `vmarestore` | a page in the middle of a fully compressed 4 MiB run is read **with the map full** | abort after a 2 s stall |
 | `release` | `munmap`, `MAP_FIXED` anonymous and `MAP_FIXED` file over three compressed ranges: `stored_bytes` (`smash_get_stats`) falls by at least half of each range's copies, and the unmapped and the file-mapped page are no longer tracked | n/a |
 | `reprotect` | `mprotect(RW)` on a compressed RW range: restored, and compressed again | n/a |
@@ -581,6 +581,40 @@ passed before the port**: stdio buffers come from the system allocator
 (`StdioBufferCaller`). It is kept as a second guard of that rule, in the
 shape of the failure upstream found; it has not been shown to fail on this
 branch by a mutation, and `test_stdio_*` is what guards the rule.
+
+## The reclaim at the VMA cap (2026-12-10)
+
+**`test_vma_reclaim_cap`** (`tests/vma_reclaim_cap_test.cpp`; preloaded,
+`SMASH_LARGE_ONLY=1`, cold timeout 1 s, `SMASH_VMA_MARGIN=-100000`,
+`SMASH_DEFERRED_RECLAIM_DELAY=12`; 20 s). The reclaim phase drops a shadow
+page only once its PROT_NONE holds ("A page dropped while its PROT_NONE was
+refused" in [defect-history.md](defect-history.md)). A 4 MiB malloc'd block
+is waited into COMPRESSED_SHADOW, all 1024 pages (the 12-tick delay keeps
+them there); the test then fills the process's map, a reservation with every
+other page made readable until the kernel returns `ENOMEM` (2 s, 1 048 577
+mappings), and waits for a page to leave shadow. The block's first run needs
+a split, so its PROT_NONE is refused. Every byte must read as written, at
+least one page must have gone back to ACTIVE, and the block must take writes.
+Measured: 32 pages handed back, 992 still in shadow, 0 wrong.
+
+- The margin switches the VMA guard off. With the guard on the reclaim does
+  not get to the cap unless the application fills the map between two reads
+  of the estimate, which a test cannot time.
+- Verified: the library before the fix fails with 1024 of 1024 pages reading
+  zero ("page 0 reads 0x00, 0x01 written"), state COMPRESSED. Mutations: the
+  run dropped whatever its PROT_NONE returned fails the same way; a refused
+  run's pages left COMPRESSED without their blobs fails.
+- Exit 77: `vm.max_map_count` above 1 048 576; a page left shadow before the
+  map was full (the host filled it too slowly); or no page went back to
+  ACTIVE and none is wrong, so the reclaim found a free slot and the refusal
+  did not happen. No page leaving shadow at all within 27 s is a failure.
+- `test_external_patterns`' `vmacap` case is where this was found: in the
+  UBSan build, three instances at once, 3 of 3 lost a page; 6 of 6 pass with
+  the fix, with 2597 to 7791 refused `mprotect` calls each. It depends on
+  timing and is not the discriminator.
+- Not covered: the check of the PROT_READ arming before the compare (in this
+  test the pages are read-only already, so the arming changes nothing), and
+  `reclaimUnit`'s (root, `SMASH_THP_UNIT`).
 
 ## Blocked fault signals and paths on compressed pages (2026-12-10, from upstream #127)
 
