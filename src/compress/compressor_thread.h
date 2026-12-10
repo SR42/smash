@@ -2045,6 +2045,49 @@ private:
     std::atomic<uint64_t> tick_compressed_max_{0};
     std::atomic<uint64_t> budget_turned_away_{0};
 
+    // ── Shadow cap (from upstream #104) ───────────────────────────────────
+    // Deferred reclaim keeps a compressed page's frame next to its blob until
+    // Phase B has seen it unwritten for getDeferredReclaimDelay() ticks, so
+    // every blob byte of a COMPRESSED_SHADOW page is memory the process did
+    // not hold before. When a whole heap goes cold at once, all of it is in
+    // that state together: RSS rose 17-24 % above the end-of-fill level
+    // before it fell. The blob bytes in shadow are therefore capped at
+    // 1/SMASH_SHADOW_CAP_DIV of the committed heap (default 8, 0 = no cap),
+    // and never below kMinShadowCap, so that a small heap is not slowed.
+    //
+    // Phase B counts what it leaves in shadow while it walks (no scan of its
+    // own: upstream rescans the committed range each tick while shadow pages
+    // exist); the coordinator then sets the tick's budget, and every page
+    // that becomes a shadow takes its blob's bytes off it. A page that finds
+    // the budget spent stays as it is, cold streak intact, like one the tick
+    // budget turns away.
+    static constexpr int64_t kMinShadowCap = int64_t{4} << 20;
+    int cfg_shadow_cap_div_ = 8;
+    std::atomic<bool> shadow_cap_on_{false};      // this tick
+    std::atomic<int64_t> shadow_budget_{0};       // blob bytes that may still go to shadow this tick
+    std::atomic<int64_t> shadow_out_{0};          // blob bytes Phase B left in shadow (summed by its threads)
+    std::atomic<int64_t> shadow_out_max_{0};      // the most Phase B ever left
+    std::atomic<int64_t> shadow_cap_last_{0};     // the last tick's cap in bytes
+    std::atomic<uint64_t> shadow_turned_away_{0};
+
+    bool shadowCapSpent() const {
+        return shadow_cap_on_.load(std::memory_order_relaxed) &&
+               shadow_budget_.load(std::memory_order_relaxed) <= 0;
+    }
+    // Coordinator, after Phase B (ran: Phase B ran this tick in deferred mode).
+    void armShadowBudget(bool ran, size_t committed) {
+        shadow_cap_on_.store(false, std::memory_order_relaxed);
+        if (!ran || cfg_shadow_cap_div_ <= 0) return;
+        const int64_t out = shadow_out_.load(std::memory_order_relaxed);
+        if (out > shadow_out_max_.load(std::memory_order_relaxed))
+            shadow_out_max_.store(out, std::memory_order_relaxed);
+        int64_t cap = static_cast<int64_t>(committed * kPageSize) / cfg_shadow_cap_div_;
+        if (cap < kMinShadowCap) cap = kMinShadowCap;
+        shadow_cap_last_.store(cap, std::memory_order_relaxed);
+        shadow_budget_.store(cap - out, std::memory_order_relaxed);
+        shadow_cap_on_.store(true, std::memory_order_relaxed);
+    }
+
     // CPU time the default workers have spent in this tick's phases so far
     // (reset at the start of a tick), when this tick and the one before it
     // started, and the count they lead to.
@@ -2960,6 +3003,12 @@ private:
             budget_turned_away_.fetch_add(kUnitPages, std::memory_order_relaxed);
             return false;
         }
+        // The shadow cap is asked once for the unit: a unit that starts is
+        // finished (its pages skip the check), or it would be rolled back.
+        if (shadowCapSpent()) {
+            shadow_turned_away_.fetch_add(kUnitPages, std::memory_order_relaxed);
+            return false;
+        }
         const int node = unitNode(b);
         CompressStore* dst = node >= 0 ? nodeStoreFor(node) : nullptr;
         if (dst && dst != worker.store) {
@@ -3088,6 +3137,12 @@ private:
         size_t charge_run_end = ~size_t{0};
         auto flushCompress = [&] {
             if (n_cmp == 0) return;
+            if (shadowCapSpent()) {   // before the batch is made readable for nothing
+                shadow_turned_away_.fetch_add(n_cmp, std::memory_order_relaxed);
+                n_cmp = 0;
+                charge_run_end = ~size_t{0};
+                return;
+            }
             bool readable[kCompressBatch] = {};
             if (deferred_mode) makeReadableForSnapshot(cmp, n_cmp, readable);
             for (size_t k = 0; k < n_cmp; ++k) {
@@ -4050,6 +4105,12 @@ private:
                                             bool readable = false) {
         const bool deferred = isDeferredReclaimMode();
 
+        // Shadow cap: see shadow_budget_. Every path to here is a tick's.
+        if (!worker.unit_mode && shadowCapSpent()) [[unlikely]] {
+            shadow_turned_away_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
         if (deferred) {
             if (!locks_->tryLock(page_idx)) return false;
         } else {
@@ -4788,6 +4849,8 @@ private:
         }
 
         if (deferred) {
+            if (alloc_size && shadow_cap_on_.load(std::memory_order_relaxed))
+                shadow_budget_.fetch_sub(static_cast<int64_t>(alloc_size), std::memory_order_relaxed);
             shadow_tick_[page_idx] = nominal_clock_;
             states_->set(page_idx, PageState::COMPRESSED_SHADOW);
             // Still PROT_NONE (escalated): made readable in a batch by the
@@ -6230,6 +6293,14 @@ private:
         long reclaimed_since_resync = 0;
         uint64_t n_checked = 0, n_released = 0, n_changed = 0, n_vma_stop = 0;
         constexpr long kVmaResyncReclaims = 256;
+        // Shadow cap: the blob bytes this walk leaves in shadow, as what it
+        // met less what it took out. The size of a page it only looks at is
+        // read without the page's lock (a number for a budget, never a
+        // pointer). Once the VMA budget stops the reclaiming, the walk goes
+        // on counting: those are the shadows that pile up.
+        const bool counting = cfg_shadow_cap_div_ > 0;
+        bool count_only = false;
+        int64_t shadow_left = 0;
 
         // Coalesce the reclaim syscalls. Each reclaimed page used to cost its
         // own madvise + mprotect (and under FixAv its own membarrier, which
@@ -6269,6 +6340,7 @@ private:
                 }
             }
             for (size_t k = 0; k < rrun_n; ++k) {
+                shadow_left -= compressed_[rrun[k]].alloc_size;
                 shadow_tick_[rrun[k]] = 0;
                 states_->set(rrun[k], PageState::COMPRESSED);
                 locks_->unlock(rrun[k]);
@@ -6288,7 +6360,12 @@ private:
 
         for (size_t c = 0; c < num_chunks_range; ++c) {
             if (paused_.load(std::memory_order_relaxed)) [[unlikely]] { flushReclaimRun(); break; }
-            if (vma_cap > 0 && vma_now >= vma_cap) { ++n_vma_stop; flushReclaimRun(); break; }
+            if (!count_only && vma_cap > 0 && vma_now >= vma_cap) {
+                ++n_vma_stop;
+                flushReclaimRun();
+                if (!counting) break;
+                count_only = true;
+            }
             size_t ci = chunk_base + c;
             if (ci >= num_chunks_) break;
             uint64_t mask = live_chunks_[ci].load(std::memory_order_relaxed);
@@ -6297,7 +6374,12 @@ private:
             if (ownedByRunningNodeGroup(page_base)) continue;
 
             while (mask) {
-                if (vma_cap > 0 && vma_now >= vma_cap) { ++n_vma_stop; flushReclaimRun(); break; }
+                if (!count_only && vma_cap > 0 && vma_now >= vma_cap) {
+                    ++n_vma_stop;
+                    flushReclaimRun();
+                    if (!counting) break;
+                    count_only = true;
+                }
                 int bit = __builtin_ctzll(mask);
                 mask &= mask - 1;
                 size_t i = page_base + bit;
@@ -6308,7 +6390,7 @@ private:
                 // its pages the walk meets (its first page may be free, and
                 // the mark stale: reclaimUnit then drops the mark).
                 if (unitWhole(i)) {
-                    if ((i >> kUnitShift) != last_unit) {
+                    if (!count_only && (i >> kUnitShift) != last_unit) {
                         last_unit = i >> kUnitShift;
                         flushReclaimRun();
                         if (reclaimUnit(last_unit << kUnitShift, delay, n_checked, n_changed)) {
@@ -6316,10 +6398,15 @@ private:
                             ++vma_now;
                         }
                     }
+                    if (counting && states_->get(i) == PageState::COMPRESSED_SHADOW)
+                        shadow_left += compressed_[i].alloc_size;
                     continue;
                 }
 
                 if (states_->get(i) != PageState::COMPRESSED_SHADOW) continue;
+                const int64_t shadow_sz = compressed_[i].alloc_size;
+                shadow_left += shadow_sz;
+                if (count_only) continue;
                 uint32_t age = nominal_clock_ - shadow_tick_[i];
                 if (age < static_cast<uint32_t>(delay)) continue;
 
@@ -6336,6 +6423,7 @@ private:
                 // closes the verify-to-reclaim race window.
                 void* page_addr = vm_->pageAddress(i);
                 if (!page_addr) {
+                    shadow_left -= shadow_sz;
                     states_->set(i, PageState::EMPTY);
                     locks_->unlock(i);
                     continue;
@@ -6406,6 +6494,7 @@ private:
 
                 if (!content_matches) {
                     ++n_changed;
+                    shadow_left -= compressed_[i].alloc_size;
                     // Page was modified before we set PROT_READ — discard
                     releaseBlob(i);
                     compressed_[i] = {};
@@ -6442,6 +6531,7 @@ private:
         }
         // Any partial run still holds its pages' locks: flush before returning.
         flushReclaimRun();
+        if (counting && shadow_left > 0) shadow_out_.fetch_add(shadow_left, std::memory_order_relaxed);
         pcAdd(pc_.rc_checked, n_checked);
         pcAdd(pc_.rc_released, n_released);
         pcAdd(pc_.rc_changed, n_changed);
@@ -9363,8 +9453,12 @@ private:
         dispatch(1);  // Phase 1: access tracking
         probeMigration();
 
-        if (!defer_phases && isDeferredReclaimMode())
+        const bool phase_b = !defer_phases && isDeferredReclaimMode();
+        if (phase_b) {
+            shadow_out_.store(0, std::memory_order_relaxed);
             dispatch(4);  // Phase B: reclaim confirmed-cold shadow pages
+        }
+        armShadowBudget(phase_b, committed);
 
         // Arm the Phase 2/3 VMA budget (upstream #94). The estimate already
         // carries Phase B's reclaims above (noteVmas), so no fresh read.
@@ -10306,6 +10400,8 @@ public:
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
+        v = std::getenv("SMASH_SHADOW_CAP_DIV");
+        cfg_shadow_cap_div_ = (v && v[0]) ? std::max(0, std::atoi(v)) : 8;
         v = std::getenv("SMASH_LOCKED_RELEASE");
         lockfree_release_ = !(v && v[0] == '1');
         v = std::getenv("SMASH_TEST_CLAIM_DELAY_US");
@@ -11704,6 +11800,14 @@ public:
         const uint64_t mx = tick_compressed_max_.load(std::memory_order_relaxed);
         *max_per_tick = std::max(cur, mx);
         *turned_away = budget_turned_away_.load(std::memory_order_relaxed);
+    }
+    // The shadow cap: its divisor, the last tick's cap in bytes, the most
+    // blob bytes Phase B ever left in shadow, and the pages turned away.
+    void shadowCapCounters(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max, uint64_t* turned_away) const {
+        *div = static_cast<uint64_t>(cfg_shadow_cap_div_);
+        *cap_bytes = static_cast<uint64_t>(shadow_cap_last_.load(std::memory_order_relaxed));
+        *out_max = static_cast<uint64_t>(shadow_out_max_.load(std::memory_order_relaxed));
+        *turned_away = shadow_turned_away_.load(std::memory_order_relaxed);
     }
     void workerBalance(uint64_t* total, uint64_t* max_one, uint32_t* workers) const {
         uint64_t t = 0, m = 0;

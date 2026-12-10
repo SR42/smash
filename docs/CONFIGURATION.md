@@ -35,7 +35,8 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_READ_CHECK=0` | on | Skip the read check: compress a page that has gone unwritten without first watching it for reads. |
 | `SMASH_READ_CHECK_TICKS=N` | 1 | Under a tracker that sees only writes and without `smash-idled`, how many ticks a cold candidate page stays protected to catch reads before it is compressed (1–60). |
 | `SMASH_DEFERRED_RECLAIM=0` | on | Release a page's memory as soon as it is compressed, instead of keeping the original until it is confirmed unwritten. Off is not recommended: the immediate path can deadlock with concurrent faults. |
-| `SMASH_DEFERRED_RECLAIM_DELAY=N` | 2 | Ticks a compressed page's original is kept before its memory is released. A write in that window discards the compressed copy. |
+| `SMASH_DEFERRED_RECLAIM_DELAY=N` | 1 | Ticks a compressed page's original is kept before its memory is released. A write in that window discards the compressed copy. |
+| `SMASH_SHADOW_CAP_DIV=N` | 8 | While originals are kept, their compressed copies are extra memory: at most 1/N of the heap (at least 4 MB) may be in that state at once, which bounds how far memory rises above its level when a whole heap goes cold together. `0` removes the cap. |
 | `SMASH_AGE_ORDER=N` | unset | Placement policy; none unless set (upstream defaults to `3`). `3` is temperature-aware placement (TAP): never fill a free slot on a cold page. `1`, `2` and `4` are experimental alternatives. |
 | `SMASH_EMPTY_RESIDENT_MB=N` | RAM/32 (64 MB–1 GB) | How much memory in fully empty spans to keep resident for reuse before returning it to the kernel. |
 | `SMASH_NUM_ARENAS=N` | from CPU count | Number of call-site arenas (a power of 2). |

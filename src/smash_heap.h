@@ -2675,6 +2675,11 @@ public:
         *skips = compressor_.vmaBudgetSkips();
         return true;
     }
+    bool shadowCapInfo(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max, uint64_t* turned_away) const {
+        if (!compression_inited_) return false;
+        compressor_.shadowCapCounters(div, cap_bytes, out_max, turned_away);
+        return true;
+    }
     bool tickBudgetInfo(uint64_t* budget, uint64_t* max_per_tick, uint64_t* turned_away) const {
         if (!compression_inited_) return false;
         compressor_.tickBudgetCounters(budget, max_per_tick, turned_away);

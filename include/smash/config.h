@@ -939,10 +939,17 @@ inline bool isDeferredReclaimMode() {
     return v == 1;
 }
 
+// Ticks a COMPRESSED_SHADOW page keeps its frame before Phase B reclaims it.
+// 1 (2 until upstream #104): each tick of delay keeps another tick's blobs
+// resident beside their frames, and under the shadow cap
+// (SMASH_SHADOW_CAP_DIV) it divides how fast a cold heap is compressed: at 2
+// a 384 MiB heap reached its floor 2 s later than without the cap, at 1 no
+// later. Measured here at 1 against 2: sqlite, write-hot and read-hot
+// unchanged, Redis under write bursts 12 % less memory afterwards.
 inline int getDeferredReclaimDelay() {
     static int ticks = []{
         const char* env = getenv("SMASH_DEFERRED_RECLAIM_DELAY");
-        return (env && atoi(env) > 0) ? atoi(env) : 2;
+        return (env && atoi(env) > 0) ? atoi(env) : 1;
     }();
     return ticks;
 }

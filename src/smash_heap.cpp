@@ -1826,6 +1826,22 @@ int smash_snapshot_info(uint64_t* direct, uint64_t* direct_faults, uint64_t* via
     return ok ? 0 : -1;
 }
 
+// Diagnostic / test hook (not public API): the shadow cap's divisor
+// (SMASH_SHADOW_CAP_DIV), the last tick's cap in bytes, the most blob bytes
+// the reclaim phase ever left in shadow, and the pages the cap turned away
+// (tests/shadow_cap_test.cpp).
+extern "C" __attribute__((visibility("default")))
+int smash_shadow_cap_info(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max, uint64_t* turned_away) {
+    uint64_t d = 0, c = 0, m = 0, t = 0;
+    auto* heap = SmashRedirect::getHeap();
+    const bool ok = heap && heap->shadowCapInfo(&d, &c, &m, &t);
+    if (div) *div = d;
+    if (cap_bytes) *cap_bytes = c;
+    if (out_max) *out_max = m;
+    if (turned_away) *turned_away = t;
+    return ok ? 0 : -1;
+}
+
 // Diagnostic / test hook (not public API): SMASH_TICK_PAGE_BUDGET as read, the
 // most pages any tick compressed, and the eligible pages the budget turned
 // away (tests/tick_budget_test.cpp).

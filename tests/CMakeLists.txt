@@ -1098,6 +1098,22 @@ if(NOT APPLE)
     $<TARGET_FILE:migrate_hint_test> probe)
   set_tests_properties(test_migrate_hint test_migrate_hint_probe PROPERTIES TIMEOUT 180)
 
+  # The cap on blob bytes held in shadow (upstream #104). `off` is the same
+  # run without the cap and shows the overshoot the cap is for.
+  if(NOT APPLE)
+    add_executable(shadow_cap_test shadow_cap_test.cpp)
+    target_link_libraries(shadow_cap_test PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME test_shadow_cap COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_DEFERRED_RECLAIM_DELAY=3"
+      $<TARGET_FILE:shadow_cap_test> cap)
+    add_test(NAME test_shadow_cap_control COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_DEFERRED_RECLAIM_DELAY=3" "SMASH_SHADOW_CAP_DIV=0"
+      $<TARGET_FILE:shadow_cap_test> off)
+    set_tests_properties(test_shadow_cap test_shadow_cap_control PROPERTIES TIMEOUT 200)
+  endif()
+
   # A free does not take the page locks of pages that are still ACTIVE, and
   # the compressor does not compress a page freed under it (upstream #102).
   if(NOT APPLE)

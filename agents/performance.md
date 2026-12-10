@@ -1235,3 +1235,30 @@ Until that is known, **a 64 KiB churn difference under 10 % between two builds
 means nothing without a padded build of each**: add a `used`, `noinline`
 function of `.fill N,1,0x90` after the includes of `smash_heap.cpp` and
 measure two or three values of N.
+
+## The shadow cap (2026-12-10, upstream #104)
+
+A page compressed in the default deferred mode keeps its frame beside its
+blob until Phase B has seen it unwritten, so a heap that goes cold at once
+holds every blob in addition to every frame for a tick or two. 384 MiB filled
+and left alone, cold timeout 2 s, RSS sampled every 20 ms; peak above the
+level after the fill, and when RSS first came within 10 % of its floor:
+
+| `SMASH_SHADOW_CAP_DIV` | reclaim delay | small objects | 2 MiB blocks | floor reached |
+|---|---|---|---|---|
+| 0 (no cap, as before) | 2 ticks | +23.2 % | +17.6 % | 4.9 s |
+| 0 | 1 | +23.2 % | +17.5 % | 3.9 s |
+| 4 | 1 | +23.9 % | +17.7 % | 3.9-4.0 s |
+| 8 | 2 | +13.8 % | +13.3 % | 7.0 s |
+| **8 (default)** | **1 (default)** | +13.4 % | +13.3 % | 4.9-5.0 s |
+| 16 | 1 | +7.6 % | +7.8 % | 6-7 s |
+| 16 | 2 | +7.3 % | +7.8 % | 9-11 s |
+| 32 | 1 | +3.7 % | +4.6 % | 9-11 s |
+
+The cap is what it says: the overshoot is bounded by 1/N of the heap, and the
+wave takes about (blob bytes / cap) x delay ticks. Upstream's pair is the one
+that halves the overshoot without making the floor later than it was, which
+is why the delay changed with it. Upstream reports about 6 % for Redis at
+1/8; that is the data (its blobs are a smaller share of the heap), not a
+different cap. Steady state at delay 1 against 2 is in
+[config.md](config.md): nothing measured got worse.
