@@ -753,6 +753,27 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# The install tree (upstream #119 added the layout; the test is this
+# branch's): exactly the documented files, nothing of alloc8 or zstd, and an
+# installed launcher that finds the installed library.
+if(SMASH_INSTALL)
+  set(_il_estimate 0)
+  if(TARGET smash-estimate)
+    set(_il_estimate 1)
+  endif()
+  set(_il_linux 0)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_il_linux 1)
+  endif()
+  add_test(NAME test_install_layout
+    COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DIR}
+      -DOUT=${CMAKE_CURRENT_BINARY_DIR}/test_install_layout.d
+      -DLIBNAME=$<TARGET_FILE_NAME:smash> -DESTIMATE=${_il_estimate}
+      -DLINUX=${_il_linux} -DCONFIG=$<CONFIG>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/install_layout_test.cmake)
+  set_tests_properties(test_install_layout PROPERTIES TIMEOUT 120)
+endif()
+
 # bin/smash launcher, both modes (from upstream #117): library discovery
 # relative to the script, preload, --report/--large-only/--profile, `smash
 # stats` refusal and --stats-signal delivery, and the macOS SIP warning.

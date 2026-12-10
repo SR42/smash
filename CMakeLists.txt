@@ -297,7 +297,9 @@ if(ALLOC8_DIR)
       endif()
     endforeach()
   endif()
-  add_subdirectory("${ALLOC8_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/alloc8")
+  # EXCLUDE_FROM_ALL: alloc8's own install() rules stay out of
+  # `cmake --install` and CPack (see "Install" below; from upstream #119).
+  add_subdirectory("${ALLOC8_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/alloc8" EXCLUDE_FROM_ALL)
 else()
   # Default: self-contained. Clone alloc8 from GitHub at the pinned commit.
   message(STATUS "Fetching alloc8 ${SMASH_ALLOC8_COMMIT} from GitHub "
@@ -320,7 +322,16 @@ else()
                   -DGIT=${GIT_EXECUTABLE} -DPATCH_DIGEST=${_a8_digest}
                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patches.cmake
   )
-  FetchContent_MakeAvailable(alloc8)
+  # Populate + add_subdirectory(EXCLUDE_FROM_ALL), not
+  # FetchContent_MakeAvailable: EXCLUDE_FROM_ALL keeps alloc8's install()
+  # rules out of `cmake --install` and CPack (see "Install" below; from
+  # upstream #119). FetchContent_Declare takes EXCLUDE_FROM_ALL only from
+  # CMake 3.28. The patch step runs as part of the populate.
+  FetchContent_GetProperties(alloc8)
+  if(NOT alloc8_POPULATED)
+    FetchContent_Populate(alloc8)
+    add_subdirectory(${alloc8_SOURCE_DIR} ${alloc8_BINARY_DIR} EXCLUDE_FROM_ALL)
+  endif()
 endif()
 
 # ── emeryberger/printf — allocation-free printf/snprintf ────────────────────
@@ -359,13 +370,18 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/facebook/zstd.git
   GIT_TAG v1.5.6
   GIT_SHALLOW TRUE
-  SOURCE_SUBDIR build/cmake
 )
 set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(zstd)
+# EXCLUDE_FROM_ALL: zstd is linked statically into libsmash; its own install()
+# rules (headers, libzstd.a, cmake and pkg-config files) must not be installed.
+FetchContent_GetProperties(zstd)
+if(NOT zstd_POPULATED)
+  FetchContent_Populate(zstd)
+  add_subdirectory(${zstd_SOURCE_DIR}/build/cmake ${zstd_BINARY_DIR} EXCLUDE_FROM_ALL)
+endif()
 
 # ── LTO ───────────────────────────────────────────────────────────────────────
 include(CheckIPOSupported)
@@ -623,9 +639,19 @@ if(SMASH_BUILD_ESTIMATE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_target_properties(smash-estimate PROPERTIES CXX_STANDARD 17)
   target_include_directories(smash-estimate PRIVATE ${zstd_SOURCE_DIR}/lib)
   target_link_libraries(smash-estimate PRIVATE libzstd_static)
-  include(GNUInstallDirs)
-  install(TARGETS smash-estimate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  # The layout and the component of libsmash and the launcher (see Install).
+  install(TARGETS smash-estimate RUNTIME DESTINATION bin COMPONENT smash)
 endif()
+
+# Install rules on or off (see "Install" below). Declared here, ahead of
+# tests/, which registers test_install_layout only when they exist.
+# (PROJECT_IS_TOP_LEVEL needs CMake 3.21; compare source dirs for 3.15.)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(_smash_top_level ON)
+else()
+  set(_smash_top_level OFF)
+endif()
+option(SMASH_INSTALL "Generate install() rules for libsmash" ${_smash_top_level})
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 option(SMASH_BUILD_TESTS "Build smash tests" ON)
@@ -670,7 +696,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(smash-idled PRIVATE Threads::Threads)
 endif()
 
-# ── Launcher + install (from upstream #117) ──────────────────────────────────
+# ── Launcher (from upstream #117) ────────────────────────────────────────────
 # bin/smash (POSIX sh) finds libsmash at ../lib (installed) or ../ (build tree:
 # build/bin/smash -> build/libsmash.*). Install layout: ${prefix}/bin/smash and
 # ${prefix}/lib/libsmash.{so,dylib} — packaging depends on these exact paths.
@@ -682,8 +708,46 @@ file(COPY ${CMAKE_CURRENT_BINARY_DIR}/smash-launcher.gen
                       GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(RENAME ${CMAKE_CURRENT_BINARY_DIR}/bin/smash-launcher.gen
      ${CMAKE_CURRENT_BINARY_DIR}/bin/smash)
-# COMPONENT smash: the fetched dependencies (alloc8, zstd) carry their own
-# install rules for headers and static libraries; `cmake --install build
-# --component smash` installs only these two files.
-install(TARGETS smash LIBRARY DESTINATION lib COMPONENT smash)
-install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/bin/smash DESTINATION bin COMPONENT smash)
+# Installed by the SMASH_INSTALL block below (COMPONENT smash).
+
+# ── Install (from upstream #119) ─────────────────────────────────────────────
+# Layout contract (relied on by the bin/smash launcher, the Homebrew formula,
+# the .deb/.rpm/.tar.gz packages and the container image):
+#
+#   ${prefix}/lib/libsmash.so      (Linux)   /  ${prefix}/lib/libsmash.dylib (macOS)
+#   ${prefix}/bin/smash            POSIX sh launcher
+#   ${prefix}/bin/smash-estimate   (Linux)
+#   ${prefix}/include/smash/       public headers
+#   ${prefix}/share/doc/smash/     LICENSE, README.md (+ copyright on Linux)
+#
+# The library directory is a fixed `lib`, not GNUInstallDirs'
+# CMAKE_INSTALL_LIBDIR (lib64 or lib/<multiarch> on some distros): libsmash is
+# a preload library, not a link-time dependency, so a path the launcher can
+# compute from its own location matters more than the distro's convention.
+# Only libsmash is installed; the ablation variants (smash_noopt,
+# smash_compress_only) and the dependencies' install rules (alloc8, zstd:
+# EXCLUDE_FROM_ALL above) stay out of the install tree. config.h is not
+# installed: it is internal and includes alloc8 headers.
+if(SMASH_INSTALL)
+  # Directories 0755 whatever the umask of the build: under 002 a package
+  # carried them group-writable (lintian non-standard-dir-perm).
+  set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
+      OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+      WORLD_READ WORLD_EXECUTE)
+  # 0644, not 0755: a shared library needs no execute bit to be mapped, and
+  # Debian policy (lintian shared-library-is-executable) rejects it.
+  install(TARGETS smash
+    LIBRARY DESTINATION lib COMPONENT smash
+      PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ
+    RUNTIME DESTINATION bin COMPONENT smash)
+  install(FILES include/smash/smash.h include/smash/idled_protocol.h
+    DESTINATION include/smash COMPONENT smash)
+  install(FILES LICENSE README.md DESTINATION share/doc/smash COMPONENT smash)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Debian policy wants a machine-readable share/doc/<package>/copyright.
+    install(FILES packaging/debian/copyright DESTINATION share/doc/smash COMPONENT smash)
+  endif()
+  # Launcher generated from bin/smash.in (see "Launcher" above).
+  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/bin/smash DESTINATION bin COMPONENT smash)
+  include(cmake/SmashCPack.cmake)
+endif()

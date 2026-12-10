@@ -307,7 +307,14 @@ FetchContent_Declare(mimalloc
 set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(mimalloc)
+# EXCLUDE_FROM_ALL: mimalloc's own install() rules (headers, libmimalloc.a,
+# cmake and pkg-config files) stay out of `cmake --install` of a build with
+# benchmarks (test_install_layout). The benchmark that links it still builds it.
+FetchContent_GetProperties(mimalloc)
+if(NOT mimalloc_POPULATED)
+  FetchContent_Populate(mimalloc)
+  add_subdirectory(${mimalloc_SOURCE_DIR} ${mimalloc_BINARY_DIR} EXCLUDE_FROM_ALL)
+endif()
 
 smash_add_alloc_bench(bench_alloc_mimalloc "mimalloc")
 target_link_libraries(bench_alloc_mimalloc PRIVATE mimalloc-static)
