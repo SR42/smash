@@ -11808,9 +11808,11 @@ public:
         if (jl <= 0 || static_cast<size_t>(jl) >= sizeof(js)) return;
         const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) return;
-        writeAll(fd, js, static_cast<size_t>(jl));
+        // A report that could not be written whole (a full disk, a file
+        // size limit) must not replace the last good one (upstream #123).
+        const bool ok = writeAll(fd, js, static_cast<size_t>(jl));
         close(fd);
-        if (rename(tmp, path) != 0) unlink(tmp);
+        if (!ok || rename(tmp, path) != 0) unlink(tmp);
     }
 
     // ── Kill switch, watchdog, refault budget (from upstream #120; safety.h) ──
@@ -12625,12 +12627,14 @@ public:
         return true;
     }
 
-    static void writeAll(int fd, const char* p, size_t n) {
+    // False when not all of it was written.
+    static bool writeAll(int fd, const char* p, size_t n) {
         while (n > 0) {
             ssize_t w = write(fd, p, n);
-            if (w <= 0) { if (w < 0 && errno == EINTR) continue; return; }
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; return false; }
             p += w; n -= static_cast<size_t>(w);
         }
+        return true;
     }
 
     // Prometheus text exposition format 0.0.4. All values are read with
@@ -12724,9 +12728,9 @@ public:
         const size_t len = formatMetrics(metrics_buf_, kMetricsBufSize);
         int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) return;
-        writeAll(fd, metrics_buf_, len);
+        const bool ok = writeAll(fd, metrics_buf_, len);   // as the observe report
         close(fd);
-        if (rename(tmp, path) != 0) unlink(tmp);
+        if (!ok || rename(tmp, path) != 0) unlink(tmp);
     }
 
     static void fmtBytes(char* out, size_t cap, uint64_t b) {

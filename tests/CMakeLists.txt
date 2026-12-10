@@ -753,6 +753,24 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# A report that cannot be written whole (here: a file size limit) does not
+# replace the last good one (upstream #123 for the observe report; the
+# metrics file is written the same way).
+add_executable(report_short_write_test report_short_write_test.cpp)
+set_target_properties(report_short_write_test PROPERTIES CXX_STANDARD 20)
+if(APPLE)
+  set(_rsw_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_rsw_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+add_test(NAME test_report_short_write COMMAND ${CMAKE_COMMAND} -E env ${_rsw_pre}
+  "SMASH_MODE=observe" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_OBSERVE_INTERVAL=1"
+  "SMASH_OBSERVE_REPORT=${CMAKE_CURRENT_BINARY_DIR}/test_report_short_write.json"
+  "SMASH_METRICS_FILE=${CMAKE_CURRENT_BINARY_DIR}/test_report_short_write.prom"
+  "SMASH_METRICS_INTERVAL_SEC=1"
+  $<TARGET_FILE:report_short_write_test>)
+set_tests_properties(test_report_short_write PROPERTIES TIMEOUT 60)
+
 # ── Deployment safety: kill switch, watchdog, refault budget (from upstream
 # #120; agents/safety.md) ──
 # Unit: compress/safety.h's pure logic (signal parsing, latency histogram,
