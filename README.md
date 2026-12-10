@@ -115,6 +115,17 @@ Linux's zswap also compresses memory, but only *reactively*: it compresses pages
 
 Under a tight cgroup memory limit the picture is mixed. smash's compressed data lives in the process and counts against the cgroup, so the kernel can swap it out, and reaching it then costs two faults. Earlier measurements had smash ahead on memcached and zswap ahead on SQLite and Redis inside a tight cap. Those numbers predate the current defaults and are being re-measured; see [docs/ZSWAP.md](docs/ZSWAP.md).
 
+## Deploying safely, and backing out
+
+smash can be switched off inside a running process, by hand or by itself, without a restart.
+
+- **Kill switch.** `smash_disable()` (C API), a signal you choose (`SMASH_DISABLE_SIGNAL=SIGUSR1`), or a control file (`SMASH_CONTROL_FILE=/run/myapp/smash`, write `disable`) stops compression, decompresses every compressed page back in place and removes every page protection smash applied. The process keeps running with smash as a plain allocator, and smash causes no further page faults. `smash_enable()`, `SMASH_ENABLE_SIGNAL` or writing `enable` turns it back on. `SMASH_START_DISABLED=1` starts a process with compression off, to be enabled later. No signal is taken unless you name one.
+- **Watchdog.** With `SMASH_WATCHDOG_FAULT_RATE=N` (faults per second that had to decompress a page, averaged over `SMASH_WATCHDOG_WINDOW` seconds) or `SMASH_WATCHDOG_P99_US=N` (the 99th percentile of the time such a fault takes), smash switches itself off when the limit is exceeded and prints one line to stderr saying why. With `SMASH_WATCHDOG_DECOMP_FAIL=N` it also does so after N failed decompressions. All three are off by default, and a trip stays off until something enables smash again.
+- **Refault budget.** `SMASH_MAX_FAULT_RATE=N` adapts instead of switching off. While smash's faults average more than N per second, it waits longer before it compresses a page, in proportion to how far over the budget it is; once they are under half the budget, the wait halves. Under a read storm that causes about 340 faults per second with no budget, a budget of 200 held 120 to 180 and a budget of 50 held 46.
+- **Status.** `smash_safety_status()` reports whether smash is off, how many pages are compressed, fault counts and rates, the current cold threshold and the reason for the last switch-off. The stats line (`SMASH_STATS_SIGNAL=1`) has the same fields.
+
+How it works, how it differs from upstream's, and what is not covered: [agents/safety.md](agents/safety.md).
+
 ## Will smash help me?
 
 Two ways to find out before running it for real:
@@ -152,6 +163,8 @@ Everything below is optional; the defaults are what the results above use.
 | `SMASH_TRACK_EXTERNAL=1` | Also compress anonymous memory the program maps itself with `mmap`. Opt-in. |
 | `SMASH_REPORT=1\|path` (`--report`) | Print a summary at exit. A program that closes stderr as it exits (GNU coreutils do) needs the path form. |
 | `SMASH_METRICS_FILE=path` (`--metrics`) | Keep a Prometheus-format metrics file up to date (every 10 s), for node_exporter's textfile collector. No network port is opened. |
+| `SMASH_DISABLE_SIGNAL=SIG` / `SMASH_CONTROL_FILE=path` | Kill switch: a signal or a file (`disable` / `enable`) that turns compression off and restores every page, or back on. See "Deploying safely" above. |
+| `SMASH_WATCHDOG_FAULT_RATE=N` / `SMASH_MAX_FAULT_RATE=N` | Switch compression off when smash's faults exceed N/s, or wait longer before compressing so that they stay under N/s. |
 | `SMASH_AGE_ORDER=3` | Temperature-aware placement (see above). Off unless set. |
 | `SMASH_CODEC=lz4` | Compress with LZ4 instead of zstd level 1 (faster, lower ratio). |
 
@@ -171,6 +184,9 @@ LD_PRELOAD=$PWD/build/libsmash.so ./your_server
 smash_hint_cold(ptr, size);   // compress this region now
 smash_hint_hot(ptr, size);    // keep this region uncompressed
 SmashStats stats; smash_get_stats(&stats);
+smash_disable();              // stop compressing, restore every page
+smash_enable();               // resume
+struct SmashSafetyStatus st; smash_safety_status(&st);
 
 void* buf = malloc_numa(1, 64 << 20);  // 64 MiB bound to NUMA node 1; free() as usual
 ```

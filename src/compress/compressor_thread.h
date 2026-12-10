@@ -16,6 +16,7 @@
 #include "compress_engine.h"
 #include "compression_roi.h"
 #include "worker_scaling.h"
+#include "safety.h"               // kill switch, watchdog, refault budget
 #include "yt_stream.h"
 #include "../vm/vm_region.h"
 #include "../vm/page_state.h"
@@ -85,6 +86,7 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_vm.h>  // mach_vm_region (the kill switch's protection sweep)
 #endif
 
 #include <cstdio>
@@ -778,7 +780,8 @@ class CompressorThread {
     // The cold floor in force: the configured one unless SMASH_ADAPTIVE_COLD
     // lowered it for this tick.
     uint32_t coldFloor() const {
-        return adaptive_ref_pages_ ? cold_floor_now_ : ROIConfig::instance().cold_ticks_floor;
+        return (adaptive_ref_pages_ || cfg_slo_on_) ? cold_floor_now_
+                                                    : ROIConfig::instance().cold_ticks_floor;
     }
     // SMASH_WRITE_TRACK=idle: nominal ticks of the last ticks (a ring), and
     // their sum over the scan period: what a slice scanned this tick credits.
@@ -867,6 +870,9 @@ class CompressorThread {
         std::atomic<uint64_t> ft_hist[kFaultKinds][kFaultBuckets]{};
         std::atomic<uint64_t> rc_checked{0}, rc_released{0}, rc_changed{0}, rc_vma_stop{0};
         std::atomic<uint64_t> f_monitor{0}, f_shadow{0}, f_compressed{0}, f_active{0};
+        // Restores whose decompression did not give a whole page: data loss
+        // (noteDecompressed; SMASH_WATCHDOG_DECOMP_FAIL trips on it).
+        std::atomic<uint64_t> f_decomp_fail{0};
         // Restores of compressed or shadow pages the allocator caused by
         // handing out a slot on them, not counted as thrash (see
         // PageStateTable::markAllocReopened). Included in f_compressed /
@@ -974,10 +980,14 @@ class CompressorThread {
     // scope, for the kind set on it (none: not a smash fault, nothing kept).
     struct FaultTimer {
         PipelineCounters& pc; uint64_t t0; int kind = -1;
+        // SMASH_WATCHDOG_P99_US: the same duration, into a histogram fine
+        // enough to hold a limit against (ft_hist's buckets double).
+        safety::LatencyHist* lat = nullptr;
         explicit FaultTimer(PipelineCounters& c) : pc(c), t0(monoNs()) {}
         ~FaultTimer() {
             if (kind < 0) return;
             const uint64_t ns = monoNs() - t0;
+            if (lat) [[unlikely]] lat->record(ns);
             pc.ft_count[kind].fetch_add(1, std::memory_order_relaxed);
             pc.ft_ns[kind].fetch_add(ns, std::memory_order_relaxed);
             uint64_t m = pc.ft_max_ns[kind].load(std::memory_order_relaxed);
@@ -2478,8 +2488,9 @@ private:
         size_t start_chunk = start / kChunkSize;
         size_t end_chunk = (end + kChunkSize - 1) / kChunkSize;
         for (size_t c = start_chunk; c < end_chunk; ++c) {
-            // A fork is waiting for this tick: stop at the chunk boundary.
-            if (paused_.load(std::memory_order_relaxed)) [[unlikely]] return;
+            // A fork is waiting for this tick, or the kill switch is being
+            // turned off: stop at the chunk boundary.
+            if (tickAbortRequested()) [[unlikely]] return;
             uint64_t mask = live_chunks_[c].load(std::memory_order_relaxed);
             if (mask == 0) continue;
             size_t base = c * kChunkSize;
@@ -5338,11 +5349,11 @@ private:
                     continue;
                 }
 
-                engine_->decompressWithDCtx(
+                noteDecompressed(engine_->decompressWithDCtx(
                     fault_slots_[slot].dctx,
                     compressed_[adj].data, fault_slots_[slot].buf,
                     compressed_[adj].compressedSize(), kPageSize,
-                    algo, sc);
+                    algo, sc));
                 // Populate backing before the page becomes readable so a
                 // concurrent app load never sees a readable-but-empty page.
                 const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf);
@@ -6434,7 +6445,7 @@ private:
         };
 
         for (size_t c = 0; c < num_chunks_range; ++c) {
-            if (paused_.load(std::memory_order_relaxed)) [[unlikely]] { flushReclaimRun(); break; }
+            if (tickAbortRequested()) [[unlikely]] { flushReclaimRun(); break; }
             if (!count_only && vma_cap > 0 && vma_now >= vma_cap) {
                 ++n_vma_stop;
                 flushReclaimRun();
@@ -8463,11 +8474,11 @@ private:
         for (size_t k = lo; ok && k < hi; ++k) {
             if (k == page_idx || states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
-            engine_->decompressWithDCtx(
+            noteDecompressed(engine_->decompressWithDCtx(
                 fault_slots_[slot].dctx,
                 compressed_[k].data, fault_slots_[slot].buf,
                 compressed_[k].compressedSize(), kPageSize,
-                compressed_[k].algorithm(), lookupSizeClass(k));
+                compressed_[k].algorithm(), lookupSizeClass(k)));
             ok = writeViaMem(reinterpret_cast<void*>(base + k * kPageSize), fault_slots_[slot].buf);
         }
         if (slot >= 0) releaseFaultSlot(slot);
@@ -9297,6 +9308,9 @@ private:
     // ── Tick ──────────────────────────────────────────────────────────────
 
     __attribute__((cold)) void tick() {
+        // The kill switch first: while it is off a tick is not a tick (no
+        // clock, no phase), and a wake ahead of the interval does only this.
+        if (killSwitchTick()) [[unlikely]] return;
         ++tick_counter_;
         {
             const auto now = std::chrono::steady_clock::now();
@@ -9314,10 +9328,11 @@ private:
             if (inc > 255) inc = 255;
             tick_inc_ = static_cast<uint32_t>(inc);
             nominal_clock_ += tick_inc_;
-            if (adaptive_ref_pages_) {
+            if (adaptive_ref_pages_)
                 resident_pages_last_ = p1_resident_acc_.exchange(0, std::memory_order_relaxed);
-                cold_floor_now_ = effectiveColdFloor(ROIConfig::instance().cold_ticks_floor);
-            }
+            // One floor per tick for every phase: SMASH_ADAPTIVE_COLD's, then
+            // the refault budget's multiplier (SMASH_MAX_FAULT_RATE).
+            if (adaptive_ref_pages_ || cfg_slo_on_) cold_floor_now_ = coldFloorLive();
             // SMASH_WRITE_TRACK=idle scans a slice every K ticks: what it
             // credits is the nominal time of the last K ticks.
             idle_inc_ring_[tick_counter_ % kIdleScanMaxTicks] = tick_inc_;
@@ -9872,10 +9887,17 @@ private:
             // while allowing fast shutdown response (~10ms worst case).
             constexpr int kSleepIntervalMs = 10;
             const int interval_ms = self->test_tick_ms_ > 0 ? self->test_tick_ms_ : kCompressIntervalMs;
+            bool early = false;
             for (int slept = 0;
                  slept < interval_ms && self->running_.load(std::memory_order_relaxed);
                  slept += kSleepIntervalMs) {
                 usleep(static_cast<useconds_t>(std::min(kSleepIntervalMs, interval_ms - slept)) * 1000);
+                // A kill-switch request, or a drain with pages left: now,
+                // not at the next interval.
+                if (slept + kSleepIntervalMs < interval_ms && self->killSwitchWakes()) [[unlikely]] {
+                    early = true;
+                    break;
+                }
             }
             if (!self->running_.load(std::memory_order_relaxed)) break;
             // Process-exit guard fallback: an application thread smash never
@@ -9906,6 +9928,14 @@ private:
             // model/SmashForkPause.lean.
             self->in_tick_.store(true, std::memory_order_seq_cst);
             if (self->paused_.load(std::memory_order_seq_cst)) {
+                self->in_tick_.store(false, std::memory_order_release);
+                continue;
+            }
+            if (early) {
+                // Only the switch (killSwitchTick): not a tick for the
+                // clocks, the samples or the counters below.
+                self->ks_early_ = true;
+                self->tick();
                 self->in_tick_.store(false, std::memory_order_release);
                 continue;
             }
@@ -10549,6 +10579,19 @@ public:
         // P3: load persisted bucket stats before any tick fires.
         loadProfileFile();
 
+        // Kill switch, watchdog, refault budget (safety.h). A fork child
+        // comes through here again and keeps the state it inherited.
+        readSafetyConfig();
+        if (cfg_start_disabled_ && !ks_disabled_.load(std::memory_order_relaxed)) {
+            setSafetyReason(safety::kReasonStartup, nullptr);
+            ks_disabled_.store(true, std::memory_order_release);
+            const bool inert = !g_any_page_compressed.load(std::memory_order_relaxed);
+            ks_inert_.store(inert, std::memory_order_release);
+            ks_logged_inert_ = inert;   // nothing was drained: no line about it
+            ks_disable_ns_ = pstats::monoNs();
+        }
+        claimKillSwitchSignals();
+
         // SIGUSR2 stats dump: walk page-state table, write a one-line summary
         // to stderr. Lets us observe whether smash is actually compressing
         // anything during a Firefox run without rebuilding. Use SIGUSR2 (not
@@ -10948,6 +10991,22 @@ public:
                 (unsigned long long)rc.puts, (unsigned long long)rc.evictions,
                 (unsigned long long)rc.trimmed, (unsigned long long)rc.declined_cold,
                 (unsigned long long)rc.declined_big, (unsigned long long)(rc.bytes >> 20));
+            if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
+        }
+        // Kill switch, watchdog and refault budget (safety.h). Upstream
+        // appends these to the first line; a line of their own here.
+        if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+            n += smash::safe_snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
+                "[smash safety] disabled=%d inert=%d trips=%llu cold_floor=%u slo_x256=%u"
+                " fault_rate=%llu fault_p99_us=%llu faults=%llu decomp_fail=%llu\n",
+                self->ks_disabled_.load(std::memory_order_relaxed) ? 1 : 0,
+                self->ks_inert_.load(std::memory_order_relaxed) ? 1 : 0,
+                (unsigned long long)self->ks_trips_.load(std::memory_order_relaxed),
+                self->coldFloorLive(), self->health_.multX256(),
+                (unsigned long long)self->h_last_rate_.load(std::memory_order_relaxed),
+                (unsigned long long)self->h_last_p99_.load(std::memory_order_relaxed),
+                (unsigned long long)self->faultsServed(),
+                (unsigned long long)self->pc_.f_decomp_fail.load(std::memory_order_relaxed));
             if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
         }
         // Cast to void to silence -Wunused-result on glibc (write is
@@ -11754,6 +11813,669 @@ public:
         if (rename(tmp, path) != 0) unlink(tmp);
     }
 
+    // ── Kill switch, watchdog, refault budget (from upstream #120; safety.h) ──
+    // Disabled means: no phase runs, and the first disabled ticks give every
+    // page back as plain memory (makeInert): compressed pages are restored in
+    // place, shadow blobs dropped, watched pages unprotected. After that
+    // smash causes no fault. The allocator keeps running, and so does its
+    // own housekeeping (the pre-tick callback). All of it happens on the
+    // coordinator, inside the in_tick_ / paused_ handshake a tick has with
+    // fork(), one page under its lock at a time.
+    //
+    // This branch's version reads the counters the stats line keeps
+    // (pc_.f_*) where upstream counts every fault a second time, takes the
+    // fault's duration from the FaultTimer that is there already, and walks
+    // the live bitmap where upstream walks every committed page. A restore
+    // by the switch is not an access: it leaves the page's and its bucket's
+    // thrash history alone (the fault handler's restore counts a fault back).
+public:
+    struct SafetyStatus {
+        bool disabled = false, inert = false;
+        uint64_t compressed = 0;      // COMPRESSED + COMPRESSED_SHADOW pages now
+        uint64_t reclaimed = 0;       // of which COMPRESSED (frame dropped)
+        uint64_t faults = 0;          // faults the handler served
+        uint64_t decomp_faults = 0;   // of which restored a compressed page
+        uint64_t decomp_failures = 0; // restores whose decompression came up short
+        uint64_t trips = 0;           // watchdog trips
+        uint32_t cold_floor = 0;      // cold floor in force now
+        uint32_t slo_mult_x256 = 256; // refault budget's multiplier
+        uint64_t fault_rate = 0;      // restores of compressed pages per second, last tick
+        uint64_t p99_us = 0;          // fault service p99 (us), last tick (0 = not kept)
+        const char* reason = "";      // why it was last disabled
+    };
+    uint64_t faultsServed() const {
+        return pc_.f_monitor.load(std::memory_order_relaxed) +
+               pc_.f_shadow.load(std::memory_order_relaxed) +
+               pc_.f_compressed.load(std::memory_order_relaxed) +
+               pc_.f_active.load(std::memory_order_relaxed);
+    }
+    SafetyStatus safetyStatus() const {
+        SafetyStatus s;
+        s.disabled = ks_disabled_.load(std::memory_order_acquire);
+        s.inert = ks_inert_.load(std::memory_order_acquire);
+        const PageSnapshot ps = snapshotPages();
+        s.compressed = ps.compressed + ps.shadow;
+        s.reclaimed = ps.compressed;
+        s.faults = faultsServed();
+        s.decomp_faults = pc_.f_compressed.load(std::memory_order_relaxed);
+        s.decomp_failures = pc_.f_decomp_fail.load(std::memory_order_relaxed);
+        s.trips = ks_trips_.load(std::memory_order_relaxed);
+        s.cold_floor = coldFloorLive();
+        s.slo_mult_x256 = health_.multX256();
+        s.fault_rate = h_last_rate_.load(std::memory_order_relaxed);
+        s.p99_us = h_last_p99_.load(std::memory_order_relaxed);
+        s.reason = ks_reason_;
+        return s;
+    }
+    bool killSwitchDisabled() const { return ks_disabled_.load(std::memory_order_acquire); }
+    bool killSwitchInert() const { return ks_inert_.load(std::memory_order_acquire); }
+    bool coordinatorRunning() const { return running_.load(std::memory_order_acquire); }
+    // With no coordinator (before start(), SMASH_NO_COMPRESSOR) nothing is
+    // compressed, so the switch is off and inert at once, and a later
+    // start() begins disabled. Not in a fork child that has no coordinator
+    // yet but may have inherited compressed pages.
+    void disableBeforeStart(int reason) {
+        if (running_.load(std::memory_order_acquire)) return;
+        if (g_any_page_compressed.load(std::memory_order_relaxed)) return;
+        if (!ks_disabled_.exchange(true)) setSafetyReason(reason, nullptr);
+        ks_logged_inert_ = true;   // nothing to drain: no line about it
+        ks_inert_.store(true, std::memory_order_release);
+    }
+    void enableBeforeStart() {
+        if (running_.load(std::memory_order_acquire)) return;
+        ks_disabled_.store(false, std::memory_order_release);
+        ks_inert_.store(false, std::memory_order_release);
+    }
+    // The cold floor after SMASH_ADAPTIVE_COLD and the refault budget. A
+    // page's idle count is one byte and 255 means "never": 254 at most.
+    uint32_t coldFloorLive() const {
+        const uint32_t f = safety::HealthMonitor::scaleFloor(
+            effectiveColdFloor(ROIConfig::instance().cold_ticks_floor), health_.multX256());
+        return f > 254 ? 254 : f;
+    }
+
+private:
+    std::atomic<bool> ks_disabled_{false};
+    std::atomic<bool> ks_inert_{false};
+    std::atomic<uint64_t> ks_trips_{0};
+    char ks_reason_[128] = "";
+    uint64_t ks_disable_ns_ = 0;     // when this disable began
+    uint64_t ks_drained_ = 0;        // pages this disable gave back
+    bool ks_logged_inert_ = false;
+    // Passes of this disable's drain that left pages behind. The first ones
+    // are retried every 10 ms; a drain that stays stuck (the VMA cap) goes
+    // on at the tick's pace, not in a loop.
+    uint32_t ks_stuck_passes_ = 0;
+    static constexpr uint32_t kDrainFastPasses = 100;
+    // Coordinator's sleep: woken before the interval is over (a request, or
+    // a drain that left pages behind). Such a tick does only the switch.
+    bool ks_early_ = false;
+    std::atomic<uint64_t> h_last_rate_{0}, h_last_p99_{0};
+    uint64_t h_prev_decomp_ = 0, h_prev_ns_ = 0;
+    safety::LatencyHist h_lat_;
+    safety::HealthMonitor health_;
+    bool cfg_fault_timing_ = false;   // keep h_lat_ (SMASH_WATCHDOG_P99_US)
+    bool cfg_health_on_ = false;      // a watchdog limit or the budget is set
+    bool cfg_slo_on_ = false;         // SMASH_MAX_FAULT_RATE
+    int cfg_disable_signal_ = 0;      // SMASH_DISABLE_SIGNAL
+    int cfg_enable_signal_ = 0;       // SMASH_ENABLE_SIGNAL
+    bool cfg_start_disabled_ = false; // SMASH_START_DISABLED
+    bool cfg_test_decomp_short_ = false;  // SMASH_TEST_DECOMP_SHORT (noteDecompressed)
+    const char* cfg_control_file_ = nullptr;  // SMASH_CONTROL_FILE
+    char ctl_last_[16] = "";          // the control file's word last acted on
+    bool ctl_seen_ = false;
+
+    void readSafetyConfig() {
+        const char* v;
+        safety::HealthConfig hc;
+        if ((v = std::getenv("SMASH_WATCHDOG_FAULT_RATE"))) hc.wd_fault_rate = std::strtoull(v, nullptr, 10);
+        if ((v = std::getenv("SMASH_WATCHDOG_P99_US"))) hc.wd_p99_us = std::strtoull(v, nullptr, 10);
+        if ((v = std::getenv("SMASH_WATCHDOG_DECOMP_FAIL"))) hc.wd_decomp_fail = std::strtoull(v, nullptr, 10);
+        if ((v = std::getenv("SMASH_WATCHDOG_WINDOW"))) {
+            const long w = std::atol(v);
+            hc.wd_window = static_cast<uint32_t>(w < 1 ? 1 : w > 120 ? 120 : w);
+        }
+        if ((v = std::getenv("SMASH_WATCHDOG_MIN_SAMPLES"))) hc.wd_min_samples = std::strtoull(v, nullptr, 10);
+        if ((v = std::getenv("SMASH_MAX_FAULT_RATE"))) hc.max_fault_rate = std::strtoull(v, nullptr, 10);
+        health_.configure(hc);
+        cfg_fault_timing_ = hc.timingOn();
+        cfg_slo_on_ = hc.max_fault_rate != 0;
+        cfg_health_on_ = hc.watchdogOn() || cfg_slo_on_;
+        // A signal that is refused is refused aloud: whoever named it
+        // counts on it in an emergency. (Once per process and its fork
+        // children, which come through here again.)
+        static bool warned = false;
+        auto refuse = [&](const char* var, const char* why) {
+            if (warned) return;
+            const char* val = std::getenv(var);
+            char buf[256];
+            const int n = smash::safe_snprintf(buf, sizeof(buf), "[smash WARN] %s=%s ignored: %s\n",
+                                               var, val ? val : "", why);
+            if (n > 0) (void)!write(2, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+        };
+        auto signalOf = [&](const char* var) {
+            const char* val = std::getenv(var);
+            const int sig = safety::parseSignal(val);
+            if (val && *val && !sig)
+                refuse(var, "not a signal smash takes (SIGUSR1, SIGUSR2, SIGHUP, SIGWINCH, "
+                            "SIGRTMIN+n, SIGRTMAX-n or a number; never a fault signal, KILL or STOP)");
+            return sig;
+        };
+        cfg_disable_signal_ = signalOf("SMASH_DISABLE_SIGNAL");
+        cfg_enable_signal_ = signalOf("SMASH_ENABLE_SIGNAL");
+        // One signal does one thing: never the stats signal, never both.
+        if (statsSignalEnabled()) {
+            if (cfg_disable_signal_ == SIGUSR2) {
+                cfg_disable_signal_ = 0;
+                refuse("SMASH_DISABLE_SIGNAL", "SIGUSR2 is the stats signal (SMASH_STATS_SIGNAL=1)");
+            }
+            if (cfg_enable_signal_ == SIGUSR2) {
+                cfg_enable_signal_ = 0;
+                refuse("SMASH_ENABLE_SIGNAL", "SIGUSR2 is the stats signal (SMASH_STATS_SIGNAL=1)");
+            }
+        }
+        if (cfg_enable_signal_ && cfg_enable_signal_ == cfg_disable_signal_) {
+            cfg_enable_signal_ = 0;
+            refuse("SMASH_ENABLE_SIGNAL", "it is SMASH_DISABLE_SIGNAL's signal, which switches off only");
+        }
+        warned = true;
+        v = std::getenv("SMASH_START_DISABLED");
+        cfg_start_disabled_ = v && v[0] == '1';
+        v = std::getenv("SMASH_TEST_DECOMP_SHORT");
+        cfg_test_decomp_short_ = v && v[0] == '1';
+        v = std::getenv("SMASH_CONTROL_FILE");
+        cfg_control_file_ = (v && *v) ? v : nullptr;
+    }
+
+    static void ksDisableSignalHandler(int) { safety::post(safety::kDisable, safety::kReasonSignal); }
+    static void ksEnableSignalHandler(int) { safety::post(safety::kEnable, safety::kReasonSignal); }
+    // Installed at start() and claimed again each tick, like the stats
+    // signal. No signal is taken unless its variable names one.
+    void claimKillSwitchSignals() {
+        auto claim = [](int sig, void (*h)(int)) {
+            if (!sig) return;
+            struct sigaction cur{};
+            sigaction(sig, nullptr, &cur);
+            if (cur.sa_handler == h) return;
+            struct sigaction sa{};
+            sa.sa_handler = h;
+            sa.sa_flags = SA_RESTART;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, nullptr);
+        };
+        claim(cfg_disable_signal_, &CompressorThread::ksDisableSignalHandler);
+        claim(cfg_enable_signal_, &CompressorThread::ksEnableSignalHandler);
+    }
+
+    void setSafetyReason(int reason, const char* detail) {
+        int n = smash::safe_snprintf(ks_reason_, sizeof(ks_reason_), "%s%s%s",
+                                     safety::reasonName(reason), detail ? ": " : "",
+                                     detail ? detail : "");
+        if (n < 0) ks_reason_[0] = 0;
+    }
+    static void safetyLog(const char* line) {
+        char ts[32] = {};
+        vm::formatTimestamp(ts, sizeof(ts));
+        char buf[256];
+        int n = smash::safe_snprintf(buf, sizeof(buf), "[smash] [%s] pid=%d %s\n", ts,
+                                     (int)getpid(), line);
+        if (n > 0) (void)!write(2, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+    }
+
+    // SMASH_CONTROL_FILE: its first word, acted on when it changes. A file
+    // left saying "enable" therefore cannot undo a watchdog trip; write
+    // something else and then the word again to assert it once more.
+    void pollControlFile() {
+        if (!cfg_control_file_) return;
+        int fd = open(cfg_control_file_, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        char buf[32];
+        ssize_t r = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (r < 0) return;
+        buf[r] = 0;
+        char word[16];
+        size_t k = 0;
+        const char* p = buf;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && k + 1 < sizeof(word))
+            word[k++] = *p++;
+        word[k] = 0;
+        if (ctl_seen_ && std::strcmp(word, ctl_last_) == 0) return;
+        ctl_seen_ = true;
+        std::memcpy(ctl_last_, word, k + 1);
+        if (!std::strcmp(word, "disable") || !std::strcmp(word, "off") || !std::strcmp(word, "0"))
+            safety::post(safety::kDisable, safety::kReasonFile);
+        else if (!std::strcmp(word, "enable") || !std::strcmp(word, "on") || !std::strcmp(word, "1"))
+            safety::post(safety::kEnable, safety::kReasonFile);
+    }
+
+    // Once per tick: what the fault handler counted since the last one, to
+    // the budget's controller and, while enabled, to the watchdog.
+    void healthTick() {
+        const uint64_t now = pstats::monoNs();
+        const uint64_t d = pc_.f_compressed.load(std::memory_order_relaxed);
+        if (h_prev_ns_ == 0) {  // first tick: the baseline
+            h_prev_ns_ = now;
+            h_prev_decomp_ = d;
+            uint64_t p; (void)h_lat_.drain(&p);
+            health_.resetWatchdog(pc_.f_decomp_fail.load(std::memory_order_relaxed));
+            return;
+        }
+        safety::HealthSample s;
+        s.dt_ns = now - h_prev_ns_;
+        // A fork child's count starts again at 0 (runStatsResetForFork).
+        s.decomp_faults = d >= h_prev_decomp_ ? d - h_prev_decomp_ : 0;
+        s.latency_samples = h_lat_.drain(&s.p99_us);
+        s.decomp_fail_total = pc_.f_decomp_fail.load(std::memory_order_relaxed);
+        s.floor_ticks = coldFloor();
+        h_prev_ns_ = now;
+        h_prev_decomp_ = d;
+        char why[96] = "";
+        const bool armed = !ks_disabled_.load(std::memory_order_relaxed);
+        if (health_.update(s, armed, why, sizeof(why))) {
+            ks_trips_.fetch_add(1, std::memory_order_relaxed);
+            char line[200];
+            smash::safe_snprintf(line, sizeof(line),
+                                 "watchdog tripped: %s; disabling compression (fail-open)", why);
+            safetyLog(line);
+            setSafetyReason(safety::kReasonWatchdog, why);
+            beginDisable(safety::kReasonWatchdog, /*reason_set=*/true);
+        }
+        h_last_rate_.store(health_.lastRate(), std::memory_order_relaxed);
+        h_last_p99_.store(health_.lastP99Us(), std::memory_order_relaxed);
+    }
+
+    void beginDisable(int reason, bool reason_set) {
+        if (ks_disabled_.load(std::memory_order_relaxed)) return;
+        if (!reason_set) setSafetyReason(reason, nullptr);
+        ks_inert_.store(false, std::memory_order_release);
+        ks_disabled_.store(true, std::memory_order_release);
+        ks_disable_ns_ = pstats::monoNs();
+        ks_drained_ = 0;
+        ks_logged_inert_ = false;
+        ks_stuck_passes_ = 0;
+        if (reason != safety::kReasonWatchdog) {
+            char line[200];
+            smash::safe_snprintf(line, sizeof(line),
+                                 "kill switch: compression disabled (%s); restoring compressed pages",
+                                 ks_reason_);
+            safetyLog(line);
+        }
+    }
+
+    void beginEnable(int reason) {
+        if (!ks_disabled_.load(std::memory_order_relaxed)) return;
+        // Every page starts again from an idle count of 0 and unarmed: the
+        // drain left it so (resetTracking), and only an inert switch is
+        // turned on (killSwitchTick).
+        health_.resetWatchdog(pc_.f_decomp_fail.load(std::memory_order_relaxed));
+        ks_inert_.store(false, std::memory_order_release);
+        ks_disabled_.store(false, std::memory_order_release);
+        // The next tick is a whole interval away and counts as one.
+        last_tick_start_ = std::chrono::steady_clock::now();
+        char line[160];
+        smash::safe_snprintf(line, sizeof(line), "kill switch: compression re-enabled (%s)",
+                             safety::reasonName(reason));
+        safetyLog(line);
+    }
+
+    // First thing in a tick. True: the tick does nothing else (the switch is
+    // off, or was turned on by this call).
+    bool killSwitchTick() {
+        const bool early = ks_early_;
+        ks_early_ = false;
+        if (!early) {
+            claimKillSwitchSignals();
+            pollControlFile();
+            if (cfg_health_on_) healthTick();
+        }
+        bool enabled_now = false;
+        int enable_req = 0;
+        if (safety::g_request.load(std::memory_order_relaxed)) {
+            const int req = safety::takeRequest();
+            if ((req & 0xf) == safety::kDisable) beginDisable(req >> 4, false);
+            else if ((req & 0xf) == safety::kEnable) enable_req = req;
+        }
+        if (ks_disabled_.load(std::memory_order_relaxed) &&
+            !ks_inert_.load(std::memory_order_relaxed)) {
+            if (makeInert() != 0) {
+                if (ks_stuck_passes_ < kDrainFastPasses) ++ks_stuck_passes_;
+            } else {
+                ks_inert_.store(true, std::memory_order_release);
+            }
+        }
+        if (ks_inert_.load(std::memory_order_relaxed) &&
+            ks_disabled_.load(std::memory_order_relaxed)) {
+            if (!ks_logged_inert_) {
+                ks_logged_inert_ = true;
+                char line[160];
+                smash::safe_snprintf(line, sizeof(line),
+                                     "kill switch: inert (%llu pages restored in %llu ms)",
+                                     (unsigned long long)ks_drained_,
+                                     (unsigned long long)((pstats::monoNs() - ks_disable_ns_) / 1000000));
+                safetyLog(line);
+            }
+        }
+        if (enable_req) {
+            if (ks_disabled_.load(std::memory_order_relaxed) &&
+                !ks_inert_.load(std::memory_order_relaxed)) {
+                // Mid-drain: the switch is turned on once the drain is
+                // through, so that every page has been reset by then. The
+                // request waits, unless a newer one has arrived.
+                int none = 0;
+                safety::g_request.compare_exchange_strong(none, enable_req, std::memory_order_acq_rel);
+            } else {
+                enabled_now = ks_disabled_.load(std::memory_order_relaxed);
+                beginEnable(enable_req >> 4);
+            }
+        }
+        if (!ks_disabled_.load(std::memory_order_relaxed)) return enabled_now || early;
+        // What a tick does for the process whatever the compressor does: the
+        // allocator's housekeeping, the handler (a page not restored yet
+        // still faults), and the blobs the drain released.
+        if (!early) {
+            if (pre_tick_fn_) pre_tick_fn_();
+            if (fault_handler_) fault_handler_->ensureInstalled();
+        }
+        trimStores();
+        return true;
+    }
+    // The coordinator's sleep ends early for a request, and while a drain
+    // has pages left (a busy lock, the VMA cap): 10 ms, not a tick, later.
+    bool killSwitchWakes() const {
+        if (safety::g_request.load(std::memory_order_relaxed)) return true;
+        return ks_disabled_.load(std::memory_order_relaxed) &&
+               !ks_inert_.load(std::memory_order_relaxed) &&
+               ks_stuck_passes_ < kDrainFastPasses;
+    }
+
+    // A page lock for the drain. Holders are fault handlers and frees, for
+    // microseconds; the coordinator never waits for one (a holder may be
+    // what a fork is waiting behind), it comes back on the next pass.
+    bool drainLock(size_t i) {
+        for (int k = 0; k < 64; ++k) {
+            if (locks_->tryLock(i)) return true;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield");
+#endif
+        }
+        return false;
+    }
+
+    // Restore one COMPRESSED page in place, page lock held: the fault
+    // handler's restore without what makes it an access (no fault counted,
+    // no back-off for the page or its bucket, no prefetch). False: it could
+    // not be made accessible (VMA cap, a busy neighbour) and stays
+    // COMPRESSED with its blob.
+    bool drainCompressedLocked(size_t i) {
+        bool was_pending = false;
+        if (deferred_pending_) {
+            was_pending = deferred_pending_[i].exchange(false, std::memory_order_acq_rel);
+            if (was_pending) deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        void* page_addr = vm_->pageAddress(i);
+        int slot;
+        while ((slot = acquireFaultSlot()) < 0) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield");
+#endif
+        }
+        noteDecompressed(engine_->decompressWithDCtx(
+            fault_slots_[slot].dctx, compressed_[i].data, fault_slots_[slot].buf,
+            compressed_[i].compressedSize(), kPageSize, compressed_[i].algorithm(),
+            lookupSizeClass(i)));
+        const void* buf = fault_slots_[slot].buf;
+        const int split = inaccessibleNeighbors(i);
+        bool restored = split > 0 && nearVmaCap() && restoreNearCap(i, buf);
+        if (!restored) {
+            restored = restorePageContents(page_addr, buf);
+            if (restored) noteFaultSplits(split);
+        }
+        if (!restored) restored = restoreWholeVma(i, buf);
+        releaseFaultSlot(slot);
+        if (!restored) {
+            if (was_pending && !deferred_pending_[i].exchange(true, std::memory_order_acq_rel))
+                deferred_pending_n_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        releaseBlob(i);
+        compressed_[i] = {};
+        if (page_tier_) page_tier_[i] = kTierNone;
+        pstats::onExit(i, pstats::kRestored);
+        cold_count_[i] = 0;
+        states_->set(i, PageState::ACTIVE);   // last: see releaseCompressedPages
+        return true;
+    }
+
+    // Every page to plain read-write memory. Returns how many still need
+    // work (a busy lock, the VMA cap, a fork waiting); the caller comes back.
+    size_t makeInert() {
+        if (!vm_ || !states_ || !locks_ || !engine_) return 0;
+        size_t left = 0;
+        bool stop = false;
+        // Placement policies 3 and 4 read a tag Phase 1 keeps: with no Phase
+        // 1, no page is cold.
+        const bool tags = g_tag_density || g_refault_probation;
+        forEachLivePageAll([&](size_t i) {
+            if (stop) return;
+            if (paused_.load(std::memory_order_relaxed)) [[unlikely]] {   // a fork is waiting
+                stop = true;
+                ++left;
+                return;
+            }
+            const PageState st0 = states_->get(i);
+            if (st0 == PageState::EMPTY) return;
+            if (st0 != PageState::ACTIVE) {
+                // A unit compressed whole comes back whole (restoreUnit takes
+                // its pages' locks itself).
+                if (unitWhole(i)) {
+                    PageState ust = PageState::EMPTY;
+                    size_t n = 0;
+                    if (restoreUnit(i, ust, /*quiet=*/true, &n)) ks_drained_ += n;
+                }
+                if (!drainLock(i)) { ++left; return; }
+                const PageState st = states_->get(i);
+                if (st == PageState::COMPRESSED) {
+                    if (drainCompressedLocked(i)) ++ks_drained_;
+                    else ++left;
+                } else if (st == PageState::COMPRESSED_SHADOW) {
+                    // The page is mapped and is the truth (a write may be
+                    // newer than the blob): the blob goes, nothing is
+                    // restored. It may be read-only: the reclaim phase arms
+                    // a run of shadow pages PROT_READ ahead of its compare,
+                    // and a tick this request cut short leaves the ones it
+                    // did not reach that way (so does the PROT_READ
+                    // tracker). Made writable here, page by page: the sweep
+                    // below sees the arena only, and in compress-only mode
+                    // no page is in the arena (594 of 8465 pages were left
+                    // read-only in one run of three).
+                    if (makeResidentPageWritable(i, vm_->pageAddress(i))) {
+                        releaseBlob(i);
+                        compressed_[i] = {};
+                        if (shadow_tick_) shadow_tick_[i] = 0;
+                        if (page_tier_) page_tier_[i] = kTierNone;
+                        pstats::onExit(i, pstats::kShadowDiscard);
+                        states_->set(i, PageState::ACTIVE);
+                        ++ks_drained_;
+                    } else {
+                        ++left;
+                    }
+                } else if (st == PageState::ACTIVE_MONITORING) {
+                    // Watched (PROT_READ) or armed for the read check
+                    // (PROT_NONE): unprotected, and not as an access.
+                    if (makeResidentPageWritable(i, vm_->pageAddress(i)))
+                        states_->set(i, PageState::ACTIVE);
+                    else
+                        ++left;
+                } else if (st == PageState::COMPRESSING) {
+                    ++left;   // a worker's, mid-tick: not between ticks
+                }
+                const bool plain = states_->get(i) == PageState::ACTIVE;
+                locks_->unlock(i);
+                if (!plain) return;
+            }
+            // Nothing counts the page's idle time while the switch is off,
+            // so it starts again at 0: left standing, the counts would make
+            // enabling compress the whole heap at once, and the placement
+            // policies (SMASH_AGE_ORDER) would go on treating a page as
+            // cooling for as long as the switch is off. A read check armed
+            // before says nothing later either (and Phase 2 would take an
+            // armed page that is ACTIVE for one that stayed unread). A store
+            // only where the value differs: these arrays are zero pages
+            // until a page of the heap needs them.
+            if (cold_count_[i]) cold_count_[i] = 0;
+            if (read_armed_ && read_armed_[i]) read_armed_[i] = 0;
+#ifdef __linux__
+            if (idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;
+#endif
+            if (tags) vm_->markPageCold(i, false);
+        });
+        // Only once every page has its state: the sweep reads the kernel's
+        // map of the arena, and acts on what the states say.
+        if (left == 0) left = sweepProtectedActive();
+        return left;
+    }
+
+    // A page's state is not proof of its protection: a batched mprotect
+    // (Phase 3's PROT_READ, the read check's PROT_NONE) can land on a page
+    // a fault has just made writable, which then is ACTIVE and protected
+    // until its next access faults (handleFault's ACTIVE case). Inert means
+    // no such fault either: find those pages in the kernel's map and make
+    // them writable. EMPTY pages are not touched: a freed range is made
+    // accessible when it is handed out again. Only the arena: a tracked
+    // external mapping (SMASH_TRACK_EXTERNAL) is not swept, and a page of
+    // one left read-only is repaired by its next write's fault.
+    size_t sweepProtectedActive() {
+        const size_t committed = vm_->committedPages();
+        const size_t contig = committed < vm_->contigPages() ? committed : vm_->contigPages();
+        if (contig == 0) return 0;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(vm_->base());
+        const uintptr_t hi = lo + contig * kPageSize;
+        size_t left = 0;
+        forEachNonRwRange(lo, hi, [&](uintptr_t a, uintptr_t b) {
+            for (uintptr_t p = a; p < b; p += kPageSize) {
+                if (paused_.load(std::memory_order_relaxed)) [[unlikely]] { ++left; return; }
+                const size_t i = (p - lo) / kPageSize;
+                if (states_->get(i) == PageState::EMPTY) continue;
+                if (!drainLock(i)) { ++left; continue; }
+                const PageState st = states_->get(i);
+                if (st == PageState::ACTIVE) {
+                    if (!makeResidentPageWritable(i, reinterpret_cast<void*>(p))) ++left;
+                } else if (st != PageState::EMPTY) {
+                    ++left;   // the walk's: it comes back
+                }
+                locks_->unlock(i);
+            }
+        });
+        return left;
+    }
+
+    // fn(a, b) for each stretch of [lo, hi) the kernel maps without both
+    // read and write. No allocation. Upstream collects 256 ranges and stops:
+    // an arena with more of them than that (freed ranges stay PROT_NONE
+    // until they are handed out again) had the rest never looked at. Here
+    // the file is read again from where the last batch ended.
+    template <class Fn>
+    static void forEachNonRwRange(uintptr_t lo, uintptr_t hi, Fn&& fn) {
+#if defined(__linux__)
+        constexpr int kMax = 256;
+        uintptr_t ra[kMax], rb[kMax];
+        uintptr_t from = lo;
+        for (;;) {
+            const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+                                                    O_RDONLY | O_CLOEXEC));
+            if (fd < 0) return;
+            // Collect, close, then act: acting changes the file under the
+            // reader (mprotect merges and splits VMAs).
+            int nr = 0;
+            char buf[4096];
+            uintptr_t s = 0, e = 0;
+            int field = 0, pk = 0;
+            bool rw = true, done = false;
+            auto hexval = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                return -1;
+            };
+            ssize_t r;
+            while (!done && (r = syscall(SYS_read, fd, buf, sizeof(buf))) > 0) {
+                for (ssize_t k = 0; k < r && !done; ++k) {
+                    const char ch = buf[k];
+                    if (field == 0) {
+                        if (ch == '-') field = 1;
+                        else if (hexval(ch) >= 0) s = s * 16 + static_cast<uintptr_t>(hexval(ch));
+                    } else if (field == 1) {
+                        if (ch == ' ') { field = 2; pk = 0; rw = true; }
+                        else if (hexval(ch) >= 0) e = e * 16 + static_cast<uintptr_t>(hexval(ch));
+                    } else if (field == 2) {
+                        if (pk == 0 && ch != 'r') rw = false;
+                        if (pk == 1 && ch != 'w') rw = false;
+                        if (++pk == 2) {
+                            if (s >= hi) { done = true; break; }
+                            if (!rw && e > from) {
+                                ra[nr] = s < from ? from : s;
+                                rb[nr] = e > hi ? hi : e;
+                                if (++nr == kMax) { done = true; break; }
+                            }
+                            field = 3;
+                        }
+                    } else if (ch == '\n') {
+                        field = 0;
+                        s = e = 0;
+                    }
+                }
+            }
+            syscall(SYS_close, fd);
+            for (int k = 0; k < nr; ++k) fn(ra[k], rb[k]);
+            if (nr < kMax) return;
+            from = rb[nr - 1];
+        }
+#elif defined(__APPLE__)
+        mach_vm_address_t addr = lo;
+        while (addr < hi) {
+            mach_vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info{};
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                               reinterpret_cast<vm_region_info_t>(&info), &cnt, &obj) != KERN_SUCCESS)
+                break;
+            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            if (addr >= hi) break;
+            const mach_vm_address_t end = addr + size;
+            if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE))
+                fn(static_cast<uintptr_t>(addr < lo ? lo : addr),
+                   static_cast<uintptr_t>(end > hi ? hi : end));
+            addr = end;
+        }
+#else
+        (void)lo; (void)hi; (void)fn;
+#endif
+    }
+
+    // Phases look at this at each chunk: a fork() in prepare, or a request
+    // to disable, does not wait for a long phase. Every phase picks up where
+    // it stopped on the next tick.
+    bool tickAbortRequested() const {
+        return paused_.load(std::memory_order_relaxed) || safety::disablePending();
+    }
+
+    // A restore's decompression: anything but a whole page is data loss.
+    // Counted (the stats line's decomp_fail=); SMASH_WATCHDOG_DECOMP_FAIL=N
+    // turns smash off at N.
+    // SMASH_TEST_DECOMP_SHORT=1 (tests): every restore counts as one, so the
+    // way from the count to the watchdog can be run without a corrupt blob.
+    void noteDecompressed(size_t got) {
+        if (got != kPageSize || cfg_test_decomp_short_) [[unlikely]]
+            pc_.f_decomp_fail.fetch_add(1, std::memory_order_relaxed);
+    }
+
+public:
     void runStatsInit() {
         const char* r = std::getenv("SMASH_REPORT");
         cfg_report_ = (r && *r && std::strcmp(r, "0") != 0) ? r : nullptr;
@@ -12243,7 +12965,9 @@ public:
     // the kernel allocated for it resident and full of zeros. `fault_st` gets
     // the faulting page's state. False when the unit is not whole any more:
     // the caller handles the page alone.
-    bool restoreUnit(size_t i, PageState& fault_st) {
+    // quiet: the kill switch's drain, which is not an access (no thrash
+    // signal, no migration window, no node hint). *restored_n: pages given back.
+    bool restoreUnit(size_t i, PageState& fault_st, bool quiet = false, size_t* restored_n = nullptr) {
         const size_t b = i & ~(kUnitPages - 1);
         if (b + kUnitPages > vm_->contigPages()) return false;
         for (size_t q = b; q < b + kUnitPages; ++q) locks_->lock(q);
@@ -12267,9 +12991,10 @@ public:
 #endif
                 }
             }
-            engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[q].data, fault_slots_[slot].buf,
-                                        compressed_[q].compressedSize(), kPageSize, compressed_[q].algorithm(),
-                                        lookupSizeClass(q));
+            noteDecompressed(engine_->decompressWithDCtx(
+                fault_slots_[slot].dctx, compressed_[q].data, fault_slots_[slot].buf,
+                compressed_[q].compressedSize(), kPageSize, compressed_[q].algorithm(),
+                lookupSizeClass(q)));
         };
         for (size_t q = b; q < b + kUnitPages && via_mem; ++q) {
             if (states_->get(q) != PageState::COMPRESSED) continue;
@@ -12318,14 +13043,17 @@ public:
             if (shadow_tick_) shadow_tick_[q] = 0;
             if (page_tier_) page_tier_[q] = kTierNone;
             cold_count_[q] = 0;
-            notePageNode(q);
-            noteRestored(q);
+            if (!quiet) {
+                notePageNode(q);
+                noteRestored(q);
+            }
+            if (restored_n) ++*restored_n;
             states_->set(q, PageState::ACTIVE);   // last: see releaseCompressedPages
         }
-        compress_fail_count_[i] = 0;   // access → verdict stale
+        if (!quiet) compress_fail_count_[i] = 0;   // access → verdict stale
         // The faulting page carries the unit's thrash signal, as a faulting
         // page carries its prefetched neighbours'.
-        if (fault_st == PageState::COMPRESSED || fault_st == PageState::COMPRESSED_SHADOW) {
+        if (!quiet && (fault_st == PageState::COMPRESSED || fault_st == PageState::COMPRESSED_SHADOW)) {
             const bool by_alloc = states_->takeAllocReopened(i);
             if (by_alloc) pc_.f_alloc_reopen.fetch_add(1, std::memory_order_relaxed);
             else if (recompress_count_[i] < 255) recompress_count_[i]++;
@@ -12341,6 +13069,7 @@ public:
     bool handleFault(uintptr_t addr) {
         if (!vm_->contains(addr)) return false;
         FaultTimer fault_timer(pc_);
+        if (cfg_fault_timing_) [[unlikely]] fault_timer.lat = &h_lat_;
 
         size_t page_idx = vm_->pageIndex(addr);
 
@@ -12422,11 +13151,11 @@ public:
             // the budget machinery — refault cost is part of the bucket's
             // amortized time per compressed page.
             auto dec_t0 = std::chrono::steady_clock::now();
-            engine_->decompressWithDCtx(
+            noteDecompressed(engine_->decompressWithDCtx(
                 fault_slots_[slot].dctx,
                 compressed_[page_idx].data, fault_slots_[slot].buf,
                 compressed_[page_idx].compressedSize(), kPageSize,
-                algo, sc);
+                algo, sc));
             auto dec_t1 = std::chrono::steady_clock::now();
             uint32_t dec_us = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(

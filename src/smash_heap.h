@@ -2698,6 +2698,52 @@ public:
         *npages = vm_region_.contigPages();
         return 1;
     }
+    // ── Kill switch (smash_disable / smash_enable; compress/safety.h; from
+    // upstream #120) ──
+    // 0 once compression is off and every page is plain memory, 1 if the
+    // drain is still running after timeout_ms (it goes on), -1 if this
+    // process has no compressor.
+    int killSwitchDisable(int reason, int timeout_ms) {
+        if (!compression_inited_) return -1;
+        if (!compressor_.coordinatorRunning()) {
+            compressor_.disableBeforeStart(reason);
+            if (compressor_.killSwitchDisabled() && compressor_.killSwitchInert()) return 0;
+            safety::post(safety::kDisable, reason);  // taken when it starts
+            return 1;
+        }
+        safety::post(safety::kDisable, reason);
+        if (g_smash_thread) return 1;   // a smash thread never waits for the coordinator
+        for (int waited = 0; waited < timeout_ms; ++waited) {
+            if (compressor_.killSwitchDisabled() && compressor_.killSwitchInert() &&
+                !(safety::g_request.load(std::memory_order_acquire) & 0xf))
+                return 0;
+            usleep(1000);
+        }
+        return 1;
+    }
+    // 0 once compression is back on, 1 on timeout, -1 with no compressor.
+    int killSwitchEnable(int reason, int timeout_ms) {
+        if (!compression_inited_) return -1;
+        if (!compressor_.coordinatorRunning()) {
+            compressor_.enableBeforeStart();
+            return 0;
+        }
+        safety::post(safety::kEnable, reason);
+        if (g_smash_thread) return 1;
+        for (int waited = 0; waited < timeout_ms; ++waited) {
+            if (!compressor_.killSwitchDisabled() &&
+                !(safety::g_request.load(std::memory_order_acquire) & 0xf))
+                return 0;
+            usleep(1000);
+        }
+        return 1;
+    }
+    bool safetyStatus(CompressorThread::SafetyStatus* out) const {
+        if (!compression_inited_ || !out) return false;
+        *out = compressor_.safetyStatus();
+        return true;
+    }
+
     int migrateHint(const void* ptr) {
         if (!ptr || !compression_inited_ || isCompressOnlyMode() || isPassthroughMode()) return 0;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);

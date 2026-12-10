@@ -107,6 +107,10 @@
     # Hints for applications that move their own objects (upstream #100).
     smash_migrate_hint;
     smash_migrate_map;
+    # Kill switch and safety status (include/smash/smash.h; upstream #120).
+    smash_disable;
+    smash_enable;
+    smash_safety_status;
     smash_worker_balance_info;
     smash_work_share_info;
     smash_write_tracker;

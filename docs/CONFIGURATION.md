@@ -79,6 +79,24 @@ At startup smash measures compression speed on this machine to feed its cost mod
 | `SMASH_CALIBRATION_FILE=path` | unset | Save calibration results and reuse them on later runs (faster startup). |
 | `SMASH_FAST_COMP_MBS_HI/LO`, `SMASH_FAST_DECOMP_MBS_HI/LO` | calibrated | Override the measured compression/decompression speed (MB/s) for highly and poorly compressible pages. |
 
+## Safety: kill switch, watchdog, refault budget
+
+See [agents/safety.md](../agents/safety.md) for the mechanism and what it guarantees.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `SMASH_DISABLE_SIGNAL=SIG` | unset | Signal (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGWINCH`, `SIGRTMIN+n`, `SIGRTMAX-n`, or a number) that switches compression off and restores every page. Other names, fault signals and the stats signal are refused with a warning on stderr. |
+| `SMASH_ENABLE_SIGNAL=SIG` | unset | Signal that switches compression back on. Must differ from the disable signal. |
+| `SMASH_CONTROL_FILE=path` | unset | Read once a second; a change of its first word to `disable`/`off`/`0` or `enable`/`on`/`1` switches compression off or on. |
+| `SMASH_START_DISABLED=1` | unset | Start with compression off (enable later by API, signal or control file). |
+| `SMASH_WATCHDOG_FAULT_RATE=N` | off | Switch compression off when the faults that decompress a page, averaged over the window, exceed N per second. |
+| `SMASH_WATCHDOG_P99_US=N` | off | Switch compression off when the p99 of the time such a fault takes exceeds N µs for the whole window (ticks with fewer than `SMASH_WATCHDOG_MIN_SAMPLES`=20 faults are ignored). |
+| `SMASH_WATCHDOG_DECOMP_FAIL=N` | off | Switch compression off after N failed decompressions. |
+| `SMASH_WATCHDOG_WINDOW=N` | 5 | The watchdog's window in ticks (seconds), 1..120. |
+| `SMASH_MAX_FAULT_RATE=N` | off | Refault budget. Once per page cycle (the cold threshold plus 4 s): if the faults averaged more than N per second, the cold threshold grows by the factor they were over (a quarter at least, up to 254 s); under N/2 it halves. |
+
+C API (`include/smash/smash.h`): `smash_disable()`, `smash_enable()`, `smash_safety_status()`.
+
 ## Diagnostics
 
 | Variable | Default | Effect |

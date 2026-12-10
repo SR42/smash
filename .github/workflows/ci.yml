@@ -10,10 +10,15 @@ jobs:
   build-and-test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    # ubuntu-24.04-arm: aarch64 Linux (from upstream #120, where an
+    # aarch64-only SIGBUS had slipped past x86-only CI). This branch's suite
+    # has not been seen on that runner yet, so the leg reports and does not
+    # fail the workflow; drop the line below once it has been green.
+    continue-on-error: ${{ matrix.os == 'ubuntu-24.04-arm' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
       - name: Checkout smash
         uses: actions/checkout@v4
@@ -101,6 +106,50 @@ jobs:
       - name: Run quick benchmarks
         working-directory: smash
         run: python3 bench/run_quick_ci.py --build-dir build
+
+  # ── Concurrency stress (from upstream #120) ────────────────────────────
+  # The long form of test_soak (threads alloc/free/realloc, concurrent
+  # faults on a reclaimed cold set, the kill switch flipped underneath) and
+  # of test_fork_stress (fork under threads), in both modes, on both Linux
+  # ISAs. A run prints its seed (SMASH_SOAK_SEED) so a failure can be
+  # replayed. Upstream's ThreadSanitizer steps are not here: see
+  # agents/safety.md.
+  stress:
+    name: stress (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smash
+      - name: Build (Release)
+        working-directory: smash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON
+          cmake --build build -j
+      - name: Soak, both modes (kill switch toggling 2 min, without 1 min)
+        working-directory: smash
+        run: |
+          set -e
+          for lo in 0 1; do
+            for toggle in 1 0; do
+              env LD_PRELOAD="$PWD/build/libsmash.so" SMASH_LARGE_ONLY=$lo \
+                SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 SMASH_SOAK_TOGGLE=$toggle \
+                timeout 300 build/tests/soak_test $((toggle ? 120 : 60)) 8
+            done
+          done
+      - name: fork() under threads, both modes
+        working-directory: smash
+        run: |
+          set -e
+          for lo in 0 1 0 1; do
+            env LD_PRELOAD="$PWD/build/libsmash.so" SMASH_LARGE_ONLY=$lo \
+              SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
+              timeout 600 build/tests/fork_stress_test 300 6
+          done
 
   # ── Packages + oldest supported glibc ────────────────────────────────────
   # Builds libsmash and its .deb/.rpm/.tar.gz exactly as release.yml does

@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 334 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 362 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -72,6 +72,7 @@ Read the relevant file before working in that area; none of it is loaded automat
 | [agents/simulator.md](agents/simulator.md) | `smash_sim`: drive the large-block allocator (arenas, free map, decommit queue, run cache) at full rate with stubbed OS calls, per-site lock contention, invariant checks |
 | [agents/benchmarks.md](agents/benchmarks.md) | Benchmark procedures, paper experiments, `verify_paper_claims.py` |
 | [agents/estimator.md](agents/estimator.md) | `SMASH_MODE=observe` (the dry run: stages, trackers, what is not modelled) and `smash-estimate`; both against real runs |
+| [agents/safety.md](agents/safety.md) | Kill switch, watchdog, refault budget: what off-and-inert means, how the drain works, differences from upstream, what is not covered |
 | [agents/external-tracking.md](agents/external-tracking.md), [agents/macos-arm64e.md](agents/macos-arm64e.md), [agents/releases.md](agents/releases.md), [agents/neuron-cc-investigation.md](agents/neuron-cc-investigation.md) | As named |
 
 ## Project Structure
@@ -155,6 +156,16 @@ From upstream #118; details, what is and is not modelled, and the comparison wit
 - **Reads** are seen only where they leave a mark without a fault (the idle bitmap, `idle`/`yt`). Otherwise a page that is read and never written counts as reclaimed and its faults back are not projected: the saving is an upper bound there.
 - **`smash-estimate <pid>`** (`tools/smash-estimate/`, Linux, upstream's as it is) needs no preload: it samples a running process's idle anonymous pages and compresses the samples under the store's rules.
 - `bench/validate_estimator.py` compares both with a run on `bench_sqlite`.
+
+## Deployment safety: kill switch, watchdog, refault budget
+
+From upstream #120 (interface and `safety.h`); the code in the compressor and the budget's rule are this branch's. Details and the list of differences: [agents/safety.md](agents/safety.md).
+
+- **Triggers** (`smash_disable()`/`smash_enable()`, `SMASH_DISABLE_SIGNAL`/`SMASH_ENABLE_SIGNAL`, `SMASH_CONTROL_FILE`, the watchdog, `SMASH_START_DISABLED=1`) post to one mailbox, `safety::g_request`. **Only the coordinator acts on it, at the top of `tick()`** (`killSwitchTick`), so never while a worker is in a phase; its sleep ends when a request is posted, and a tick in flight ends early (`tickAbortRequested`).
+- **Off means inert**: no phase runs, and `makeInert()` leaves no page COMPRESSED, COMPRESSED_SHADOW or ACTIVE_MONITORING and no live page of the arena without read and write permission (`sweepProtectedActive` reads the kernel's map, because a page's state is not proof of its protection). The drain unprotects what it turns ACTIVE itself (a shadow page may be `PROT_READ`: the reclaim phase arms runs ahead of its compare); the sweep sees the arena only, not external pages. The allocator's per-tick housekeeping and the store trim go on. A new path that protects, drops or compresses a page must not run while `ks_disabled_` is set.
+- **The drain never waits for a page lock** (`drainLock`); what it could not take it comes back for, 10 ms later. **A restore by the drain is not an access**: no fault count, no back-off, no migration window. It resets every live page's idle count, read-check arm and placement tag, which is why the switch goes on again only from the inert state (`test_kill_switch_*`).
+- **Watchdog** (`SMASH_WATCHDOG_FAULT_RATE`, `_P99_US`, `_DECOMP_FAIL`; all off by default) reads the counters the stats line keeps (`pc_.f_compressed`, `FaultTimer`), never a second count. Every restore's decompression goes through `noteDecompressed`; a new restore path must too.
+- **Refault budget** (`SMASH_MAX_FAULT_RATE=N`): multiplies the cold floor, at most 254 ticks. **It decides once per page cycle (the floor plus 4 ticks) on the average rate.** Upstream's decides each tick, raises the floor on a burst and lowers it on the quiet ticks before the next, and so holds 342 faults/s whether the budget is 50, 200 or 800, which is the storm's rate with no budget; this branch's holds 46 at 50 and 118–182 at 200 (`test_slo_controller`, `test_safety`).
 
 ## Syscall & Buffered I/O Compatibility
 
@@ -321,6 +332,7 @@ gh release create vX.Y.Z-alpha --target master --prerelease \
 Full list of constants and environment variables: [agents/config.md](agents/config.md). The ones that matter most:
 
 - `SMASH_PROFILE=latency|balanced|memory`: defaults for the cold timeout, the compressor's scheduling class and the empty-span budget; a variable that is set wins. `SMASH_REPORT=1|path`, `SMASH_METRICS_FILE=path`, `SMASH_METRICS_INTERVAL_SEC=N`: exit report and Prometheus metrics file (`%p` = pid). See "Operability" above.
+- `SMASH_DISABLE_SIGNAL=SIG` / `SMASH_ENABLE_SIGNAL=SIG`, `SMASH_CONTROL_FILE=path`, `SMASH_START_DISABLED=1`: the kill switch's triggers besides the API (no signal is taken unless named). `SMASH_WATCHDOG_FAULT_RATE=N`, `SMASH_WATCHDOG_P99_US=N`, `SMASH_WATCHDOG_DECOMP_FAIL=N` (off), `SMASH_WATCHDOG_WINDOW=N` (5): switch compression off by itself. `SMASH_MAX_FAULT_RATE=N`: refault budget. See "Deployment safety" above.
 - `SMASH_MODE=observe`: dry run; cold pages are compressed and the blobs thrown away, nothing is reclaimed or changed, and the projected saving and fault rate are reported (`SMASH_OBSERVE_REPORT=path` for JSON, `SMASH_OBSERVE_INTERVAL=N` seconds, default 10). See "Estimating savings" above.
 - `SMASH_LARGE_ONLY=1`: production-supported mode; allocations ≤ 16 KiB pass through to system malloc.
 - `SMASH_DEFER_MADVISE=1` (default ON): load-bearing for correctness; do not disable in production.

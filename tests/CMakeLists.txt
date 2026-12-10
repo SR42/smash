@@ -753,6 +753,181 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# ── Deployment safety: kill switch, watchdog, refault budget (from upstream
+# #120; agents/safety.md) ──
+# Unit: compress/safety.h's pure logic (signal parsing, latency histogram,
+# watchdog and controller state machine). No compressor.
+smash_add_test(test_safety test_safety.cpp)
+
+# smash_add_preload_test(<name> <target> ARGS ... ENV ... [TIMEOUT n])
+# Runs <target> under DYLD_INSERT_LIBRARIES (macOS) / LD_PRELOAD (Linux).
+function(smash_add_preload_test name target)
+  cmake_parse_arguments(P "" "TIMEOUT" "ARGS;ENV" ${ARGN})
+  if(APPLE)
+    set(_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_pre} ${P_ENV} $<TARGET_FILE:${target}> ${P_ARGS})
+  if(NOT P_TIMEOUT)
+    set(P_TIMEOUT 120)
+  endif()
+  set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
+endfunction()
+
+add_executable(kill_switch_test kill_switch_test.cpp)
+set_target_properties(kill_switch_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(kill_switch_test PRIVATE ${CMAKE_DL_LIBS})
+add_executable(storm_test storm_test.cpp)
+set_target_properties(storm_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(storm_test PRIVATE ${CMAKE_DL_LIBS})
+
+foreach(lo 0 1)
+  if(lo)
+    set(_sfx _large_only)
+  else()
+    set(_sfx "")
+  endif()
+  # One kill-switch test per trigger and mode. SIGUSR1 disables, SIGUSR2
+  # enables (the stats signal is not on here, so SIGUSR2 is free).
+  foreach(mech api signal file)
+    smash_add_preload_test(test_kill_switch_${mech}${_sfx} kill_switch_test
+      ARGS ${mech}
+      ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+          "SMASH_DISABLE_SIGNAL=SIGUSR1" "SMASH_ENABLE_SIGNAL=SIGUSR2"
+          "SMASH_CONTROL_FILE=${CMAKE_CURRENT_BINARY_DIR}/kill_switch_${mech}${_sfx}.ctl")
+  endforeach()
+  # The storm is a read of every page each 150 ms. SMASH_READ_CHECK=0 (this
+  # branch): with the read check a page that is read is never compressed, so
+  # there is no storm for the watchdog or the budget to act on.
+  # Rate limit 50/s: the storm refaults every page each cold cycle, which is
+  # ~170-190/s on macOS CI (16 KiB pages, a quarter as many as 4 KiB Linux
+  # pages for the same bytes); 200/s sat just above that and never tripped.
+  smash_add_preload_test(test_watchdog_rate${_sfx} storm_test
+    ARGS watchdog-rate
+    ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0"
+        "SMASH_WATCHDOG_FAULT_RATE=50" "SMASH_WATCHDOG_WINDOW=2")
+  smash_add_preload_test(test_watchdog_p99${_sfx} storm_test
+    ARGS watchdog-p99
+    ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0"
+        "SMASH_WATCHDOG_P99_US=1" "SMASH_WATCHDOG_WINDOW=2")
+  smash_add_preload_test(test_slo_controller${_sfx} storm_test
+    ARGS controller
+    ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=200"
+    TIMEOUT 300)
+endforeach()
+
+# This branch's (see the head of kill_switch_test.cpp and agents/tests.md).
+# The count of failed decompressions reaches the watchdog: with the test
+# hook every restore counts as one.
+smash_add_preload_test(test_watchdog_decomp_fail storm_test
+  ARGS watchdog-fail
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0"
+      "SMASH_TEST_DECOMP_SHORT=1" "SMASH_WATCHDOG_DECOMP_FAIL=5")
+# The refault budget's floor stops at 254 ticks.
+smash_add_preload_test(test_slo_floor_cap storm_test
+  ARGS controller-cap
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=1")
+# Idle counts across the switch; off from the start; the protection sweep.
+smash_add_preload_test(test_kill_switch_restart kill_switch_test
+  ARGS restart
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=8")
+smash_add_preload_test(test_kill_switch_start_disabled kill_switch_test
+  ARGS start-disabled
+  ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_START_DISABLED=1")
+smash_add_preload_test(test_kill_switch_protected kill_switch_test
+  ARGS protected
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1")
+# SMASH_MODE=compress_only: the blocks are the system allocator's, tracked
+# as external pages, which the protection sweep does not see.
+smash_add_preload_test(test_kill_switch_compress_only kill_switch_test
+  ARGS api
+  ENV "SMASH_MODE=compress_only" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1")
+# A signal smash will not take is refused aloud. Three ways to be refused:
+# not a signal smash takes, the stats signal, one signal for both directions
+# (which then switches off only).
+# (11 is SIGSEGV: by number, since the name is not one smash knows at all.)
+smash_add_preload_test(test_kill_switch_signal_unsafe launcher_test
+  ENV "SMASH_DISABLE_SIGNAL=11")
+set_tests_properties(test_kill_switch_signal_unsafe PROPERTIES
+  PASS_REGULAR_EXPRESSION "smash WARN. SMASH_DISABLE_SIGNAL=11 ignored")
+smash_add_preload_test(test_kill_switch_signal_stats launcher_test
+  ENV "SMASH_STATS_SIGNAL=1" "SMASH_ENABLE_SIGNAL=SIGUSR2")
+set_tests_properties(test_kill_switch_signal_stats PROPERTIES
+  PASS_REGULAR_EXPRESSION "smash WARN. SMASH_ENABLE_SIGNAL=SIGUSR2 ignored")
+smash_add_preload_test(test_kill_switch_signal_same kill_switch_test
+  ARGS same-signal
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_DISABLE_SIGNAL=SIGUSR1" "SMASH_ENABLE_SIGNAL=SIGUSR1")
+set_tests_properties(test_kill_switch_signal_same PROPERTIES
+  PASS_REGULAR_EXPRESSION "SMASH_ENABLE_SIGNAL=SIGUSR1 ignored(.|\n)*PASS .same-signal"
+  FAIL_REGULAR_EXPRESSION "FAIL:")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Under the PROT_READ tracker every idle page is watched, a shadow page is
+  # read-only, and the drain has protections to undo that soft-dirty never
+  # applies. 2 s: at a floor of one tick a page is compressed before it is
+  # ever watched (see test_observe_protread).
+  foreach(lo 0 1)
+    if(lo)
+      set(_sfx _large_only)
+    else()
+      set(_sfx "")
+    endif()
+    smash_add_preload_test(test_kill_switch_protread${_sfx} kill_switch_test
+      ARGS api
+      ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=2"
+          "SMASH_SOFTDIRTY=0")
+  endforeach()
+endif()
+
+# Concurrency soak: threads alloc/free/realloc across size classes with
+# randomized idle gaps (so pages compress) and read a reclaimed cold set
+# (concurrent decompress faults), with the kill switch flipped underneath.
+# Short in ctest; the CI "stress" job runs it for minutes (SMASH_SOAK_SEC).
+add_executable(soak_test soak_test.cpp)
+set_target_properties(soak_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(soak_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+foreach(lo 0 1)
+  if(lo)
+    set(_sfx _large_only)
+  else()
+    set(_sfx "")
+  endif()
+  smash_add_preload_test(test_soak${_sfx} soak_test
+    ARGS 20 8
+    ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_SOAK_TOGGLE=1"
+    TIMEOUT 180)
+  set_tests_properties(test_soak${_sfx} PROPERTIES LABELS "soak")
+endforeach()
+
+# fork() safety under threads (upstream's issue #61): Linux only (macOS
+# restricts a multithreaded fork child to async-signal-safe calls; smash's
+# fault handler there is a Mach exception thread the child does not inherit).
+if(NOT APPLE)
+  add_executable(fork_stress_test fork_stress_test.cpp)
+  set_target_properties(fork_stress_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(fork_stress_test PRIVATE Threads::Threads)
+  foreach(lo 0 1)
+    if(lo)
+      set(_sfx _large_only)
+    else()
+      set(_sfx "")
+    endif()
+    smash_add_preload_test(test_fork_stress${_sfx} fork_stress_test
+      ARGS 120 6
+      ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      TIMEOUT 300)
+  endforeach()
+endif()
+
 # The install tree (upstream #119 added the layout; the test is this
 # branch's): exactly the documented files, nothing of alloc8 or zstd, and an
 # installed launcher that finds the installed library.
