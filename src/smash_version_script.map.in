@@ -111,6 +111,10 @@
     smash_disable;
     smash_enable;
     smash_safety_status;
+    # Hints and statistics (include/smash/smash.h; upstream #124).
+    smash_hint_cold;
+    smash_hint_hot;
+    smash_get_stats;
     smash_worker_balance_info;
     smash_work_share_info;
     smash_write_tracker;

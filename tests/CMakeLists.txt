@@ -753,6 +753,47 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# smash_hint_cold / smash_hint_hot / smash_get_stats, both modes (from
+# upstream #124). A 30 s cold timeout: only a hint makes a page compress
+# within the test. The header is C: public_api_c_check.c has to compile.
+add_executable(public_api_test public_api_test.cpp)
+set_target_properties(public_api_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(public_api_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(public_api_test PRIVATE ${CMAKE_DL_LIBS})
+add_library(public_api_c_check OBJECT public_api_c_check.c)
+set_target_properties(public_api_c_check PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+target_compile_options(public_api_c_check PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(public_api_c_check PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_dependencies(public_api_test public_api_c_check)
+foreach(lo 0 1)
+  set(_name test_public_api)
+  if(lo)
+    set(_name test_public_api_large_only)
+  endif()
+  if(APPLE)
+    set(_pa_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_pa_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_pa_pre} "SMASH_LARGE_ONLY=${lo}"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=30" $<TARGET_FILE:public_api_test>)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
+endforeach()
+# Without the read check a page in shadow is writable, and a touch neither
+# faults nor changes it: the hot hint has to drop the blob itself. With the
+# check (PROT_NONE where smash may not use the idle bitmap) the page was left
+# read-only by the snapshot, and the touch alone discards it.
+add_test(NAME test_public_api_no_read_check
+  COMMAND ${CMAKE_COMMAND} -E env ${_pa_pre} "SMASH_LARGE_ONLY=1" "SMASH_READ_CHECK=0"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=30" $<TARGET_FILE:public_api_test>)
+set_tests_properties(test_public_api_no_read_check PROPERTIES TIMEOUT 120)
+# A hot hint does not keep a page from being compressed for good.
+add_test(NAME test_public_api_hot_then_idle
+  COMMAND ${CMAKE_COMMAND} -E env ${_pa_pre} "SMASH_LARGE_ONLY=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=2" $<TARGET_FILE:public_api_test> hot-then-idle)
+set_tests_properties(test_public_api_hot_then_idle PROPERTIES TIMEOUT 120)
+
 # A report that cannot be written whole (here: a file size limit) does not
 # replace the last good one (upstream #123 for the observe report; the
 # metrics file is written the same way).

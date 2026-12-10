@@ -174,6 +174,13 @@ every 30 s window of a 5 minute storm after the first. Upstream's rule gave
 the unbudgeted rate at all three budgets: the value was inert, and so was the
 variable.
 
+`smash_hint_cold` and `smash_hint_hot` do nothing while the switch is off,
+and the drain clears the hints not yet applied: a cold one left standing
+would compress its page two ticks after the switch goes on again. A hot
+hint restores a page the way the drain does (`drainCompressedLocked`), on
+the caller's thread and while the phases run: the page's lock is what it
+needs, as a fault does.
+
 ## Status
 
 `smash_safety_status()` (`struct SmashSafetyStatus`): disabled, inert,

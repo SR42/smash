@@ -4,8 +4,13 @@
 // This header provides optional application-level hints for advanced usage.
 #pragma once
 
+#ifdef __cplusplus
 #include <cstddef>
 #include <cstdint>
+#else
+#include <stddef.h>
+#include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,25 +65,43 @@ void* malloc_numa(uint32_t numa, size_t size);
 // as with malloc_numa, that fallback is never compressed.
 void* malloc_numa_aligned(uint32_t numa, size_t size, size_t aligned);
 
-// Hint to smash that a region is about to go cold (eligible for compression).
-// No-op in Phase 1.
+// Hint that a region has gone cold: the caller is done with it for now.
+// Every page lying wholly inside [ptr, ptr+size) skips the rest of its cold
+// wait, so it is compressed about two compressor ticks (seconds) later
+// instead of after the cold timeout. Give the hint after the last write: an
+// access before the hint, even one the compressor has not seen yet, does
+// not undo it; an access after it does, as for any page. What decides
+// whether a cold page is compressed still decides (the read check, the
+// ratio and cost gates, the back-off of a page that keeps coming back and
+// the refault budget's floor), so this is no guarantee. Pages outside
+// smash's arena are ignored, and so is the call while compression is
+// switched off (smash_disable).
 void smash_hint_cold(void* ptr, size_t size);
 
-// Hint to smash that a region is about to be heavily accessed (keep decompressed).
-// No-op in Phase 1.
+// Hint that a region is about to be used. Every page overlapping
+// [ptr, ptr+size) starts its cold wait again, and the compressed ones are
+// decompressed now, on the calling thread, instead of at first access: the
+// call costs what those faults would have cost. They are not faults,
+// though: none is counted (statistics, SMASH_MAX_FAULT_RATE, the watchdog)
+// and no page backs off, so a region can be hinted cold and hot in turn. A
+// pending cold hint for the range is dropped.
 void smash_hint_hot(void* ptr, size_t size);
 
-// Get compression statistics.
+// Process-wide compression statistics, as of the call. Returns 0, or -1 if
+// smash has no compressor in this process (not preloaded, or switched off
+// at startup). The call walks the pages in use (a bitmap and a byte per
+// live page): about a quarter of a millisecond per GiB of heap.
 struct SmashStats {
-    size_t total_allocated;
-    size_t total_freed;
-    size_t compressed_pages;
-    size_t compressed_bytes_saved;
-    size_t active_spans;
-    size_t active_large_allocs;
+    unsigned long long managed_bytes;      // memory in pages smash manages now
+    unsigned long long compressed_pages;   // pages compressed, their memory released, now
+    unsigned long long compressed_bytes;   // their uncompressed size
+    unsigned long long stored_bytes;       // bytes the compressed copies take, those of
+                                           // pages still awaiting release included
+    unsigned long long compressions;       // pages compressed and kept, since start
+    unsigned long long decompress_faults;  // accesses that decompressed a page, since start
 };
 
-void smash_get_stats(SmashStats* stats);
+int smash_get_stats(struct SmashStats* stats);
 
 // ── Fail-open kill switch ────────────────────────────────────────────────────
 // smash_disable(): stop compressing and return the process to an inert state.

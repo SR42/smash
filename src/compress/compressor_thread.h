@@ -392,6 +392,14 @@ class CompressorThread {
     // smash_migrate_hint / smash_migrate_map call (or a probe percentage)
     // switches it on, and the first tick after that builds the bit set.
     std::atomic<bool> mig_on_{false};
+    // smash_hint_cold / smash_hint_hot: one byte per page, set by the
+    // application's thread and taken by the page's next Phase 1 scan
+    // (hintRange); until then a hot mark also keeps the page from being
+    // claimed for compression. Zero pages nobody reads until the first hint
+    // (hint_on_).
+    static constexpr uint8_t kHintCold = 1, kHintHot = 2;
+    uint8_t* hint_cold_ = nullptr;
+    std::atomic<bool> hint_on_{false};
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
     // init(), since it is used on the fault path.
@@ -2531,6 +2539,12 @@ private:
         // groups save; the idle tracker watches nothing.
         const size_t wg = idle_track ? 1 : watch_group_;
         const bool mig = mig_on_.load(std::memory_order_relaxed);
+        const bool hints = hint_on_.load(std::memory_order_relaxed);
+        // A hinted page is put one tick short of the floor, so the count
+        // reaches it in this scan like any page's that has waited (Phase 2
+        // escalates a watched page only when the count equals the floor).
+        const uint8_t hint_to = static_cast<uint8_t>(
+            cold_floor > 255 ? 254 : cold_floor > 1 ? cold_floor - 1 : 0);
         const bool placement_tags = g_tag_density || g_refault_probation;
         size_t grp = ~size_t{0};
         size_t gbuf[kMaxWatchGroup];
@@ -2613,11 +2627,39 @@ private:
                     }
                 }
 #endif
+                // smash_hint_cold since the last scan. What this scan reports
+                // of the page is taken to be from before the hint: nothing
+                // tells an access before it from one after, and the usual
+                // caller has just written what it hints. So the access does
+                // not start the cold wait again and is no fault back for a
+                // read check; what it says of the contents (the verdict of a
+                // failed compression is stale) stands. Dropped instead, the
+                // hint did nothing for a block hinted in the tick it was
+                // filled in (upstream #124: 0 of 2048 pages compressed).
+                bool hinted = false;
+                if (hints) [[unlikely]] {
+                    const uint8_t hm = __atomic_load_n(&hint_cold_[i], __ATOMIC_RELAXED);
+                    // (A hot mark has done its work: the page is marked
+                    // accessed, and no claim is under way during Phase 1.)
+                    if (hm) __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);
+                    if (hm == kHintCold) {
+                        hinted = true;
+                        if (accessed) {
+                            if (!own_read) compress_fail_count_[i] = 0;
+                            accessed_[i].store(false, std::memory_order_relaxed);
+                            if (group_unwatched_) group_unwatched_[i] = 0;
+                            if (read_armed_ && read_armed_[i]) read_armed_[i] = 0;
+                            accessed = false;
+                        }
+                        if (cold_count_[i] < hint_to) cold_count_[i] = hint_to;
+                    }
+                }
                 // Observe mode: the page's stage hears of the access. Under a
                 // scanning tracker a scan that reports the compressor's own
                 // read says nothing about the application, and no scan tells
                 // a write from a read.
-                if (obs_stage_) [[unlikely]] obsPhase1(i, accessed && !own_read, written && !idle_track);
+                if (obs_stage_) [[unlikely]]
+                    obsPhase1(i, accessed && !own_read, written && !idle_track && !hinted);
                 if (accessed) {
                     ++n_accessed;
                     // Refault probation lasts the restore window: an access
@@ -2686,6 +2728,10 @@ private:
             } else if (st == PageState::COMPRESSED_SHADOW) {
                 if (draining_regions_) moveBlobOutOfDraining(i);
             }
+            // A hint for a page that is compressed already is spent.
+            if (hints && st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING) [[unlikely]]
+                if (__atomic_load_n(&hint_cold_[i], __ATOMIC_RELAXED))
+                    __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);
             if (placement_tags) [[unlikely]] publishPlacementTag(i);
         });
         finishGroup();
@@ -4196,6 +4242,23 @@ private:
         // went on to compress it (upstream #102).
         if (!states_->transitionLogged(page_idx, st, PageState::COMPRESSING)) {
             if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
+            locks_->unlock(page_idx);
+            return false;
+        }
+        // smash_hint_hot since this tick chose the page (Phase 2 batches its
+        // choices, and a node's queue holds them until phase 5): the page
+        // stays as it is. The hinting thread stores its mark and then reads
+        // the state, this one stores the state and then reads the mark, with
+        // a full barrier between the two on each side: either this sees the
+        // mark, or that thread sees COMPRESSING and waits for the lock held
+        // here (hintRestore). Without the mark, one page in eight of a block
+        // hinted hot during Phase 2 was compressed all the same.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (hint_on_.load(std::memory_order_relaxed) &&
+            __atomic_load_n(&hint_cold_[page_idx], __ATOMIC_RELAXED) == kHintHot) [[unlikely]] {
+            if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
+            cold_count_[page_idx] = 0;
+            states_->set(page_idx, back);
             locks_->unlock(page_idx);
             return false;
         }
@@ -10062,6 +10125,7 @@ public:
         compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
         cold_count_ = bootstrapArray<uint8_t>(max_pages);
+        hint_cold_ = bootstrapArray<uint8_t>(max_pages);
         // Migration hints: untouched zero pages until something asks.
         restore_mark_ = bootstrapArray<uint8_t>(max_pages);
         migrate_count_ = bootstrapArray<uint8_t>(max_pages);
@@ -12332,6 +12396,8 @@ private:
             // until a page of the heap needs them.
             if (cold_count_[i]) cold_count_[i] = 0;
             if (read_armed_ && read_armed_[i]) read_armed_[i] = 0;
+            if (hint_on_.load(std::memory_order_relaxed) && hint_cold_[i])
+                __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);   // cold or hot
 #ifdef __linux__
             if (idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;
 #endif
@@ -13393,6 +13459,137 @@ public:
             locks_->unlock(page_idx);
             return false;
         }
+    }
+
+    // ── smash_hint_cold / smash_hint_hot / smash_get_stats ─────────────────
+    // (include/smash/smash.h; the interface is upstream #124's.)
+    //
+    // Cold: every page lying wholly inside [lo, hi) is marked, and the
+    // page's next Phase 1 scan puts it at its cold floor (phase1Range). From
+    // there it goes the way of any page that has waited: the read check,
+    // the back-offs and the gates all apply. The mark and not a store to
+    // the count, which the same scan would reset for a page written since
+    // the scan before.
+    //
+    // Hot: every page overlapping [lo, hi) is marked accessed, so its cold
+    // wait starts again, and what would fault at its next use is brought
+    // back now, on the caller's thread (hintRestore): a compressed page is
+    // restored, a shadow page loses its blob (it is resident and a touch
+    // does not change what it holds, so the reclaim phase would still
+    // release it). Neither is a fault back: nothing is counted and nothing
+    // backs off. Through the fault handler (upstream reads the page) every
+    // page a hot hint restored counted against its bucket, and once more
+    // pages of the bucket had come back than stayed, the bucket's pages
+    // waited twice the floor: after one hot hint for 8 MiB a cold hint for
+    // another block of that size did nothing for a minute. A page
+    // protected for the read check or for deep monitoring is read.
+    //
+    // Pages of the arena only: one outside it (an external mapping, a block
+    // that fell back to a mapping of its own) is not looked at. Nothing
+    // while the kill switch is off.
+    void hintRange(uintptr_t lo, uintptr_t hi, bool cold) {
+        if (!vm_ || !states_ || !locks_ || !hint_cold_ || !accessed_ || hi <= lo) return;
+        if (ks_disabled_.load(std::memory_order_relaxed)) return;
+        const uintptr_t pm = kPageSize - 1;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(vm_->base());
+        const size_t np = vm_->committedPages() < vm_->contigPages() ? vm_->committedPages()
+                                                                     : vm_->contigPages();
+        const uintptr_t e = b + np * kPageSize;
+        if (hi <= b || lo >= e) return;
+        uintptr_t a = lo <= b ? b : cold ? (lo + pm) & ~pm : lo & ~pm;
+        const uintptr_t end = hi >= e ? e : cold ? hi & ~pm : (hi + pm) & ~pm;
+        if (a >= end) return;
+        if (!hint_on_.load(std::memory_order_relaxed)) hint_on_.store(true, std::memory_order_seq_cst);
+        if (cold) {
+            for (; a < end; a += kPageSize) {
+                const size_t i = (a - b) / kPageSize;
+                const PageState st = states_->get(i);
+                if ((st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) &&
+                    __atomic_load_n(&hint_cold_[i], __ATOMIC_RELAXED) != kHintCold)
+                    __atomic_store_n(&hint_cold_[i], kHintCold, __ATOMIC_RELAXED);
+            }
+            return;
+        }
+        // Hot, a stretch at a time: the marks, one barrier, then the states
+        // (compressPage's claim has the other half of this).
+        constexpr uintptr_t kStretch = 512 * kPageSize;
+        while (a < end) {
+            const uintptr_t se = end - a > kStretch ? a + kStretch : end;
+            for (uintptr_t p = a; p < se; p += kPageSize) {
+                const size_t i = (p - b) / kPageSize;
+                if (states_->get(i) == PageState::EMPTY) continue;
+                __atomic_store_n(&hint_cold_[i], kHintHot, __ATOMIC_RELAXED);
+                accessed_[i].store(true, std::memory_order_relaxed);
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            for (uintptr_t p = a; p < se; p += kPageSize) {
+                const size_t i = (p - b) / kPageSize;
+                const PageState st = states_->get(i);
+                if (st == PageState::EMPTY) continue;
+                if (st == PageState::ACTIVE && !(read_armed_ && read_armed_[i])) continue;
+                if (st == PageState::COMPRESSED || st == PageState::COMPRESSING ||
+                    st == PageState::COMPRESSED_SHADOW) {
+                    // What could not be brought back quietly (the VMA cap, a
+                    // page still with its worker) goes through the handler.
+                    if (!hintRestore(i)) vm::touchByteWritable(p);
+                    continue;
+                }
+                (void)*reinterpret_cast<volatile const unsigned char*>(p);
+            }
+            a = se;
+        }
+    }
+
+    // smash_hint_hot on a page that is compressed, in shadow, or on its way
+    // there (the lock is the worker's until it is). As the kill switch's
+    // drain does it, and for its reason: the page was not used, so this is
+    // no fault back. A unit compressed whole comes back whole. True: the
+    // page is resident and writable.
+    bool hintRestore(size_t i) {
+        if (unitWhole(i)) {
+            PageState ust = PageState::EMPTY;
+            if (restoreUnit(i, ust, /*quiet=*/true)) return true;
+        }
+        locks_->lock(i);
+        bool ok = false;
+        const PageState st = states_->get(i);
+        if (st == PageState::COMPRESSED) {
+            ok = drainCompressedLocked(i);
+        } else if (st == PageState::COMPRESSED_SHADOW) {
+            // The frame is the truth: the blob goes, nothing is restored.
+            if (makeResidentPageWritable(i, vm_->pageAddress(i))) {
+                releaseBlob(i);
+                compressed_[i] = {};
+                if (shadow_tick_) shadow_tick_[i] = 0;
+                if (page_tier_) page_tier_[i] = kTierNone;
+                cold_count_[i] = 0;
+                pstats::onExit(i, pstats::kShadowDiscard);
+                states_->set(i, PageState::ACTIVE);   // last: see releaseCompressedPages
+                ok = true;
+            }
+        } else {
+            ok = st == PageState::ACTIVE;
+        }
+        locks_->unlock(i);
+        return ok;
+    }
+
+    // smash_get_stats. Read from what the report and the stats line read:
+    // the live bitmap, the stores' own byte count, the run's counters.
+    struct ApiStats {
+        uint64_t managed_bytes = 0, compressed_pages = 0, compressed_bytes = 0,
+                 stored_bytes = 0, compressions = 0, decompress_faults = 0;
+    };
+    ApiStats apiStats() const {
+        ApiStats a;
+        const PageSnapshot ps = snapshotPages();
+        a.managed_bytes = static_cast<uint64_t>(ps.managed) * kPageSize;
+        a.compressed_pages = ps.compressed;
+        a.compressed_bytes = static_cast<uint64_t>(ps.compressed) * kPageSize;
+        a.stored_bytes = ps.stored_bytes;
+        a.compressions = pc_.cp_stored.load(std::memory_order_relaxed);
+        a.decompress_faults = pc_.f_compressed.load(std::memory_order_relaxed);
+        return a;
     }
 
     // smash_migrate_hint / smash_migrate_map (see mig_on_). The first call
