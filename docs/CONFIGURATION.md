@@ -97,6 +97,16 @@ See [agents/safety.md](../agents/safety.md) for the mechanism and what it guaran
 
 C API (`include/smash/smash.h`): `smash_disable()`, `smash_enable()`, `smash_safety_status()`.
 
+## Peak memory
+
+Both are off unless set. See [PEAK.md](PEAK.md).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SMASH_EAGER_FILL=1` | off | During a bulk load (the heap growing by 4 MiB or 1/64 of itself per second), a page that has gone one second unwritten is treated as cold at once instead of after the cold threshold. For loads that write their data once. |
+| `SMASH_EAGER_FILL_TAIL=N` | 1 | Seconds eager fill stays on after the heap stops growing (0..60). |
+| `SMASH_PEAK_GUARD=1` | off | When much memory goes cold at once, compress only as fast as keeps the process under its own peak (`VmHWM`), at least 4 MiB of compressed data a second. |
+
 ## Containers (cgroup v2 memory limits)
 
 At start smash looks for a memory limit on the process's cgroup and its ancestors. With none, nothing here applies.

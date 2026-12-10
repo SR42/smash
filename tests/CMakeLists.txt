@@ -880,6 +880,29 @@ function(smash_add_preload_test name target)
   set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
 endfunction()
 
+# SMASH_EAGER_FILL and SMASH_PEAK_GUARD (opt-in; from upstream #125). The
+# fill test runs at the default cold timeout in both modes, as upstream's;
+# the other three are this branch's (see peak_fill_test.cpp).
+add_executable(peak_fill_test peak_fill_test.cpp)
+set_target_properties(peak_fill_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(peak_fill_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+smash_add_preload_test(test_peak_fill peak_fill_test
+  ENV "SMASH_LARGE_ONLY=0" "SMASH_EAGER_FILL=1")
+smash_add_preload_test(test_peak_fill_large_only peak_fill_test
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_EAGER_FILL=1")
+smash_add_preload_test(test_peak_fill_back peak_fill_test ARGS back
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_EAGER_FILL=1" "SMASH_COLD_TIMEOUT_SEC=6")
+smash_add_preload_test(test_peak_fill_reuse peak_fill_test ARGS reuse
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_EAGER_FILL=1")
+foreach(_m twice ahead second drain)
+  smash_add_preload_test(test_peak_fill_${_m} peak_fill_test ARGS ${_m}
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_EAGER_FILL=1")
+endforeach()
+smash_add_preload_test(test_peak_fill_late peak_fill_test ARGS late
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_EAGER_FILL=1")
+smash_add_preload_test(test_peak_guard peak_fill_test ARGS guard TIMEOUT 180
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_PEAK_GUARD=1" "SMASH_COLD_TIMEOUT_SEC=2")
+
 add_executable(kill_switch_test kill_switch_test.cpp)
 set_target_properties(kill_switch_test PROPERTIES CXX_STANDARD 20)
 target_link_libraries(kill_switch_test PRIVATE ${CMAKE_DL_LIBS})

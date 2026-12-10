@@ -2776,6 +2776,11 @@ public:
         *skips = compressor_.vmaBudgetSkips();
         return true;
     }
+    bool peakInfo(CompressorThread::PeakInfo* out) const {
+        if (!compression_inited_ || !out) return false;
+        *out = compressor_.peakInfo();
+        return true;
+    }
     bool cgroupInfo(CompressorThread::CgroupInfo* out) const {
         if (!compression_inited_ || !out) return false;
         *out = compressor_.cgroupInfo();

@@ -1843,6 +1843,28 @@ int smash_shadow_cap_info(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max,
     return ok ? 0 : -1;
 }
 
+// Diagnostic / test hook (not public API): SMASH_EAGER_FILL and
+// SMASH_PEAK_GUARD. flags: bit 0 the heap is growing, bit 1 eager fill is on
+// this tick, bit 2 the guard is on this tick. counters[0..4]: idle counts
+// raised to the floor, of those pages compressed, of those seen resident
+// again, pages the guard turned away, and the guard's budget in bytes at the
+// start of the last tick.
+extern "C" __attribute__((visibility("default")))
+int smash_peak_info(unsigned* flags, uint64_t counters[5]) {
+    smash::CompressorThread::PeakInfo p;
+    auto* heap = SmashRedirect::getHeap();
+    const bool ok = heap && heap->peakInfo(&p);
+    if (flags) *flags = (p.growing ? 1u : 0u) | (p.eager_on ? 2u : 0u) | (p.guard_on ? 4u : 0u);
+    if (counters) {
+        counters[0] = p.raised;
+        counters[1] = p.compressed;
+        counters[2] = p.back;
+        counters[3] = p.guard_turned_away;
+        counters[4] = static_cast<uint64_t>(p.guard_budget);
+    }
+    return ok ? 0 : -1;
+}
+
 // Diagnostic / test hook (not public API): SMASH_CGROUP's state. *level is -1
 // when the policy is off (no memory limit on the cgroup chain, or
 // SMASH_CGROUP=0), else 0 none, 1 elevated, 2 critical; counters[0..3] are the

@@ -2107,8 +2107,165 @@ private:
     std::atomic<uint64_t> shadow_turned_away_{0};
 
     bool shadowCapSpent() const {
-        return shadow_cap_on_.load(std::memory_order_relaxed) &&
-               shadow_budget_.load(std::memory_order_relaxed) <= 0;
+        return (shadow_cap_on_.load(std::memory_order_relaxed) &&
+                shadow_budget_.load(std::memory_order_relaxed) <= 0) ||
+               guardSpent();
+    }
+    // n pages found shadowCapSpent(): counted for whichever budget was spent.
+    void noteShadowTurnedAway(uint64_t n) {
+        if (shadow_cap_on_.load(std::memory_order_relaxed) &&
+            shadow_budget_.load(std::memory_order_relaxed) <= 0)
+            shadow_turned_away_.fetch_add(n, std::memory_order_relaxed);
+        if (guardSpent()) guard_turned_away_.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    // ── Peak guard (SMASH_PEAK_GUARD=1, opt-in; from upstream #125) ───────
+    // A cold wave must not lift RSS above the process's own high-water mark.
+    // The shadow cap bounds the blobs in shadow at an eighth of the heap, and
+    // when the wave comes at the end of a fill that eighth is all above the
+    // peak. With the guard a tick may put into shadow only as many blob
+    // bytes as lie between RSS and the high-water mark, and never fewer than
+    // kMinShadowCap. Reclaimed frames widen the room, so the wave grows from
+    // tick to tick instead of arriving at once. Deferred reclaim only (in
+    // the other mode a page's frame goes when its blob comes), and not in
+    // observe mode, where RSS says nothing of what a run would hold.
+    bool cfg_peak_guard_ = false;
+    std::atomic<bool> guard_on_{false};           // this tick
+    std::atomic<int64_t> guard_budget_{0};        // blob bytes that may still go to shadow this tick
+    std::atomic<int64_t> guard_budget_last_{0};   // what the last tick started with
+    std::atomic<uint64_t> guard_turned_away_{0};
+    bool guardSpent() const {
+        return guard_on_.load(std::memory_order_relaxed) &&
+               guard_budget_.load(std::memory_order_relaxed) <= 0;
+    }
+    // The process's high-water mark of resident memory in KiB, 0 if unknown.
+    static uint64_t hwmKb() {
+#if defined(__linux__)
+        const int fd = static_cast<int>(::syscall(SYS_openat, AT_FDCWD, "/proc/self/status",
+                                                  O_RDONLY | O_CLOEXEC));
+        if (fd < 0) return 0;
+        char buf[2048];   // VmHWM is in the first kilobyte
+        const ssize_t n = ::syscall(SYS_read, fd, buf, sizeof(buf) - 1);
+        ::syscall(SYS_close, fd);
+        if (n <= 0) return 0;
+        buf[n] = '\0';
+        const char* p = std::strstr(buf, "VmHWM:");
+        if (!p) return 0;
+        p += 6;
+        while (*p == ' ' || *p == '\t') ++p;
+        uint64_t kb = 0;
+        for (; *p >= '0' && *p <= '9'; ++p) kb = kb * 10 + static_cast<uint64_t>(*p - '0');
+        return kb;
+#elif defined(__APPLE__)
+        mach_task_basic_info_data_t info;
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                      reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+            return 0;
+        return info.resident_size_max / 1024;
+#else
+        return 0;
+#endif
+    }
+    // Coordinator, after Phase B, with the shadow budget.
+    void armPeakGuard(bool ran) {
+        guard_on_.store(false, std::memory_order_relaxed);
+        if (!ran || !cfg_peak_guard_ || obs_stage_) return;
+        const uint64_t hwm = hwmKb(), rss = residentKb();
+        if (!hwm || !rss) return;   // unknown: no guard, rather than a guess
+        int64_t room = hwm > rss ? static_cast<int64_t>((hwm - rss) * 1024) : 0;
+        if (room < kMinShadowCap) room = kMinShadowCap;
+        guard_budget_last_.store(room, std::memory_order_relaxed);
+        guard_budget_.store(room, std::memory_order_relaxed);
+        guard_on_.store(true, std::memory_order_relaxed);
+    }
+
+    // ── Eager fill (SMASH_EAGER_FILL=1, opt-in; from upstream #125) ───────
+    // A bulk load writes each page once and moves on, and none of it is
+    // cold until the cold timeout after its last write: the process peaks
+    // at the whole fill, uncompressed. While the committed heap grows fast
+    // (updateGrowth), a page that a scan reports written for the first time
+    // is a fill page (fill_mark_). A fill page that then goes one whole tick
+    // unwritten has its idle count raised to the cold floor, once, and from
+    // there it is any cold page: the read check, every back-off and both
+    // gates apply, and the ROI gate sees a page at its floor.
+    //
+    // Written, not seen: a block is allocated before it is filled, and its
+    // pages are live from the allocation on. Marked when first seen (as
+    // upstream marks them), all 192 MiB of a block filled over 8 s were
+    // raised in the first tick and compressed unwritten, and every write
+    // after that was a fault on a compressed page: 37 thousand of them, and
+    // three times the fill's system time (test_peak_fill_ahead).
+    //
+    // Upstream compresses a fill page at a floor of 1, through a flag it
+    // carries from Phase 2 into compressPage. Here the page takes the way a
+    // cold hint takes (hint_cold_), so it also goes through the read check:
+    // a fill page that is read all the time is not compressed.
+    //
+    // A page compressed after the raise is an eager one until it has stayed
+    // compressed for kRcDecayColdTicks (it then counts as kept for its
+    // bucket, like any page) or is seen resident again. The latter is a
+    // page that came back: counted, and its fault does not count against
+    // its bucket, whose verdict is about pages that waited out the floor.
+    // Once more than a quarter of the eager compressions have come back (of
+    // at least kEagerSelfCheckMin), the raise stops for the rest of the
+    // process. Upstream counts a fault back at any later time, so a load
+    // that is served from for hours afterwards switches eager fill off and
+    // its pages never count for their bucket.
+    enum : uint8_t { kFillUnseen = 0, kFillSeen = 1, kFillPage = 2, kFillRaised = 3, kFillEagerDone = 4 };
+    bool cfg_eager_fill_ = false;
+    uint32_t cfg_eager_tail_ticks_ = 1;      // SMASH_EAGER_FILL_TAIL: ticks it stays on after growth stops
+    uint8_t* fill_mark_ = nullptr;           // per page; null unless SMASH_EAGER_FILL=1
+    std::atomic<bool> growth_active_{false}; // the coordinator's, read by the phases
+    std::atomic<bool> eager_on_{false};
+    uint32_t growth_quiet_ticks_ = 0;
+    size_t growth_prev_committed_ = 0;
+    std::atomic<uint64_t> eager_raised_{0};      // counts raised to the floor
+    std::atomic<uint64_t> eager_compressed_{0};  // of those, compressed
+    std::atomic<uint64_t> eager_refaulted_{0};   // of those, seen resident again
+    static constexpr size_t kGrowthMinPages = (size_t{4} << 20) / kPageSize;   // 4 MiB a tick
+    static constexpr uint64_t kEagerSelfCheckMin = 256;
+
+    // Coordinator, before Phase 1: is the heap in a fill?
+    void updateGrowth(size_t committed) {
+        const size_t prev = growth_prev_committed_;
+        growth_prev_committed_ = committed;
+        const size_t need = std::max(kGrowthMinPages, prev / 64);
+        const bool growing = committed > prev && committed - prev >= need;
+        growth_active_.store(growing, std::memory_order_relaxed);
+        growth_quiet_ticks_ = growing ? 0 : growth_quiet_ticks_ + 1;
+        const uint64_t done = eager_compressed_.load(std::memory_order_relaxed);
+        const uint64_t back = eager_refaulted_.load(std::memory_order_relaxed);
+        const bool thrashing = done >= kEagerSelfCheckMin && back * 4 > done;
+        eager_on_.store(!thrashing && growth_quiet_ticks_ <= cfg_eager_tail_ticks_,
+                        std::memory_order_relaxed);
+    }
+
+    // Phase 1, a resident page (fill_mark_ is set), before this scan's
+    // report is taken. eager_to: what a raise sets the count to.
+    void fillTrack(size_t i, bool growing, bool eager, uint8_t eager_to) {
+        const uint8_t m = __atomic_load_n(&fill_mark_[i], __ATOMIC_RELAXED);
+        uint8_t to = m;
+        if (m == kFillEagerDone) {
+            // Resident again after an eager compression: faulted back, or
+            // written while its frame was still there. Not written once.
+            eager_refaulted_.fetch_add(1, std::memory_order_relaxed);
+            to = kFillSeen;
+        } else if (m == kFillPage && !growing && !eager) {
+            to = kFillSeen;   // the fill is over: the page waits like any other
+        } else if (m == kFillRaised && cold_count_[i] < eager_to) {
+            // Its count has been started again since the raise (an access, a
+            // compression that failed): whatever compresses it later is not
+            // the raise. A raised page whose count stands stays one after
+            // the fill is over, until it is compressed: made an ordinary
+            // page then, the last second of every fill came back against
+            // its bucket.
+            to = kFillSeen;
+        }
+        if (to != m) __atomic_store_n(&fill_mark_[i], to, __ATOMIC_RELAXED);
+    }
+    bool eagerPage(size_t i) const {
+        return fill_mark_ && __atomic_load_n(&fill_mark_[i], __ATOMIC_RELAXED) == kFillEagerDone;
     }
     // Coordinator, after Phase B (ran: Phase B ran this tick in deferred mode).
     void armShadowBudget(bool ran, size_t committed) {
@@ -2126,6 +2283,26 @@ private:
         shadow_budget_.store(cap - out, std::memory_order_relaxed);
         shadow_cap_on_.store(true, std::memory_order_relaxed);
     }
+public:
+    // Test hook (smash_peak_info): eager fill and the peak guard.
+    struct PeakInfo {
+        bool growing = false, eager_on = false, guard_on = false;
+        uint64_t raised = 0, compressed = 0, back = 0, guard_turned_away = 0;
+        int64_t guard_budget = 0;
+    };
+    PeakInfo peakInfo() const {
+        PeakInfo p;
+        p.growing = growth_active_.load(std::memory_order_relaxed);
+        p.eager_on = eager_on_.load(std::memory_order_relaxed);
+        p.guard_on = guard_on_.load(std::memory_order_relaxed);
+        p.raised = eager_raised_.load(std::memory_order_relaxed);
+        p.compressed = eager_compressed_.load(std::memory_order_relaxed);
+        p.back = eager_refaulted_.load(std::memory_order_relaxed);
+        p.guard_turned_away = guard_turned_away_.load(std::memory_order_relaxed);
+        p.guard_budget = guard_budget_last_.load(std::memory_order_relaxed);
+        return p;
+    }
+private:
 
     // CPU time the default workers have spent in this tick's phases so far
     // (reset at the start of a tick), when this tick and the one before it
@@ -2556,6 +2733,12 @@ private:
         const uint8_t hint_to = static_cast<uint8_t>(
             cold_floor > 255 ? 254 : cold_floor > 1 ? cold_floor - 1 : 0);
         const bool placement_tags = g_tag_density || g_refault_probation;
+        // SMASH_EAGER_FILL: see fill_mark_.
+        uint8_t* const fill = fill_mark_;
+        const bool fill_growing = growth_active_.load(std::memory_order_relaxed);
+        const bool fill_eager = eager_on_.load(std::memory_order_relaxed);
+        const uint8_t eager_to = static_cast<uint8_t>(cold_floor > 254 ? 254 : cold_floor);
+        uint64_t n_raised = 0;
         size_t grp = ~size_t{0};
         size_t gbuf[kMaxWatchGroup];
         size_t gn = 0;
@@ -2582,6 +2765,7 @@ private:
             if (st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) {
                 ++n_resident;
                 if (settle_ticks_[i]) settle_ticks_[i] = 0;
+                if (fill) [[unlikely]] fillTrack(i, fill_growing, fill_eager, eager_to);
                 if (idle_track && !idleSliceDue(i)) {
                     if (placement_tags) [[unlikely]] publishPlacementTag(i);
                     return;
@@ -2678,6 +2862,11 @@ private:
                     // refill the page's holes with hot objects.
                     cold_count_[i] = (g_refault_probation && restore_mark_[i])
                         ? refaultColdStart() : 0;
+                    // Eager fill: the first scan to report the page written
+                    // decides whether it is a fill page (see fill_mark_).
+                    if (fill && __atomic_load_n(&fill[i], __ATOMIC_RELAXED) == kFillUnseen) [[unlikely]]
+                        __atomic_store_n(&fill[i], uint8_t{fill_growing ? kFillPage : kFillSeen},
+                                         __ATOMIC_RELAXED);
                     // Access can change contents — the incompressibility
                     // verdict behind the ratio-gate backoff is stale.
                     if (!own_read) compress_fail_count_[i] = 0;
@@ -2715,6 +2904,14 @@ private:
                     // stop at the floor for a read check.
                     cold_count_[i] = idle_track ? advanceColdBy(prev, idle_scan_elapsed_, 0)
                                                 : advanceCold(prev, cold_floor);
+                    // Eager fill: a fill page that has gone a tick unwritten
+                    // is at the floor now, once (see fill_mark_).
+                    if (fill && fill_eager && cold_count_[i] < eager_to &&
+                        __atomic_load_n(&fill[i], __ATOMIC_RELAXED) == kFillPage) [[unlikely]] {
+                        cold_count_[i] = eager_to;
+                        __atomic_store_n(&fill[i], uint8_t{kFillRaised}, __ATOMIC_RELAXED);
+                        ++n_raised;
+                    }
                     // No decay here: an idle ACTIVE page is serving the wait
                     // the back-off imposed, and decaying during it cut every
                     // wait to kRcDecayColdTicks (see decayRecompressCount).
@@ -2732,6 +2929,12 @@ private:
                     if (s >= static_cast<uint32_t>(kRcDecayColdTicks)) {
                         const size_t bidx = bucketOfPage(i);
                         if (bidx < kBucketTableLen) noteBucketOutcome(bidx, false);
+                        // An eager page that has stayed is a cold page like
+                        // any other from here: it has just counted as one
+                        // for its bucket, and a fault back later is not the
+                        // raise's doing (see fill_mark_).
+                        if (fill && __atomic_load_n(&fill[i], __ATOMIC_RELAXED) == kFillEagerDone) [[unlikely]]
+                            __atomic_store_n(&fill[i], uint8_t{kFillSeen}, __ATOMIC_RELAXED);
                     }
                 }
                 if (draining_regions_) moveBlobOutOfDraining(i);
@@ -2745,6 +2948,7 @@ private:
             if (placement_tags) [[unlikely]] publishPlacementTag(i);
         });
         finishGroup();
+        if (n_raised) eager_raised_.fetch_add(n_raised, std::memory_order_relaxed);
         pcAdd(pc_.p1_accessed, n_accessed);
         pcAdd(pc_.p1_idle, n_idle);
         if (adaptive_ref_pages_) p1_resident_acc_.fetch_add(n_resident, std::memory_order_relaxed);
@@ -3223,7 +3427,7 @@ private:
         auto flushCompress = [&] {
             if (n_cmp == 0) return;
             if (shadowCapSpent()) {   // before the batch is made readable for nothing
-                shadow_turned_away_.fetch_add(n_cmp, std::memory_order_relaxed);
+                noteShadowTurnedAway(n_cmp);
                 n_cmp = 0;
                 charge_run_end = ~size_t{0};
                 return;
@@ -4215,7 +4419,7 @@ private:
 
         // Shadow cap: see shadow_budget_. Every path to here is a tick's.
         if (!worker.unit_mode && shadowCapSpent()) [[unlikely]] {
-            shadow_turned_away_.fetch_add(1, std::memory_order_relaxed);
+            noteShadowTurnedAway(1);
             return false;
         }
 
@@ -5017,9 +5221,17 @@ private:
             worker.sc_stats[stats_idx].compress_count.fetch_add(1, std::memory_order_relaxed);
         }
 
+        // SMASH_EAGER_FILL: compressed after its count was raised.
+        if (fill_mark_ && __atomic_load_n(&fill_mark_[page_idx], __ATOMIC_RELAXED) == kFillRaised) [[unlikely]] {
+            __atomic_store_n(&fill_mark_[page_idx], uint8_t{kFillEagerDone}, __ATOMIC_RELAXED);
+            eager_compressed_.fetch_add(1, std::memory_order_relaxed);
+        }
+
         if (deferred) {
             if (alloc_size && shadow_cap_on_.load(std::memory_order_relaxed))
                 shadow_budget_.fetch_sub(static_cast<int64_t>(alloc_size), std::memory_order_relaxed);
+            if (alloc_size && guard_on_.load(std::memory_order_relaxed))
+                guard_budget_.fetch_sub(static_cast<int64_t>(alloc_size), std::memory_order_relaxed);
             shadow_tick_[page_idx] = nominal_clock_;
             states_->set(page_idx, PageState::COMPRESSED_SHADOW);
             // Still PROT_NONE (escalated): made readable in a batch by the
@@ -9650,6 +9862,7 @@ private:
         // Phase 1 range reads accessed_.
         if (write_tracker_ == WriteTracker::kYt && yt_whole_ && idleSliceDue(0)) ytScanWhole(committed);
 #endif
+        if (cfg_eager_fill_) updateGrowth(vm_->committedPages());
         dispatch(1);  // Phase 1: access tracking
         probeMigration();
 
@@ -9659,6 +9872,7 @@ private:
             dispatch(4);  // Phase B: reclaim confirmed-cold shadow pages
         }
         armShadowBudget(phase_b, committed);
+        armPeakGuard(phase_b);
 
         // Arm the Phase 2/3 VMA budget (upstream #94). The estimate already
         // carries Phase B's reclaims above (noteVmas), so no fresh read.
@@ -10629,6 +10843,15 @@ public:
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
         v = std::getenv("SMASH_SHADOW_CAP_DIV");
         cfg_shadow_cap_div_ = (v && v[0]) ? std::max(0, std::atoi(v)) : 8;
+        // Opt-in, from upstream #125: see fill_mark_ and guard_budget_.
+        v = std::getenv("SMASH_EAGER_FILL");
+        cfg_eager_fill_ = v && std::atoi(v) != 0;
+        v = std::getenv("SMASH_EAGER_FILL_TAIL");
+        if (v && v[0]) cfg_eager_tail_ticks_ = static_cast<uint32_t>(std::min(60, std::max(0, std::atoi(v))));
+        if (cfg_eager_fill_ && !fill_mark_ && vm_) fill_mark_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (!fill_mark_) cfg_eager_fill_ = false;
+        v = std::getenv("SMASH_PEAK_GUARD");
+        cfg_peak_guard_ = v && std::atoi(v) != 0;
         v = std::getenv("SMASH_LOCKED_RELEASE");
         lockfree_release_ = !(v && v[0] == '1');
         v = std::getenv("SMASH_TEST_CLAIM_DELAY_US");
@@ -11446,14 +11669,14 @@ public:
         uint64_t pcpu = ld(g.phase_cpu_ns), pwall = ld(g.phase_wall_ns);
         uint64_t hcpu = ld(g.helper_cpu_ns), ccpu = ps.coord_cpu_ns;
 
-        char buf[640];
+        char buf[768];
         int n = smash::safe_snprintf(buf, sizeof(buf),
             "tick pid=%d t_ms=%llu dt_ms=%llu L=%zu shadow=%zu blob_kb=%llu"
             " rss_kb=%llu enter=%llu rr=%llu rw=%llu sd=%llu pf=%llu rs=%llu fr=%llu"
             " proc_cpu_us=%llu comp_cpu_us=%llu phase_cpu_us=%llu"
             " phase_wall_us=%llu fault_us=%llu decomp_us=%llu"
             " psi_some_us=%llu psi_full_us=%llu load_x100=%d threads=%d"
-            " cap=%d workers=%d\n",
+            " cap=%d workers=%d eager=%llu eager_back=%llu\n",
             (int)getpid(),
             (unsigned long long)((now - pstats::g_base_ns) / 1000000),
             (unsigned long long)((now - ps.last_ns) / 1000000),
@@ -11475,7 +11698,9 @@ public:
             (unsigned long long)(psi_some - ps.last_psi_some),
             (unsigned long long)(psi_full - ps.last_psi_full),
             load_x100, countOwnThreads(), cpu_pressure_cached_cap_,
-            active_workers_);
+            active_workers_,
+            (unsigned long long)eager_compressed_.load(std::memory_order_relaxed),
+            (unsigned long long)eager_refaulted_.load(std::memory_order_relaxed));
         if (n > static_cast<int>(sizeof(buf)) - 1) n = static_cast<int>(sizeof(buf)) - 1;
         if (n > 0) (void)!write(ps.fd, buf, (size_t)n);
 
@@ -12598,6 +12823,10 @@ private:
             if (read_armed_ && read_armed_[i]) read_armed_[i] = 0;
             if (hint_on_.load(std::memory_order_relaxed) && hint_cold_[i])
                 __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);   // cold or hot
+            // Eager fill: a page the drain restored did not come back, and
+            // a raise does not outlast the count it raised.
+            if (fill_mark_ && fill_mark_[i] > kFillSeen)
+                __atomic_store_n(&fill_mark_[i], uint8_t{kFillSeen}, __ATOMIC_RELAXED);
 #ifdef __linux__
             if (idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;
 #endif
@@ -13327,7 +13556,8 @@ public:
             const bool by_alloc = states_->takeAllocReopened(i);
             if (by_alloc) pc_.f_alloc_reopen.fetch_add(1, std::memory_order_relaxed);
             else if (recompress_count_[i] < 255) recompress_count_[i]++;
-            if (!by_alloc && fault_st == PageState::COMPRESSED && bidx < kBucketTableLen)
+            // (Not an eager fill page: see fill_mark_.)
+            if (!by_alloc && fault_st == PageState::COMPRESSED && bidx < kBucketTableLen && !eagerPage(i))
                 noteBucketOutcome(bidx, true);
         }
         fl.fetch_and(static_cast<uint8_t>(~kUnitWhole), std::memory_order_seq_cst);
@@ -13514,7 +13744,11 @@ public:
             uint8_t prev_rc = recompress_count_[page_idx];
             if (!by_alloc && prev_rc < 255) recompress_count_[page_idx] = prev_rc + 1;
             if (by_alloc) pc_.f_alloc_reopen.fetch_add(1, std::memory_order_relaxed);
-            if (!by_alloc && bidx < kBucketTableLen) noteBucketOutcome(bidx, true);
+            // An eager fill page that comes back says it was not written
+            // once; it says nothing of the pages of its bucket that waited
+            // out the floor (upstream #125: counted, SQLite's cold wave came
+            // 13 s late after its hot rows had been compressed eagerly).
+            if (!by_alloc && bidx < kBucketTableLen && !eagerPage(page_idx)) noteBucketOutcome(bidx, true);
 
             // Soft-dirty ROI: classify this decompress as a WRITE re-dirty (the
             // blob was genuinely invalidated → real churn) vs a READ fault (the
@@ -13930,6 +14164,13 @@ public:
         // Read once: the loop's stores could alias a member, so the compiler
         // would load it again for every page.
         const bool observing = obs_stage_ != nullptr;
+        // SMASH_EAGER_FILL: a page freed while compressed is not one that
+        // came back when its next owner writes it. Only there: a page freed
+        // while ACTIVE keeps its mark, which costs the free nothing and
+        // changes nothing (freed space is refilled without the heap growing,
+        // so its pages are no fill pages either way; a raise whose count the
+        // free has cleared is void at the page's next scan).
+        uint8_t* const fill = fill_mark_;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
             // A page that is still ACTIVE owns no blob, and nothing about it
             // needs its lock: every way a compressor thread takes a page out
@@ -13999,6 +14240,7 @@ public:
             (void)states_->takeAllocReopened(i);
             compress_fail_count_[i] = 0;
             if (own_read_) own_read_[i] = 0;
+            if (fill && fill[i]) [[unlikely]] __atomic_store_n(&fill[i], uint8_t{kFillUnseen}, __ATOMIC_RELAXED);
             accessed_[i].store(false, std::memory_order_relaxed);
             locks_->unlock(i);
         }

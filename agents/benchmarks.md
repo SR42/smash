@@ -149,6 +149,15 @@ bash bench/bench_redis_alloc.sh
 bash bench/bench_memcached_alloc.sh
 ```
 
+## Peak RSS comparison (`bench/run_peak_compare.py`)
+
+From upstream #125. glibc against smash, `SMASH_EAGER_FILL=1`, `SMASH_PEAK_GUARD=1` and both, in randomized interleaved rounds, full and/or large-only mode. RSS is sampled from `/proc/<pid>/statm` every 20 ms until the benchmark prints `METRIC workload_done` (teardown is left out); the peak is the larger of the samples' maximum and the benchmark's own `VmHWM` (`METRIC hwm_rss_mb`); avgRSS is the area under the samples over the duration. smash runs write `SMASH_PRESSURE_LOG` and report compressions, faults back and shadow discards. Benchmarks: `sqlite` (`--sqlite-rows`, `--sqlite-batch` commits every N rows), `rss` (a paced fill written once: `--rss-total-mb`, `--rss-fill-sec`), `rocksdb`. Linux only. `bench_sqlite --batch`, `bench_rss --fill-sec` and the two METRIC lines came with it; the benchmarks' defaults are unchanged. Results: [docs/PEAK.md](../docs/PEAK.md).
+
+```
+python3 bench/run_peak_compare.py --build-dir build --bench sqlite --sqlite-rows 1000000 --runs 5 \
+    --configs glibc,smash,smash_eager,smash_guard,smash_both --modes full --json peak.json
+```
+
 ## Allocator Substrate Comparison (RQ5)
 
 Standalone benchmark measuring page compressibility across allocators:
