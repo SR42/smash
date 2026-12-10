@@ -482,6 +482,74 @@ With a 30 s timeout nothing goes cold by itself, so a compressed page was hinted
 
 19 mutants, each failing at least one of the four (results in the commit message of the port). Not covered: the hints under `idle`/`yt` and with `SMASH_THP_UNIT` (root; `hintRestore`'s unit path has never run), a cold mark on a page that is compressed before its scan (only a race sets one; the scan clears it), `SMASH_WATCH_GROUP_PAGES` (a hinted page takes its group's lowest count like any other), a hint that could not be restored quietly at the VMA cap (falls back to a touch), pages outside the arena.
 
+## Blocked fault signals and paths on compressed pages (2026-12-10, from upstream #127)
+
+Both are failures of the default path that need no `SMASH_TRACK_EXTERNAL`;
+the mechanisms are in [syscall-compat.md](syscall-compat.md).
+
+**`test_fault_signal_mask_{thread,procmask,handler,suspend,ppoll,pselect,epoll}`**
+(`tests/fault_signal_mask_test.cpp`; preloaded, `SMASH_LARGE_ONLY=1`, cold
+timeout 1 s). A 2 MiB block is waited into state COMPRESSED
+(`smash_page_info`; a timeout fails), then read with SIGSEGV and SIGBUS
+blocked in the way the mode names: on a thread started under a full mask,
+after `sigprocmask(SIG_SETMASK, full)`, in a SIGUSR1 handler installed with a
+full `sa_mask`, and in a handler that runs under the mask given to
+`sigsuspend`, `ppoll`, `pselect` and `epoll_pwait`. Each mode also checks
+that the mask in force lacks the two signals and still blocks SIGUSR2, so a
+fix that dropped the whole mask fails. Without the fix every mode dies of
+signal 11. Mutations, one per wrapper (S1 `pthread_sigmask`, S2
+`sigprocmask`, S3 `sa_mask`, S4 `sigsuspend`, S5 `ppoll`, S6 `pselect`, S7
+`epoll_pwait`), each caught by its own mode alone. S8 (only SIGSEGV taken
+out) kills nothing, since Linux raises SIGSEGV for these faults: it is caught
+by the mask check, and S9 (the whole mask dropped) by the SIGUSR2 check, both
+in the six modes that go through `FaultSignalsKept` (not `handler`, whose
+`sa_mask` is edited in `sigactionKeepingFaultSignals`).
+
+**`test_path_efault`, `test_path_efault_full`** (`tests/path_efault_test.cpp`;
+preloaded, cold timeout 1 s, `SMASH_PREFETCH_WINDOW=0` so that one case's
+restore does not bring back the next case's page). An 8 MiB block holds one
+path every 16 pages; the files, directories and links the calls need are made
+first through other strings. Once every page of the block is COMPRESSED, 63
+calls are made, each with its own path, and **each path's page is checked to
+be compressed immediately before its call** (a case whose page is not fails:
+a pass on a resident page would be a skip). Three paths start 20 bytes before
+their page's end, for the second page of `warmString` and for `opendir`,
+whose glibc implementation reads the first byte itself. Four `O_CREAT` cases
+check the created file's mode, since the open wrappers forward a variadic
+argument. Two cases are a `sockaddr_un` for `bind` and `connect`.
+
+Against the library from before the fix: 59 of 63 fail with errno 14 (all but
+`statfs`, `statfs64`, `utimensat` and `bind`). Mutations, all caught unless
+noted, with the cases that failed:
+
+| | mutation | cases |
+|---|---|---|
+| P1 | `retryPath` does not retry | all the `int` calls |
+| P2 | `warmString` reads nothing | all |
+| P3 | `warmString` stops after one page | the three two-page paths |
+| P4 | only the first path is read | `rename*`, `link*`, `symlink*`, the xattr name |
+| P5 | `retryPathPtr` does not retry | `fopen`, `fopen64`, `opendir` |
+| P6 | `freopen` does not read the path first | `freopen` |
+| P7–P10 | `open` / `open64` / `openat` / `openat64` make one call | that function's cases |
+| P11 | the `__open*_2` four make one call | those four |
+| P12 | the macro-made wrappers make one call | 27 cases |
+| P13 | `remove` makes one call | `remove` |
+| P14 | the mode argument is lost | the `O_CREAT` cases (and everything after: the test's own files are created through the wrapper) |
+| P15 | `stat` does not retry for its path | `stat` |
+| P16 | `getxattr` does not retry for the name | the xattr name |
+| P17–P19 | the `_24` / `_27` / `_228` name dropped from the version script | **survive, equivalent**: the `.symver` directive exports the alias at its version whether the script lists the name or not (`objdump -T` unchanged) |
+| P20 | `rename` not exported | `rename`; `test_symbol_versions` too |
+| P21 | `walkPathForFault` reads nothing | `statfs`, `statfs64`, `utimensat` |
+| P22 | `connect` makes one call | `connect` |
+| P23–P25 | the `.symver` aliases removed (`openat`; the `__open*_2` four; the other `*at` calls and `renameat2`) | those functions; `test_symbol_versions` too |
+
+Not tested: the wrappers' raw-system-call fallbacks (taken only while a
+`dlsym` of the same thread is in flight), `SMASH_NO_SYSCALL_WRAP=1` beyond one
+run by hand (46 of 61 calls fail there, as they should), aarch64 (every one
+of these functions is at the base version there), and a path on a page that
+is watched rather than compressed (`SMASH_SOFTDIRTY=0`: PROT_READ does not
+stop the kernel's read).
+
 ## Eager fill and the peak guard (2026-12-10, from upstream #125)
 
 Mechanism and measurements: CLAUDE.md, "The peak", and [docs/PEAK.md](../docs/PEAK.md). One program, `peak_fill_test.cpp`, preloaded, 1 MiB blocks (arena blocks in both modes), a mode per registration. The counters come from `smash_peak_info` (pages raised, compressed after a raise, come back; the guard's turned-away pages), page states from `smash_page_info`. **Every block is allocated from one call site** (`block()`, noinline): what a bucket has learned is asserted, and blocks from two call sites are in two arenas three times out of four. The first version of `back` allocated from two loops, and whether it could fail depended on where the linker put them.

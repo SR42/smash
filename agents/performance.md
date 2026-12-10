@@ -1123,6 +1123,26 @@ commit before it has `xxfree` and `xxmalloc` both 32 bytes in (8.6 ns).
 Not measured: other processors, and the alloc8 wrappers (`malloc`, `free`)
 in front of the entries, which are not pinned.
 
+### 64 KiB churn moves 5 % with the link layout (2026-12-10)
+
+The commit that added the path wrappers (upstream #127) changes nothing a
+64 KiB `malloc`+`free` runs, and the pair went from 34.6 to 36.5 ns (11
+interleaved runs, ranges apart). The hot functions (`LargeAlloc::allocate`,
+`deallocate`, `PageMap::set`, `mallocSlow`, `freeFull`) have the same
+instructions and the same offset in their cache line in both libraries;
+branch, L1 and TLB misses are the same, and only the instructions per cycle
+differ (3.89 against 3.67). What moved is their distance: twelve PLT entries
+went away (libsmash defines `open`, `rename` and the others itself now), so
+part of `.text` moved by 0xf40 and the rest by 0x1000. The same sources with
+192 bytes of text that nothing calls appended to `smash_heap.cpp` measure
+34.6 ns again; with 2 KiB appended where it moves nothing hot, 36.5.
+
+So a difference of this size on this benchmark between two builds is not
+evidence about either: compare with a padded build before looking for a
+cause. The mechanism (which pair of functions collides, and in what) was not
+looked for, and nothing pins the layout.
+
+
 ## A read-only flag beside a written counter, and threadtest's two speeds (2026-12-09)
 
 With the placement policies compiled in (`-DSMASH_PLACEMENT_EXPERIMENTS`) and

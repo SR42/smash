@@ -95,6 +95,24 @@ inline void walkUnsizedForFault(const void* buf, size_t max_pages, VmRegion* vm)
     }
 }
 
+// A NUL-terminated string the kernel copies by itself (a path): read it up
+// to its terminator, so that each page of it that is compressed or watched
+// faults here, in user mode, and comes back. True when the string starts in
+// smash's memory. Stops, like walkUnsizedForFault, at a page smash could not
+// bring back, and after three pages (a path is at most one page long).
+inline bool warmString(const char* s, VmRegion* vm) {
+    if (!s || !vm) return false;
+    auto p = reinterpret_cast<uintptr_t>(s);
+    if (!vm->contains(p)) return false;
+    for (int pages = 0; pages < 3; ++pages) {
+        if (!vm->contains(p) || vm->pageIndex(p) >= vm->committedPages()) break;
+        const uintptr_t end = (p | (static_cast<uintptr_t>(kPageSize) - 1)) + 1;
+        for (; p < end; ++p)
+            if (*reinterpret_cast<const volatile char*>(p) == 0) return true;
+    }
+    return true;
+}
+
 inline void walkIovecForFault(const struct iovec* iov, int iovcnt, VmRegion* vm) {
     for (int i = 0; i < iovcnt; ++i) {
         if (iov[i].iov_base && iov[i].iov_len)
@@ -123,6 +141,37 @@ inline auto retryWithDecompress(Syscall syscall, Walk walk)
         }
         ret = syscall();
     }
+    return ret;
+}
+
+} // namespace smash::vm
+namespace smash { extern VmRegion* g_smash_vm_region; }
+namespace smash::vm {
+inline VmRegion* pathRegion() { return ::smash::g_smash_vm_region; }
+
+// A call that takes one or two paths. The kernel copies a path before it does
+// anything else (getname), so EFAULT from a path that is on a compressed or
+// watched page means nothing has happened and the call can be made again once
+// the string has been read (warmString). Costs nothing until a call fails.
+// Path strings were not covered by the buffer retries: open(), rename() and
+// stat() of a name kept in a heap string that had gone cold failed with "Bad
+// address" (from upstream #127, which warms every path before every call).
+template <typename Call>
+inline auto retryPath(Call call, const char* a, const char* b = nullptr) -> decltype(call()) {
+    auto ret = call();
+    if (ret == -1 && errno == EFAULT) {
+        VmRegion* vm = pathRegion();
+        const bool wa = warmString(a, vm), wb = warmString(b, vm);
+        if (wa || wb) ret = call();
+    }
+    return ret;
+}
+
+// The same for a call that returns a pointer (fopen, opendir).
+template <typename Call>
+inline auto retryPathPtr(Call call, const char* a) -> decltype(call()) {
+    auto ret = call();
+    if (!ret && errno == EFAULT && warmString(a, pathRegion())) ret = call();
     return ret;
 }
 

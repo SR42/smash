@@ -1140,6 +1140,31 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_tick_cadence_idle PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# SIGSEGV and SIGBUS are never blocked: a compressed page comes back on a
+# thread, or in a handler, that blocks every signal (from upstream #127; see
+# agents/tests.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fault_signal_mask_test fault_signal_mask_test.cpp)
+  set_target_properties(fault_signal_mask_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(fault_signal_mask_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  foreach(_m thread procmask handler suspend ppoll pselect epoll)
+    smash_add_preload_test(test_fault_signal_mask_${_m} fault_signal_mask_test ARGS ${_m}
+      ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+  endforeach()
+endif()
+
+# A path string on a compressed page: the kernel copies it itself and the call
+# fails with EFAULT (from upstream #127; see agents/tests.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(path_efault_test path_efault_test.cpp)
+  set_target_properties(path_efault_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(path_efault_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_path_efault path_efault_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH_WINDOW=0")
+  smash_add_preload_test(test_path_efault_full path_efault_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH_WINDOW=0")
+endif()
+
 # The first soft-dirty scan after the tracker's probe (whose clear took the
 # soft-dirty bit of every page written until then) reads a page that is in
 # memory as written. See agents/tests.md.

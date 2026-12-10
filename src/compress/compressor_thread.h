@@ -8444,7 +8444,10 @@ private:
     // the file cannot be opened or the write fails.
     bool writeViaMem([[maybe_unused]] void* page_addr, [[maybe_unused]] const void* src) {
 #ifdef __linux__
-        if (self_mem_fd_ < 0) self_mem_fd_ = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        // (A raw openat: this can run in the fault handler, and open() is a
+        // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
+        if (self_mem_fd_ < 0)
+            self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
         if (self_mem_fd_ < 0) return false;
         // pwrite handles partial writes by looping; a page is small enough
         // that one call almost always suffices, but loop to be safe.
@@ -10532,7 +10535,7 @@ public:
         // call open() (which may trigger PLT resolution on a compressed page).
 #ifdef __linux__
         if (self_mem_fd_ < 0)
-            self_mem_fd_ = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+            self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
 #endif
 
         // Initialize ROI model (auto-calibrate throughput, read env vars)

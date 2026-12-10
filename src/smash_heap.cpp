@@ -1230,6 +1230,40 @@ extern "C" int smash_munmap(void* addr, size_t len) {
     return reinterpret_cast<munmap_fn>(smash_interpose_smash_munmap.original)(addr, len);
 }
 
+// ── pthread_sigmask / sigprocmask ────────────────────────────────────────
+// Never let a thread block SIGSEGV/SIGBUS: a synchronous fault on a thread
+// that blocks them is not delivered to smash's handler, and the process dies
+// (jemalloc's background thread blocks every signal). From upstream #127, as
+// it is; see FaultSignalsKept in linux_syscall_wrappers.cpp, which covers
+// more calls on Linux.
+using sigmask_fn = int(*)(int, const sigset_t*, sigset_t*);
+namespace {
+inline const sigset_t* keepFaultSignals(int how, const sigset_t* set, sigset_t* copy) {
+    if (!set || how == SIG_UNBLOCK) return set;
+    if (!sigismember(set, SIGSEGV) && !sigismember(set, SIGBUS)) return set;
+    *copy = *set;
+    sigdelset(copy, SIGSEGV);
+    sigdelset(copy, SIGBUS);
+    return copy;
+}
+}  // namespace
+
+extern "C" int smash_pthread_sigmask(int how, const sigset_t* set, sigset_t* old);
+SMASH_INTERPOSE(smash_pthread_sigmask, pthread_sigmask);
+extern "C" int smash_pthread_sigmask(int how, const sigset_t* set, sigset_t* old) {
+    sigset_t copy;
+    return reinterpret_cast<sigmask_fn>(smash_interpose_smash_pthread_sigmask.original)(
+        how, keepFaultSignals(how, set, &copy), old);
+}
+
+extern "C" int smash_sigprocmask(int how, const sigset_t* set, sigset_t* old);
+SMASH_INTERPOSE(smash_sigprocmask, sigprocmask);
+extern "C" int smash_sigprocmask(int how, const sigset_t* set, sigset_t* old) {
+    sigset_t copy;
+    return reinterpret_cast<sigmask_fn>(smash_interpose_smash_sigprocmask.original)(
+        how, keepFaultSignals(how, set, &copy), old);
+}
+
 // ── mach_vm_allocate / mach_vm_deallocate ────────────────────────────────────
 //
 // SpiderMonkey on macOS uses mach_vm_allocate (not POSIX mmap) for its GC

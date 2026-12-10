@@ -46,6 +46,7 @@
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include <sys/mman.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -92,6 +93,36 @@ static const bool g_syscall_wrap_disabled = [] {
 // Passthrough macro: if syscall wrapping disabled or real not resolved, call through
 #define SMASH_PASSTHROUGH_IF_DISABLED(name, ...) \
     if (g_syscall_wrap_disabled && real_##name) return real_##name(__VA_ARGS__)
+
+// SIGSEGV and SIGBUS are never blocked. smash restores a compressed page from
+// its fault handler, and a synchronous fault on a thread that has the signal
+// blocked is not delivered: the kernel puts the action back to SIG_DFL and
+// kills the process. Three ordinary ways to get there, each measured on a
+// 2 MiB malloc'd block that had been compressed:
+//   - a thread started while its creator had every signal blocked (how
+//     jemalloc starts its background thread, and what any library does that
+//     wants signals handled elsewhere);
+//   - a handler installed with sigfillset(&sa.sa_mask);
+//   - a handler that runs during sigsuspend/ppoll/pselect/epoll_pwait with
+//     everything but its own signal blocked.
+// So every mask an application hands to libc loses the two (from upstream
+// #127 for pthread_sigmask and sigprocmask; the rest is this branch's).
+// Blocking a synchronous fault cannot postpone it, so what changes for the
+// application is that a SIGSEGV or SIGBUS sent with kill() is not held
+// pending, and that the mask it reads back lacks them. A mask set by a raw
+// system call is not seen here.
+struct FaultSignalsKept {
+    sigset_t copy;
+    const sigset_t* set;
+    explicit FaultSignalsKept(const sigset_t* s) : set(s) {
+        if (s && (sigismember(s, SIGSEGV) == 1 || sigismember(s, SIGBUS) == 1)) {
+            copy = *s;
+            sigdelset(&copy, SIGSEGV);
+            sigdelset(&copy, SIGBUS);
+            set = &copy;
+        }
+    }
+};
 
 // Check if ANY part of a buffer range is in Smash-managed memory.
 // Only return true if the buffer actually needs warming.
@@ -399,6 +430,8 @@ SMASH_VISIBLE int __ppoll_chk(struct pollfd* fds, nfds_t nfds,
                               const struct timespec* timeout,
                               const sigset_t* ss, size_t fdslen) {
     if (!g_real_ppoll_chk) return ppoll(fds, nfds, timeout, ss);
+    const FaultSignalsKept kept(ss);
+    ss = kept.set;
     if (g_syscall_wrap_disabled) return g_real_ppoll_chk(fds, nfds, timeout, ss, fdslen);
     return smash::vm::retryWith1Buf(
         [&] { return g_real_ppoll_chk(fds, nfds, timeout, ss, fdslen); },
@@ -415,9 +448,11 @@ SMASH_VISIBLE ssize_t __readlink_chk(const char* path, char* buf, size_t len,
                                      size_t buflen) {
     if (!g_real_readlink_chk) return readlink(path, buf, len);
     if (g_syscall_wrap_disabled) return g_real_readlink_chk(path, buf, len, buflen);
-    return smash::vm::retryWith1Buf(
-        [&] { return g_real_readlink_chk(path, buf, len, buflen); },
-        buf, len);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return g_real_readlink_chk(path, buf, len, buflen); },
+            buf, len);
+    }, path);
 }
 SMASH_VISIBLE ssize_t __readlink_chk_24(const char* path, char* buf, size_t len,
                                         size_t buflen) {
@@ -430,9 +465,11 @@ SMASH_VISIBLE ssize_t __readlinkat_chk(int fd, const char* path, char* buf,
                                        size_t len, size_t buflen) {
     if (!g_real_readlinkat_chk) return readlinkat(fd, path, buf, len);
     if (g_syscall_wrap_disabled) return g_real_readlinkat_chk(fd, path, buf, len, buflen);
-    return smash::vm::retryWith1Buf(
-        [&] { return g_real_readlinkat_chk(fd, path, buf, len, buflen); },
-        buf, len);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return g_real_readlinkat_chk(fd, path, buf, len, buflen); },
+            buf, len);
+    }, path);
 }
 SMASH_VISIBLE ssize_t __readlinkat_chk_25(int fd, const char* path, char* buf,
                                           size_t len, size_t buflen) {
@@ -626,7 +663,9 @@ SMASH_VISIBLE int ppoll(struct pollfd* fds, nfds_t nfds,
                         const struct timespec* tmo_p, const sigset_t* sigmask) {
     using fn_t = int(*)(struct pollfd*, nfds_t, const struct timespec*, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, ppoll);
-    if (!real_ppoll) return syscall(SYS_ppoll, fds, nfds, tmo_p, sigmask);
+    const FaultSignalsKept kept(sigmask);
+    sigmask = kept.set;
+    if (!real_ppoll) return syscall(SYS_ppoll, fds, nfds, tmo_p, sigmask, _NSIG / 8);
     auto* vm = smash::g_smash_vm_region;
     size_t size = static_cast<size_t>(nfds) * sizeof(struct pollfd);
     bool in_heap = bufferInHeap(fds, size, vm);
@@ -679,7 +718,13 @@ SMASH_VISIBLE int pselect(int nfds, fd_set* readfds, fd_set* writefds,
                           const sigset_t* sigmask) {
     using fn_t = int(*)(int, fd_set*, fd_set*, fd_set*, const struct timespec*, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, pselect);
-    if (!real_pselect) return syscall(SYS_pselect6, nfds, readfds, writefds, exceptfds, timeout, sigmask);
+    const FaultSignalsKept kept(sigmask);
+    sigmask = kept.set;
+    if (!real_pselect) {
+        // pselect6 takes the mask as a pointer and a size.
+        struct { const sigset_t* ss; size_t len; } arg = {sigmask, _NSIG / 8};
+        return syscall(SYS_pselect6, nfds, readfds, writefds, exceptfds, timeout, sigmask ? &arg : nullptr);
+    }
     auto* vm = smash::g_smash_vm_region;
     size_t set_size = sizeof(fd_set);
     bool pin_r = readfds && bufferInHeap(readfds, set_size, vm);
@@ -938,54 +983,66 @@ SMASH_VISIBLE int stat(const char* path, struct stat* st) {
     using fn_t = int(*)(const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, stat);
     if (!real_stat) return syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_stat(path, st); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_stat(path, st); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int lstat(const char* path, struct stat* st) {
     using fn_t = int(*)(const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, lstat);
     if (!real_lstat) return syscall(SYS_newfstatat, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_lstat(path, st); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_lstat(path, st); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int fstatat(int dirfd, const char* path, struct stat* st, int flags) {
     using fn_t = int(*)(int, const char*, struct stat*, int);
     SMASH_LAZY_RESOLVE(fn_t, fstatat);
     if (!real_fstatat) return syscall(SYS_newfstatat, dirfd, path, st, flags);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_fstatat(dirfd, path, st, flags); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_fstatat(dirfd, path, st, flags); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int stat64(const char* path, struct stat64* st) {
     using fn_t = int(*)(const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, stat64);
     if (!real_stat64) return syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_stat64(path, st); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_stat64(path, st); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 SMASH_VISIBLE int lstat64(const char* path, struct stat64* st) {
     using fn_t = int(*)(const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, lstat64);
     if (!real_lstat64) return syscall(SYS_newfstatat, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_lstat64(path, st); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_lstat64(path, st); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 SMASH_VISIBLE int fstatat64(int dirfd, const char* path, struct stat64* st, int flags) {
     using fn_t = int(*)(int, const char*, struct stat64*, int);
     SMASH_LAZY_RESOLVE(fn_t, fstatat64);
     if (!real_fstatat64) return syscall(SYS_newfstatat, dirfd, path, st, flags);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_fstatat64(dirfd, path, st, flags); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_fstatat64(dirfd, path, st, flags); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 // __xstat / __lxstat / __fxstatat (and _64 variants): glibc < 2.33 internal
@@ -994,54 +1051,66 @@ SMASH_VISIBLE int __xstat(int ver, const char* path, struct stat* st) {
     using fn_t = int(*)(int, const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, __xstat);
     if (!real___xstat) return syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___xstat(ver, path, st); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___xstat(ver, path, st); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int __lxstat(int ver, const char* path, struct stat* st) {
     using fn_t = int(*)(int, const char*, struct stat*);
     SMASH_LAZY_RESOLVE(fn_t, __lxstat);
     if (!real___lxstat) return syscall(SYS_newfstatat, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___lxstat(ver, path, st); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___lxstat(ver, path, st); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int __fxstatat(int ver, int dirfd, const char* path, struct stat* st, int flags) {
     using fn_t = int(*)(int, int, const char*, struct stat*, int);
     SMASH_LAZY_RESOLVE(fn_t, __fxstatat);
     if (!real___fxstatat) return syscall(SYS_newfstatat, dirfd, path, st, flags);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___fxstatat(ver, dirfd, path, st, flags); },
-        st, sizeof(struct stat));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___fxstatat(ver, dirfd, path, st, flags); },
+            st, sizeof(struct stat));
+    }, path);
 }
 
 SMASH_VISIBLE int __xstat64(int ver, const char* path, struct stat64* st) {
     using fn_t = int(*)(int, const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, __xstat64);
     if (!real___xstat64) return syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___xstat64(ver, path, st); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___xstat64(ver, path, st); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 SMASH_VISIBLE int __lxstat64(int ver, const char* path, struct stat64* st) {
     using fn_t = int(*)(int, const char*, struct stat64*);
     SMASH_LAZY_RESOLVE(fn_t, __lxstat64);
     if (!real___lxstat64) return syscall(SYS_newfstatat, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___lxstat64(ver, path, st); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___lxstat64(ver, path, st); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 SMASH_VISIBLE int __fxstatat64(int ver, int dirfd, const char* path, struct stat64* st, int flags) {
     using fn_t = int(*)(int, int, const char*, struct stat64*, int);
     SMASH_LAZY_RESOLVE(fn_t, __fxstatat64);
     if (!real___fxstatat64) return syscall(SYS_newfstatat, dirfd, path, st, flags);
-    return smash::vm::retryWith1Buf(
-        [&] { return real___fxstatat64(ver, dirfd, path, st, flags); },
-        st, sizeof(struct stat64));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real___fxstatat64(ver, dirfd, path, st, flags); },
+            st, sizeof(struct stat64));
+    }, path);
 }
 
 // statx — modern stat replacement (glibc 2.28+). Single-version symbol,
@@ -1051,9 +1120,11 @@ SMASH_VISIBLE int statx(int dirfd, const char* path, int flags,
     using fn_t = int(*)(int, const char*, int, unsigned int, struct statx*);
     SMASH_LAZY_RESOLVE(fn_t, statx);
     if (!real_statx) return syscall(SYS_statx, dirfd, path, flags, mask, buf);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_statx(dirfd, path, flags, mask, buf); },
-        buf, sizeof(struct statx));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_statx(dirfd, path, flags, mask, buf); },
+            buf, sizeof(struct statx));
+    }, path);
 }
 
 // ── getdents64 / readlink / readlinkat ──────────────────────────────────────
@@ -1077,9 +1148,11 @@ SMASH_VISIBLE ssize_t readlink(const char* path, char* buf, size_t bufsize) {
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, readlink);
     if (!real_readlink) return syscall(SYS_readlinkat, AT_FDCWD, path, buf, bufsize);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_readlink(path, buf, bufsize); },
-        buf, bufsize);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_readlink(path, buf, bufsize); },
+            buf, bufsize);
+    }, path);
 }
 
 SMASH_VISIBLE ssize_t readlinkat(int dirfd, const char* path,
@@ -1087,9 +1160,11 @@ SMASH_VISIBLE ssize_t readlinkat(int dirfd, const char* path,
     using fn_t = ssize_t(*)(int, const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, readlinkat);
     if (!real_readlinkat) return syscall(SYS_readlinkat, dirfd, path, buf, bufsize);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_readlinkat(dirfd, path, buf, bufsize); },
-        buf, bufsize);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_readlinkat(dirfd, path, buf, bufsize); },
+            buf, bufsize);
+    }, path);
 }
 
 // ── preadv / pwritev / preadv2 / pwritev2 ───────────────────────────────────
@@ -1219,9 +1294,11 @@ SMASH_VISIBLE int statvfs(const char* path, struct statvfs* st) {
         errno = ENOSYS;
         return -1;
     }
-    return smash::vm::retryWith1Buf(
-        [&] { return real_statvfs(path, st); },
-        st, sizeof(struct statvfs));
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_statvfs(path, st); },
+            st, sizeof(struct statvfs));
+    }, path);
 }
 
 SMASH_VISIBLE int fstatvfs(int fd, struct statvfs* st) {
@@ -1245,9 +1322,11 @@ SMASH_VISIBLE ssize_t getxattr(const char* path, const char* name,
     using fn_t = ssize_t(*)(const char*, const char*, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, getxattr);
     if (!real_getxattr) return syscall(SYS_getxattr, path, name, value, size);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_getxattr(path, name, value, size); },
-        value, size);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_getxattr(path, name, value, size); },
+            value, size);
+    }, path, name);
 }
 
 SMASH_VISIBLE ssize_t lgetxattr(const char* path, const char* name,
@@ -1255,9 +1334,11 @@ SMASH_VISIBLE ssize_t lgetxattr(const char* path, const char* name,
     using fn_t = ssize_t(*)(const char*, const char*, void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, lgetxattr);
     if (!real_lgetxattr) return syscall(SYS_lgetxattr, path, name, value, size);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_lgetxattr(path, name, value, size); },
-        value, size);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_lgetxattr(path, name, value, size); },
+            value, size);
+    }, path, name);
 }
 
 SMASH_VISIBLE ssize_t fgetxattr(int fd, const char* name,
@@ -1274,18 +1355,22 @@ SMASH_VISIBLE ssize_t listxattr(const char* path, char* list, size_t size) {
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, listxattr);
     if (!real_listxattr) return syscall(SYS_listxattr, path, list, size);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_listxattr(path, list, size); },
-        list, size);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_listxattr(path, list, size); },
+            list, size);
+    }, path);
 }
 
 SMASH_VISIBLE ssize_t llistxattr(const char* path, char* list, size_t size) {
     using fn_t = ssize_t(*)(const char*, char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, llistxattr);
     if (!real_llistxattr) return syscall(SYS_llistxattr, path, list, size);
-    return smash::vm::retryWith1Buf(
-        [&] { return real_llistxattr(path, list, size); },
-        list, size);
+    return smash::vm::retryPath([&] {
+        return smash::vm::retryWith1Buf(
+            [&] { return real_llistxattr(path, list, size); },
+            list, size);
+    }, path);
 }
 
 SMASH_VISIBLE ssize_t flistxattr(int fd, char* list, size_t size) {
@@ -1469,11 +1554,7 @@ __asm__(".symver pthread_getaffinity_np_232,pthread_getaffinity_np@GLIBC_2.32");
 // which is a PROT_NONE reservation and a fault smash cannot resolve.
 static inline void walkPathForFault(const char* path, smash::VmRegion* vm) {
     if (!vm || !path) return;
-    if (!vm->contains(reinterpret_cast<uintptr_t>(path))) return;
-    for (size_t i = 0; i < PATH_MAX; ++i) {
-        volatile const char* vp = path + i;
-        if (*vp == '\0') break;
-    }
+    smash::vm::warmString(path, vm);
 }
 
 // ── epoll_ctl ───────────────────────────────────────────────────────────────
@@ -1541,6 +1622,19 @@ SMASH_VISIBLE int bind(int fd, const struct sockaddr* addr, socklen_t len) __THR
     SMASH_PASSTHROUGH_IF_DISABLED(bind, fd, addr, len);
     return smash::vm::retryWith1Buf(
         [&] { return real_bind(fd, addr, len); }, addr, len);
+}
+
+// connect: the kernel copies the address before it does anything
+// (move_addr_to_kernel), as for bind. A client that keeps its peer's address
+// in a per-connection heap object got EFAULT once the object had gone cold;
+// there was no wrapper (neither here nor upstream).
+SMASH_VISIBLE int connect(int fd, const struct sockaddr* addr, socklen_t len) {
+    using fn_t = int(*)(int, const struct sockaddr*, socklen_t);
+    SMASH_LAZY_RESOLVE(fn_t, connect);
+    if (!real_connect) return syscall(SYS_connect, fd, addr, len);
+    SMASH_PASSTHROUGH_IF_DISABLED(connect, fd, addr, len);
+    return smash::vm::retryWith1Buf(
+        [&] { return real_connect(fd, addr, len); }, addr, len);
 }
 
 SMASH_VISIBLE int setsockopt(int fd, int level, int optname,
@@ -1810,6 +1904,8 @@ SMASH_VISIBLE int prctl(int option, ...) __THROW {
 SMASH_VISIBLE int sigprocmask(int how, const sigset_t* set, sigset_t* oldset) __THROW {
     using fn_t = int(*)(int, const sigset_t*, sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, sigprocmask);
+    const FaultSignalsKept kept(how == SIG_UNBLOCK ? nullptr : set);
+    if (kept.set) set = kept.set;
     if (!real_sigprocmask) return syscall(SYS_rt_sigprocmask, how, set, oldset, _NSIG / 8);
     SMASH_PASSTHROUGH_IF_DISABLED(sigprocmask, how, set, oldset);
     // The new set is read before the mask changes (safe to retry); the old
@@ -1829,6 +1925,10 @@ SMASH_VISIBLE int sigprocmask(int how, const sigset_t* set, sigset_t* oldset) __
 SMASH_VISIBLE int pthread_sigmask(int how, const sigset_t* set, sigset_t* oldset) __THROW {
     using fn_t = int(*)(int, const sigset_t*, sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, pthread_sigmask);
+    // (The copy is on the stack, so it needs no warming; a set that is left
+    // as it is has just been read.)
+    const FaultSignalsKept kept(how == SIG_UNBLOCK ? nullptr : set);
+    if (kept.set) set = kept.set;
     if (!real_pthread_sigmask) return syscall(SYS_rt_sigprocmask, how, set, oldset, _NSIG / 8);
     SMASH_PASSTHROUGH_IF_DISABLED(pthread_sigmask, how, set, oldset);
     auto* vm = smash::g_smash_vm_region;
@@ -1841,6 +1941,16 @@ SMASH_VISIBLE int pthread_sigmask_232(int how, const sigset_t* set, sigset_t* ol
     return pthread_sigmask(how, set, oldset);
 }
 __asm__(".symver pthread_sigmask_232,pthread_sigmask@GLIBC_2.32");
+
+// sigsuspend: a handler that runs during the wait runs under the wait's
+// mask (see FaultSignalsKept).
+SMASH_VISIBLE int sigsuspend(const sigset_t* set) {
+    using fn_t = int(*)(const sigset_t*);
+    SMASH_LAZY_RESOLVE(fn_t, sigsuspend);
+    const FaultSignalsKept kept(set);
+    if (!real_sigsuspend) return syscall(SYS_rt_sigsuspend, kept.set, _NSIG / 8);
+    return real_sigsuspend(kept.set);
+}
 
 // nanosleep's own retry loop reaches this wrapper (retryWithDecompress sleeps
 // through it), but with a stack timespec that never EFAULTs, so the nesting is
@@ -2258,7 +2368,9 @@ SMASH_VISIBLE int epoll_wait(int epfd, struct epoll_event* events, int maxevents
 SMASH_VISIBLE int epoll_pwait(int epfd, struct epoll_event* events, int maxevents, int timeout, const sigset_t* sigmask) {
     using fn_t = int(*)(int, struct epoll_event*, int, int, const sigset_t*);
     SMASH_LAZY_RESOLVE(fn_t, epoll_pwait);
-    if (!real_epoll_pwait) return syscall(SYS_epoll_pwait, epfd, events, maxevents, timeout, sigmask);
+    const FaultSignalsKept kept(sigmask);
+    sigmask = kept.set;
+    if (!real_epoll_pwait) return syscall(SYS_epoll_pwait, epfd, events, maxevents, timeout, sigmask, _NSIG / 8);
     auto* vm = smash::g_smash_vm_region;
     size_t size = static_cast<size_t>(maxevents) * sizeof(struct epoll_event);
     bool in_heap = bufferInHeap(events, size, vm);
@@ -3065,6 +3177,215 @@ __asm__(".symver _ZdlPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZdlPvSt11ali
 __asm__(".symver _ZdaPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZdaPvSt11align_val_tRKSt9nothrow_t@CXXABI_1.3.11");
 
 
+// ── Calls that take a path ──────────────────────────────────────────────────
+// The kernel copies a path string itself, and when the string is on a
+// compressed or watched page the call fails with EFAULT: no signal, so the
+// fault handler never runs. A name kept in a heap string for longer than the
+// cold timeout is the ordinary case (a log or database file that is opened,
+// renamed or removed now and then). Measured on a path inside a compressed
+// 2 MiB block: open() returned -1 with errno 14. Each wrapper makes the call,
+// and on EFAULT reads the path and makes it once more (vm::retryPath): the
+// kernel copies every path before it acts on any.
+//
+// The list is upstream #127's (which warms each path before each call) with
+// the fortified open aliases, the *at forms it left out, chown, remove and
+// opendir (glibc's reads the name's first byte, so only a name that crosses
+// into a second page failed there). stat, readlink and the xattr calls above
+// retry in the same way; statfs and utimensat read the path in their retry
+// already, exec* and posix_spawn read their strings up front.
+// Not covered: a path passed by a raw system call, and library calls not
+// listed here that hand a caller's string to the kernel unread (mount,
+// chroot, mknod, inotify_add_watch, setxattr, ...).
+#ifndef __OPEN_NEEDS_MODE
+#define __OPEN_NEEDS_MODE(oflag) (((oflag) & O_CREAT) != 0 || ((oflag) & __O_TMPFILE) == __O_TMPFILE)
+#endif
+
+extern "C" {
+
+#define SMASH_OPEN_MODE(flags, mode) \
+    mode_t mode = 0; \
+    if (__OPEN_NEEDS_MODE(flags)) { \
+        va_list ap; \
+        va_start(ap, flags); \
+        mode = static_cast<mode_t>(va_arg(ap, int)); \
+        va_end(ap); \
+    }
+
+SMASH_VISIBLE int open(const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    using fn_t = int(*)(const char*, int, ...);
+    SMASH_LAZY_RESOLVE(fn_t, open);
+    if (!real_open) return static_cast<int>(syscall(SYS_openat, AT_FDCWD, path, flags, mode));
+    if (g_syscall_wrap_disabled) return real_open(path, flags, mode);
+    return smash::vm::retryPath([&] { return real_open(path, flags, mode); }, path);
+}
+SMASH_VISIBLE int open64(const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    using fn_t = int(*)(const char*, int, ...);
+    SMASH_LAZY_RESOLVE(fn_t, open64);
+    if (!real_open64) return static_cast<int>(syscall(SYS_openat, AT_FDCWD, path, flags | O_LARGEFILE, mode));
+    if (g_syscall_wrap_disabled) return real_open64(path, flags, mode);
+    return smash::vm::retryPath([&] { return real_open64(path, flags, mode); }, path);
+}
+SMASH_VISIBLE int openat(int dirfd, const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    using fn_t = int(*)(int, const char*, int, ...);
+    SMASH_LAZY_RESOLVE(fn_t, openat);
+    if (!real_openat) return static_cast<int>(syscall(SYS_openat, dirfd, path, flags, mode));
+    if (g_syscall_wrap_disabled) return real_openat(dirfd, path, flags, mode);
+    return smash::vm::retryPath([&] { return real_openat(dirfd, path, flags, mode); }, path);
+}
+SMASH_VISIBLE int openat64(int dirfd, const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    using fn_t = int(*)(int, const char*, int, ...);
+    SMASH_LAZY_RESOLVE(fn_t, openat64);
+    if (!real_openat64) return static_cast<int>(syscall(SYS_openat, dirfd, path, flags | O_LARGEFILE, mode));
+    if (g_syscall_wrap_disabled) return real_openat64(dirfd, path, flags, mode);
+    return smash::vm::retryPath([&] { return real_openat64(dirfd, path, flags, mode); }, path);
+}
+SMASH_VISIBLE int openat_24(int dirfd, const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    return openat(dirfd, path, flags, mode);
+}
+SMASH_VISIBLE int openat64_24(int dirfd, const char* path, int flags, ...) {
+    SMASH_OPEN_MODE(flags, mode)
+    return openat64(dirfd, path, flags, mode);
+}
+__asm__(".symver openat_24,openat@GLIBC_2.4");
+__asm__(".symver openat64_24,openat64@GLIBC_2.4");
+
+// What _FORTIFY_SOURCE makes of a two-argument open() whose flags are not a
+// compile-time constant. glibc's versions abort when the flags need a mode;
+// these keep that by calling them.
+#define SMASH_OPEN_2(name, plain, PARAMS, ARGS, PATH) \
+    SMASH_VISIBLE int name PARAMS { \
+        using fn_t = int(*) PARAMS; \
+        SMASH_LAZY_RESOLVE(fn_t, name); \
+        if (!real_##name) return plain ARGS; \
+        if (g_syscall_wrap_disabled) return real_##name ARGS; \
+        return smash::vm::retryPath([&] { return real_##name ARGS; }, PATH); \
+    } \
+    SMASH_VISIBLE int name##_27 PARAMS { return name ARGS; } \
+    __asm__(".symver " #name "_27," #name "@GLIBC_2.7");
+SMASH_OPEN_2(__open_2, open, (const char* path, int flags), (path, flags), path)
+SMASH_OPEN_2(__open64_2, open64, (const char* path, int flags), (path, flags), path)
+SMASH_OPEN_2(__openat_2, openat, (int dirfd, const char* path, int flags), (dirfd, path, flags), path)
+SMASH_OPEN_2(__openat64_2, openat64, (int dirfd, const char* path, int flags), (dirfd, path, flags), path)
+#undef SMASH_OPEN_2
+#undef SMASH_OPEN_MODE
+
+// RET name PARAMS: the libc function when it is resolved, RAW (a system call)
+// before that; P1 and P2 are the paths.
+#define SMASH_PATH_CALL(RET, name, PARAMS, ARGS, RAW, P1, P2) \
+    SMASH_VISIBLE RET name PARAMS { \
+        using fn_t = RET(*) PARAMS; \
+        SMASH_LAZY_RESOLVE(fn_t, name); \
+        if (!real_##name) return static_cast<RET>(RAW); \
+        if (g_syscall_wrap_disabled) return real_##name ARGS; \
+        return smash::vm::retryPath([&] { return real_##name ARGS; }, P1, P2); \
+    }
+// The same, and the alias at the version x86-64 glibc gives the function.
+#define SMASH_PATH_CALL_V(RET, name, PARAMS, ARGS, RAW, P1, P2, SUFFIX, VER) \
+    SMASH_PATH_CALL(RET, name, PARAMS, ARGS, RAW, P1, P2) \
+    SMASH_VISIBLE RET name##SUFFIX PARAMS { return name ARGS; } \
+    __asm__(".symver " #name #SUFFIX "," #name "@" VER);
+
+SMASH_PATH_CALL(int, creat, (const char* path, mode_t mode), (path, mode),
+                syscall(SYS_openat, AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode), path, nullptr)
+SMASH_PATH_CALL(int, creat64, (const char* path, mode_t mode), (path, mode),
+                syscall(SYS_openat, AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC | O_LARGEFILE, mode), path, nullptr)
+SMASH_PATH_CALL(int, rename, (const char* from, const char* to), (from, to),
+                syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0), from, to)
+SMASH_PATH_CALL_V(int, renameat, (int fd1, const char* from, int fd2, const char* to), (fd1, from, fd2, to),
+                  syscall(SYS_renameat2, fd1, from, fd2, to, 0), from, to, _24, "GLIBC_2.4")
+SMASH_PATH_CALL_V(int, renameat2, (int fd1, const char* from, int fd2, const char* to, unsigned int flags),
+                  (fd1, from, fd2, to, flags), syscall(SYS_renameat2, fd1, from, fd2, to, flags), from, to,
+                  _228, "GLIBC_2.28")
+SMASH_PATH_CALL(int, unlink, (const char* path), (path), syscall(SYS_unlinkat, AT_FDCWD, path, 0), path, nullptr)
+SMASH_PATH_CALL_V(int, unlinkat, (int dirfd, const char* path, int flags), (dirfd, path, flags),
+                  syscall(SYS_unlinkat, dirfd, path, flags), path, nullptr, _24, "GLIBC_2.4")
+SMASH_PATH_CALL(int, rmdir, (const char* path), (path), syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR), path,
+                nullptr)
+SMASH_PATH_CALL(int, mkdir, (const char* path, mode_t mode), (path, mode),
+                syscall(SYS_mkdirat, AT_FDCWD, path, mode), path, nullptr)
+SMASH_PATH_CALL_V(int, mkdirat, (int dirfd, const char* path, mode_t mode), (dirfd, path, mode),
+                  syscall(SYS_mkdirat, dirfd, path, mode), path, nullptr, _24, "GLIBC_2.4")
+SMASH_PATH_CALL(int, access, (const char* path, int mode), (path, mode),
+                syscall(SYS_faccessat, AT_FDCWD, path, mode), path, nullptr)
+SMASH_PATH_CALL_V(int, faccessat, (int dirfd, const char* path, int mode, int flags), (dirfd, path, mode, flags),
+                  syscall(SYS_faccessat, dirfd, path, mode), path, nullptr, _24, "GLIBC_2.4")
+SMASH_PATH_CALL(int, chdir, (const char* path), (path), syscall(SYS_chdir, path), path, nullptr)
+SMASH_PATH_CALL(int, truncate, (const char* path, off_t len), (path, len), syscall(SYS_truncate, path, len), path,
+                nullptr)
+SMASH_PATH_CALL(int, truncate64, (const char* path, off64_t len), (path, len), syscall(SYS_truncate, path, len),
+                path, nullptr)
+SMASH_PATH_CALL(int, link, (const char* from, const char* to), (from, to),
+                syscall(SYS_linkat, AT_FDCWD, from, AT_FDCWD, to, 0), from, to)
+SMASH_PATH_CALL_V(int, linkat, (int fd1, const char* from, int fd2, const char* to, int flags),
+                  (fd1, from, fd2, to, flags), syscall(SYS_linkat, fd1, from, fd2, to, flags), from, to, _24,
+                  "GLIBC_2.4")
+SMASH_PATH_CALL(int, symlink, (const char* target, const char* path), (target, path),
+                syscall(SYS_symlinkat, target, AT_FDCWD, path), target, path)
+SMASH_PATH_CALL_V(int, symlinkat, (const char* target, int dirfd, const char* path), (target, dirfd, path),
+                  syscall(SYS_symlinkat, target, dirfd, path), target, path, _24, "GLIBC_2.4")
+SMASH_PATH_CALL(int, chmod, (const char* path, mode_t mode), (path, mode),
+                syscall(SYS_fchmodat, AT_FDCWD, path, mode), path, nullptr)
+SMASH_PATH_CALL_V(int, fchmodat, (int dirfd, const char* path, mode_t mode, int flags), (dirfd, path, mode, flags),
+                  syscall(SYS_fchmodat, dirfd, path, mode), path, nullptr, _24, "GLIBC_2.4")
+SMASH_PATH_CALL(int, chown, (const char* path, uid_t uid, gid_t gid), (path, uid, gid),
+                syscall(SYS_fchownat, AT_FDCWD, path, uid, gid, 0), path, nullptr)
+SMASH_PATH_CALL(int, lchown, (const char* path, uid_t uid, gid_t gid), (path, uid, gid),
+                syscall(SYS_fchownat, AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW), path, nullptr)
+SMASH_PATH_CALL_V(int, fchownat, (int dirfd, const char* path, uid_t uid, gid_t gid, int flags),
+                  (dirfd, path, uid, gid, flags), syscall(SYS_fchownat, dirfd, path, uid, gid, flags), path, nullptr,
+                  _24, "GLIBC_2.4")
+#undef SMASH_PATH_CALL_V
+#undef SMASH_PATH_CALL
+
+// remove() unlinks or removes a directory inside libc.
+SMASH_VISIBLE int remove(const char* path) {
+    using fn_t = int(*)(const char*);
+    SMASH_LAZY_RESOLVE(fn_t, remove);
+    if (!real_remove) {
+        const int r = static_cast<int>(syscall(SYS_unlinkat, AT_FDCWD, path, 0));
+        return r == -1 && errno == EISDIR ? static_cast<int>(syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR)) : r;
+    }
+    if (g_syscall_wrap_disabled) return real_remove(path);
+    return smash::vm::retryPath([&] { return real_remove(path); }, path);
+}
+
+// Streams and directory streams: libc makes the open itself, so the stdio
+// and dirent entry points are where the path can be read again. A failed
+// fopen or opendir has created nothing.
+#define SMASH_PATH_PTR(RET, name, PARAMS, ARGS, PATH) \
+    SMASH_VISIBLE RET name PARAMS { \
+        using fn_t = RET(*) PARAMS; \
+        SMASH_LAZY_RESOLVE(fn_t, name); \
+        if (!real_##name) { errno = ENOSYS; return nullptr; } \
+        if (g_syscall_wrap_disabled) return real_##name ARGS; \
+        return smash::vm::retryPathPtr([&] { return real_##name ARGS; }, PATH); \
+    }
+SMASH_PATH_PTR(FILE*, fopen, (const char* path, const char* mode), (path, mode), path)
+SMASH_PATH_PTR(FILE*, fopen64, (const char* path, const char* mode), (path, mode), path)
+SMASH_PATH_PTR(DIR*, opendir, (const char* path), (path), path)
+#undef SMASH_PATH_PTR
+
+// freopen closes the stream before it opens the file, so a failed call
+// cannot be made again: the path is read first.
+#define SMASH_FREOPEN(name) \
+    SMASH_VISIBLE FILE* name(const char* path, const char* mode, FILE* f) { \
+        using fn_t = FILE*(*)(const char*, const char*, FILE*); \
+        SMASH_LAZY_RESOLVE(fn_t, name); \
+        if (!real_##name) { errno = ENOSYS; return nullptr; } \
+        if (!g_syscall_wrap_disabled) smash::vm::warmString(path, smash::g_smash_vm_region); \
+        return real_##name(path, mode, f); \
+    }
+SMASH_FREOPEN(freopen)
+SMASH_FREOPEN(freopen64)
+#undef SMASH_FREOPEN
+
+}  // extern "C"
+
 // ── Signal handler installation ─────────────────────────────────────────────
 // An application's sigaction(SIGSEGV) used to replace smash's fault handler
 // until the compressor's next tick re-claimed it (0.3-3 s); every fault smash
@@ -3103,12 +3424,29 @@ __sighandler_t installSignalHandler(int sig, __sighandler_t handler, int flags, 
 }
 }  // namespace
 
-extern "C" int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact) noexcept {
+namespace {
+// A handler's sa_mask is the mask it runs under: see FaultSignalsKept. The
+// application's own SIGSEGV/SIGBUS handler is kept as it was given (smash
+// runs it, and blocks what it asks for through pthread_sigmask above).
+int sigactionKeepingFaultSignals(int sig, const struct sigaction* act, struct sigaction* oldact) {
+    struct sigaction in;
+    if (act && !smashOwnsSignal(sig) &&
+        (sigismember(&act->sa_mask, SIGSEGV) == 1 || sigismember(&act->sa_mask, SIGBUS) == 1)) {
+        std::memcpy(&in, act, sizeof(in));
+        sigdelset(&in.sa_mask, SIGSEGV);
+        sigdelset(&in.sa_mask, SIGBUS);
+        act = &in;
+    }
     return smash::vm::FaultHandler::interposedSigaction(sig, act, oldact);
+}
+}  // namespace
+
+extern "C" int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact) noexcept {
+    return sigactionKeepingFaultSignals(sig, act, oldact);
 }
 
 extern "C" int __sigaction(int sig, const struct sigaction* act, struct sigaction* oldact) noexcept {
-    return smash::vm::FaultHandler::interposedSigaction(sig, act, oldact);
+    return sigactionKeepingFaultSignals(sig, act, oldact);
 }
 
 // The application's alternate signal stack is recorded, not installed: smash's

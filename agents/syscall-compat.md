@@ -29,6 +29,7 @@ For these paths the EFAULT-retry model does not help — those syscalls happen i
 - Linux (`linux_syscall_wrappers.cpp`): everything macOS has minus the Mach trio plus `ppoll`, `select`, `pselect`, `accept`, `accept4`, `recvmmsg`, `sendmmsg`, `getsockopt`, `getsockname`, `getpeername`, `getrandom`, `epoll_wait`, `epoll_pwait`, `sched_setaffinity`, `sched_getaffinity`, `pthread_setaffinity_np`, `pthread_getaffinity_np`, plus the `stat`/`statx`, xattr, `statvfs`/`getrusage`/`prlimit64`, `getdents64`/`readlink` and `preadv`/`pwritev` families and `getcwd` (see the file for the full set).
   - Plus the fortified `__*_chk` aliases of the EFAULT-retry family (`__read_chk`, `__pread_chk`, `__pread64_chk`, `__recv_chk`, `__recvfrom_chk`, `__poll_chk`, `__ppoll_chk`, `__readlink_chk`, `__readlinkat_chk`) — see "_FORTIFY_SOURCE and the `__*_chk` aliases" below for why the plain names alone are not enough.
   - Plus the Round 6 set below: `epoll_ctl`, `ioctl`, `bind`, `setsockopt`, `sendfile`/`sendfile64`, `process_vm_readv`/`process_vm_writev`, `mincore`, `uname`, `sysinfo`, `statfs`/`statfs64`, `getrlimit`/`setrlimit`, `getgroups` (and `__getgroups_chk`), `getcpu`, `prctl`, `sigprocmask`, `pthread_sigmask`, `nanosleep`, `clock_nanosleep`, `utimensat`, `pipe`/`pipe2`, `socketpair`.
+  - Plus the calls that take a path (`open`, `rename`, `unlink`, `mkdir`, `fopen`, `opendir` and the rest: "A path on a compressed page" below), and `sigsuspend`, which with `sigprocmask`, `pthread_sigmask`, `sigaction`, `ppoll`, `pselect` and `epoll_pwait` keeps SIGSEGV and SIGBUS out of every mask ("SIGSEGV and SIGBUS blocked by the application" below).
   - Plus the signal-handler installers, which are not EFAULT wrappers: `sigaction`, `__sigaction`, `signal`, `bsd_signal`, `ssignal`, `sysv_signal`, `__sysv_signal`, `sigset`. For SIGSEGV and SIGBUS they hand the application's handler to `FaultHandler::interposedSigaction`, which makes it the handler smash chains to and keeps smash's own in the kernel; every other signal goes to libc (see "An application's SIGSEGV handler displaced smash's" in [defect-history.md](defect-history.md)). All are at the base glibc version, so the base export is what callers bind.
   - The affinity four are wrapped because a thread pool keeps one `cpu_set_t` per worker on the heap. `pthread_{set,get}affinity_np` need wrappers of their own: glibc reaches the kernel through an internal `__sched_setaffinity`, so interposing `sched_setaffinity` does not cover them, and they report failure by return value rather than through `errno`, so they warm the mask up front instead of relying only on the EFAULT retry.
 
@@ -422,6 +423,101 @@ or `ERANGE`, and a path longer than `PATH_MAX` is left to glibc's own
 `getcwd(NULL, size)`, whose buffer can again be a watched page (the one case
 still exposed to an `EFAULT`). `test_getcwd_{full,large_only}`; the library
 before failed 6 checks in each, and glibc alone passes them all.
+
+## SIGSEGV and SIGBUS blocked by the application (fixed 2026-12-10, from upstream #127)
+
+A synchronous fault on a thread that has the signal blocked is not delivered:
+the kernel puts the action back to `SIG_DFL` and kills the process. smash
+restores a compressed page from its SIGSEGV handler (SIGBUS on macOS), so a
+thread that blocks the signal dies at its first touch of a compressed page,
+with no message. Three ordinary ways to get there, each measured on a 2 MiB
+`malloc`'d block that had been compressed (exit by signal 11 every time):
+
+- a thread started while its creator had every signal blocked, which the new
+  thread inherits (how jemalloc starts its background thread, and what a
+  library does that wants signals handled on another thread);
+- a handler installed with `sigfillset(&sa.sa_mask)`, touching the block;
+- a handler that runs while `sigsuspend`, `ppoll`, `pselect` or `epoll_pwait`
+  has a mask in force that blocks everything but the handler's own signal.
+
+Upstream #127 found the first (jemalloc under `SMASH_TRACK_EXTERNAL`) and
+takes the two signals out of the set in `pthread_sigmask` and `sigprocmask`.
+This branch does that (`FaultSignalsKept`) and also for the others: the
+`sa_mask` of every `sigaction` (`sigactionKeepingFaultSignals`; the
+application's own SIGSEGV/SIGBUS handler keeps its mask, since smash runs it),
+and the temporary masks of `sigsuspend` (a new wrapper), `ppoll`,
+`__ppoll_chk`, `pselect` and `epoll_pwait`. The macOS interposers for
+`pthread_sigmask` and `sigprocmask` are upstream's and are not compiled here.
+
+What an application can observe: a SIGSEGV or SIGBUS sent with `kill()` is
+not held pending while it thinks the signal blocked, and the mask it reads
+back lacks the two. Blocking a synchronous fault never postponed it.
+
+Not covered: a mask set by a raw `rt_sigprocmask`, `pthread_attr_setsigmask_np`
+(glibc 2.32; the new thread starts with the attribute's mask), `epoll_pwait2`
+and `signalfd`-style designs that block the two on every thread and expect to
+read them from a descriptor. `test_fault_signal_mask_*`.
+
+## A path on a compressed page (fixed 2026-12-10, from upstream #127)
+
+The kernel copies a path string itself (`getname`), so a path on a compressed
+or watched page fails the call with `EFAULT`, and no wrapper covered it: the
+`stat` family retried for its `struct stat`, not for the name. A file name
+kept in a heap string for longer than the cold timeout is the ordinary case
+(a log or dump file that is opened, renamed or removed now and then; upstream
+found it as a database's failed `rename()` of its dump). Measured here on
+paths inside a compressed block: 59 of 63 calls failed with errno 14, the
+others being `statfs`, `statfs64` and `utimensat`, whose retries read the
+path already, and `bind`, which retried for its address.
+
+`vm::retryPath` makes the call, and on `EFAULT` reads each path up to its
+terminator (`vm::warmString`, which stops at the commit watermark like
+`walkUnsizedForFault`) and makes the call once more. That is safe because the
+kernel copies every path of a call before it acts on any (both names of
+`rename`, `link` and `symlink`), and costs nothing until a call fails.
+**Upstream warms every path before every call**: a `strlen`-like read per
+`open`, and each of its wrappers is a raw `*at` system call in place of
+libc's function (no cancellation point, no `O_LARGEFILE` from `open64`).
+Here libc's own function is what runs.
+
+Wrapped for it: `open`, `open64`, `openat`, `openat64`, the fortified
+`__open_2`, `__open64_2`, `__openat_2`, `__openat64_2` (what `-O2
+-D_FORTIFY_SOURCE=2` makes of an `open` whose flags are not a constant),
+`creat`, `creat64`, `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat`,
+`rmdir`, `remove`, `mkdir`, `mkdirat`, `access`, `faccessat`, `chdir`,
+`truncate`, `truncate64`, `link`, `linkat`, `symlink`, `symlinkat`, `chmod`,
+`fchmodat`, `chown`, `lchown`, `fchownat`, `fopen`, `fopen64`, `opendir`
+(glibc reads the name's first byte itself, so only a name that goes on into a
+second page failed), and `freopen`/`freopen64`, which read the path first:
+they close the stream before they open the file, so the call cannot be made
+twice. The existing `stat`, `lstat`, `fstatat`, `statx`, `__xstat` family,
+`readlink`, `readlinkat`, `statvfs`, `getxattr`, `lgetxattr` (the attribute's
+name too), `listxattr` and `llistxattr` wrappers gained the same retry.
+x86-64 glibc versions the `*at` calls at `GLIBC_2.4`, the `__open*_2` four at
+`2.7` and `renameat2` at `2.28`: each has its alias there
+(`test_symbol_versions`).
+
+Two things that follow from `open` being a function of libsmash now:
+
+- smash's own `open("/proc/self/mem")` for the snapshot is a raw `openat`:
+  it can run in the fault handler, and the wrapper resolves libc's function
+  by `dlsym` at its first call.
+- Upstream's wrappers hung every preloaded process on glibc < 2.34, where
+  `dlsym` callocs and the allocation re-entered the heap being constructed
+  (its fix: no lazy `dlsym` while the constructor runs). Here that window is
+  the early arena's (`early::Window`, `test_early_alloc_old_dlsym*`, which
+  pass with the new wrappers).
+
+Not covered: a path passed by a raw system call, and library calls that are
+not in the list and hand a caller's string to the kernel unread (`mount`,
+`chroot`, `mknod`, `mkfifo`, `inotify_add_watch`, `setxattr`, `acct`,
+`swapon`, `execveat`, `name_to_handle_at`). `test_path_efault*`.
+
+**`connect` had no wrapper**, here or upstream: a socket's path, like any
+peer address, is in the `sockaddr` the kernel copies before it does anything
+(`move_addr_to_kernel`), and a client that keeps its peer's address in a
+per-connection heap object got `EFAULT` once the object had gone cold. It
+retries like `bind` now.
 
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 

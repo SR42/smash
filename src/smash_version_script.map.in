@@ -188,6 +188,7 @@
     epoll_ctl;
     ioctl;
     bind;
+    connect;
     setsockopt;
     sendfile;
     sendfile64;
@@ -205,6 +206,47 @@
     prctl;
     sigprocmask;
     pthread_sigmask;
+    sigsuspend;
+
+    # Calls that take a path (the EFAULT retry reads the string again)
+    open;
+    open64;
+    openat;
+    openat64;
+    __open_2;
+    __open64_2;
+    __openat_2;
+    __openat64_2;
+    creat;
+    creat64;
+    rename;
+    renameat;
+    renameat2;
+    unlink;
+    unlinkat;
+    rmdir;
+    remove;
+    mkdir;
+    mkdirat;
+    access;
+    faccessat;
+    chdir;
+    truncate;
+    truncate64;
+    link;
+    linkat;
+    symlink;
+    symlinkat;
+    chmod;
+    fchmodat;
+    chown;
+    lchown;
+    fchownat;
+    opendir;
+    fopen;
+    fopen64;
+    freopen;
+    freopen64;
     nanosleep;
     clock_nanosleep;
     utimensat;
@@ -380,6 +422,16 @@ GLIBC_2.4 {
     readlinkat_24;
     __fxstatat_24;
     __fxstatat64_24;
+    openat_24;
+    openat64_24;
+    renameat_24;
+    unlinkat_24;
+    mkdirat_24;
+    faccessat_24;
+    linkat_24;
+    symlinkat_24;
+    fchmodat_24;
+    fchownat_24;
 } @SMASH_GLIBC_BASE_VERSION@;
 
 GLIBC_2.5 {
@@ -390,6 +442,10 @@ GLIBC_2.5 {
 GLIBC_2.7 {
   global:
     __fread_chk_27;
+    __open_2_27;
+    __open64_2_27;
+    __openat_2_27;
+    __openat64_2_27;
 } GLIBC_2.5;
 
 GLIBC_2.16 {
@@ -479,6 +535,7 @@ GLIBC_2.28 {
   global:
     statx;
     statx_228;
+    renameat2_228;
 } @SMASH_GLIBC_BASE_VERSION@;
 
 GLIBC_2.10 {
