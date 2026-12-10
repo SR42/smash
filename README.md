@@ -109,6 +109,27 @@ The defaults are the tuned configuration. Each one targets a way a compressing a
 - **Memory that is constantly in use**, where nothing is ever cold, gains nothing.
 - **Workloads that must not exceed a memory cap at their peak.** smash lowers steady-state memory; its peak can be up to about 10% above glibc's.
 
+### What memory does smash manage?
+
+smash can only compress memory it knows about. By default that is everything the program gets from `malloc`; memory the program, or a library it bundles, maps itself needs `SMASH_TRACK_EXTERNAL=1`.
+
+| Memory | Default | `SMASH_TRACK_EXTERNAL=1` |
+|---|---|---|
+| `malloc`'d objects up to 16 KB | compressed (full mode); passed to the system allocator with `SMASH_LARGE_ONLY=1` | same |
+| `malloc`'d blocks of 1 MiB and more | compressed in both modes | same |
+| `malloc`'d blocks between 16 KB and 1 MiB | not compressed, unless `SMASH_MID_BINS=1` or a lower `SMASH_LARGE_ALLOC_VM_THRESHOLD` | same |
+| Anonymous memory mapped directly (`mmap`, `sbrk`; private, read-write) | not compressed | compressed; `munmap`, `madvise`, `mprotect`, `mremap`, `MAP_FIXED` and `mlock` on it are handled |
+| A bundled allocator: Redis or Valkey built with jemalloc, mimalloc, gperftools tcmalloc | not compressed (it never calls `malloc`) | compressed, with no allocator-specific hooks: the allocator gets its memory from `mmap` or `sbrk` |
+| CPython small objects (obmalloc arenas, mapped with `mmap`) | not compressed | compressed |
+| Shared, file-backed, read-only, executable, locked, stack or hugetlbfs mappings | never | never, deliberately |
+| One mapping larger than the 4 GiB tracking budget (a database buffer pool) | never | skipped, with one warning |
+| Mappings made with raw system calls or before smash loads (the Go runtime) | never | never: the interposers cannot see them |
+| Garbage-collected heaps (JVM, Go, V8/Node) | out of scope | out of scope |
+
+A garbage collector defeats page-level compression by itself: it walks live objects every cycle, so little stays cold, and it installs its own `SIGSEGV` handlers. Compressing under a collector needs the collector's cooperation.
+
+`SMASH_TRACK_EXTERNAL` is opt-in. [agents/external-tracking.md](agents/external-tracking.md) has what it changes, what it does not cover, and why it is not the default.
+
 ### smash and zswap
 
 Linux's zswap also compresses memory, but only *reactively*: it compresses pages the kernel has decided to evict, which happens under memory pressure. On a server with spare RAM, zswap does nothing, and idle heap data stays resident. smash compresses idle data *proactively*, with no pressure, no swap device and no system configuration.
@@ -160,7 +181,7 @@ Everything below is optional; the defaults are what the results above use.
 | `SMASH_MODE=observe` | Dry run: find and compress cold pages but throw the result away, and report the projected saving instead (`SMASH_OBSERVE_REPORT=path` for JSON, `SMASH_OBSERVE_INTERVAL=N` seconds between reports). See "Will smash help me?" above. |
 | `SMASH_LARGE_ONLY=1` (`--large-only`) | Only manage allocations over 16 KB and pass small ones to the system allocator. For runtimes with their own small-object allocator, such as Python 3.13+. |
 | `SMASH_MODE=compress_only` | Don't replace `malloc` at all; just compress cold heap pages, whichever allocator owns them. For programs linked against jemalloc or tcmalloc. |
-| `SMASH_TRACK_EXTERNAL=1` | Also compress anonymous memory the program maps itself with `mmap`. Opt-in. |
+| `SMASH_TRACK_EXTERNAL=1` | Also compress private anonymous memory the program maps itself (`mmap`, `sbrk`): how smash reaches a bundled jemalloc, mimalloc or tcmalloc, or CPython's arenas. Opt-in; see "What memory does smash manage?" above. |
 | `SMASH_REPORT=1\|path` (`--report`) | Print a summary at exit. A program that closes stderr as it exits (GNU coreutils do) needs the path form. |
 | `SMASH_METRICS_FILE=path` (`--metrics`) | Keep a Prometheus-format metrics file up to date (every 10 s), for node_exporter's textfile collector. No network port is opened. |
 | `SMASH_DISABLE_SIGNAL=SIG` / `SMASH_CONTROL_FILE=path` | Kill switch: a signal or a file (`disable` / `enable`) that turns compression off and restores every page, or back on. See "Deploying safely" above. |

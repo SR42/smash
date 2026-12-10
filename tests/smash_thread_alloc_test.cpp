@@ -12,8 +12,10 @@
 // itself, and malloc's fast path looks at nothing but the cache; memalign
 // did not look at the mark at all.
 //
-// This program defines usleep(), madvise() and sched_getcpu(). libsmash calls
-// them through its PLT, so its calls come here first, on its own threads: the
+// This program defines usleep() and sched_getcpu(), which libsmash calls
+// through its PLT, and takes libsmash's own madvise calls through
+// smash_set_madvise_hook (libsmash has a madvise of its own, so a definition
+// here is not found). Its calls come here first, on its own threads: the
 // coordinator sleeps with usleep() between ticks, the purge and the decommit
 // thread call madvise(), the node workers call sched_getcpu(). Whichever
 // thread arrives that the program did not start itself runs a set of
@@ -132,8 +134,10 @@ int usleep(useconds_t us) {
     return nanosleep(&ts, nullptr);
 }
 
-extern "C" __attribute__((visibility("default"), used))
-int madvise(void* addr, size_t len, int advice) noexcept {
+// libsmash's own madvise calls, through smash_set_madvise_hook (main()
+// registers it): libsmash has a madvise of its own now and makes its own
+// calls raw, so a definition here is no longer found through its PLT.
+static int madviseHook(void* addr, size_t len, int advice) {
     probe(2);
     return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
 }
@@ -151,6 +155,14 @@ int main() {
     g_in_arena = reinterpret_cast<in_arena_fn>(dlsym(RTLD_DEFAULT, "smash_in_arena"));
     if (!g_in_arena) {
         std::fprintf(stderr, "FAIL: not running under libsmash (smash_in_arena not found)\n");
+        return 1;
+    }
+    using set_hook_fn = void (*)(int (*)(void*, size_t, int));
+    if (auto set_hook = reinterpret_cast<set_hook_fn>(dlsym(RTLD_DEFAULT, "smash_set_madvise_hook"))) {
+        set_hook(madviseHook);
+    } else {
+        std::fprintf(stderr, "FAIL: libsmash has no smash_set_madvise_hook: the threads that only call "
+                             "madvise cannot be reached\n");
         return 1;
     }
     const char* lo = std::getenv("SMASH_LARGE_ONLY");

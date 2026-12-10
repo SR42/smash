@@ -90,6 +90,7 @@
     smash_arena_for;
     smash_in_arena;
     smash_page_info;
+    smash_set_madvise_hook;
     smash_run_cache_info;
     smash_release_hook_info;
     smash_subarena_pressure;
@@ -259,6 +260,13 @@
     mmap64;
     munmap;
     mremap;
+    madvise;
+    mprotect;
+    sbrk;
+    __sbrk;
+    mlock;
+    mlock2;
+    mlockall;
 
     # fstat / stat family — glibc remaps fstat → fstat64 with
     # _FILE_OFFSET_BITS=64 (Ubuntu C++ default); glibc < 2.33 routes through
@@ -531,6 +539,11 @@ GLIBC_2.29 {
 # fstat@GLIBC_2.33 specifically; if we only export fstat@GLIBC_2.2.5
 # the dynamic linker doesn't match and our wrapper is bypassed.
 # Export at both versions so we win regardless of binding age.
+GLIBC_2.27 {
+  global:
+    mlock2_227;
+} @SMASH_GLIBC_BASE_VERSION@;
+
 GLIBC_2.28 {
   global:
     statx;

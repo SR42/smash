@@ -175,7 +175,7 @@ A sixth test, `test_esr_write_bit`, covers a different aarch64 gap found while r
 
 Follow-ups for the case where the application allocates hugepages with `mmap`. All Linux-only; they skip cleanly elsewhere.
 
-- `test_hugepage_mmap` — application hugepage mappings under the mmap interposer. The interposer's filter (`isTrackableMapping()` in `src/linux_syscall_wrappers.cpp`) takes anonymous writable mappings and **skips `MAP_HUGETLB`**. It did not always: `registerLinuxExternalRange()` walks a mapping in 4 KiB strides, so under `SMASH_TRACK_EXTERNAL=1` every 4 KiB slice of an application hugepage mapping used to be registered as an external page and marked ACTIVE. hugetlb VMAs require huge-page-aligned addresses and lengths, so *every* page operation smash then performed on them was rejected — verified directly on a host with hugepages reserved: `mprotect` → EINVAL, `madvise(MADV_DONTNEED)` → EINVAL, `mmap(MAP_FIXED|MAP_ANON)` → ENOMEM. The test asserts that the app's `mmap(MAP_HUGETLB)` still succeeds, that its data stays byte-exact (smash's restore path is `remapPages()`, i.e. `MAP_FIXED|MAP_ANON`, which would shred a hugetlb VMA if the kernel allowed it), and that allocation keeps working. It also moves one mapping with a same-size `mremap` to a huge-aligned address (growing a hugetlb mapping is EINVAL; kernels that refuse the move too get a NOTE and skip it). Skips when the host has fewer than 8 hugepages free (CI runners have none; `sysctl -w vm.nr_hugepages=N` to exercise it).
+- `test_hugepage_mmap` — application hugepage mappings under the mmap interposer. The interposer's filter (`ext::eligibleMapping()` in `src/external_track.h`; it was `isTrackableMapping()` in the wrappers) takes private anonymous read-write mappings and **skips `MAP_HUGETLB`**. It did not always: the registration (`ext::registerRange()` now) walks a mapping in 4 KiB strides, so under `SMASH_TRACK_EXTERNAL=1` every 4 KiB slice of an application hugepage mapping used to be registered as an external page and marked ACTIVE. hugetlb VMAs require huge-page-aligned addresses and lengths, so *every* page operation smash then performed on them was rejected — verified directly on a host with hugepages reserved: `mprotect` → EINVAL, `madvise(MADV_DONTNEED)` → EINVAL, `mmap(MAP_FIXED|MAP_ANON)` → ENOMEM. The test asserts that the app's `mmap(MAP_HUGETLB)` still succeeds, that its data stays byte-exact (smash's restore path is `remapPages()`, i.e. `MAP_FIXED|MAP_ANON`, which would shred a hugetlb VMA if the kernel allowed it), and that allocation keeps working. It also moves one mapping with a same-size `mremap` to a huge-aligned address (growing a hugetlb mapping is EINVAL; kernels that refuse the move too get a NOTE and skip it). Skips when the host has fewer than 8 hugepages free (CI runners have none; `sysctl -w vm.nr_hugepages=N` to exercise it).
 - `test_hugepage_no_mprotect_storm` — same binary with `SMASH_TEST_STRICT_HUGEPAGE=1`, which turns wasted page operations on hugetlb pages from a WARN into a failure; this is the regression guard for the skip. Nothing records that a page is unmanageable, so a registered hugetlb slice is retried every tick forever: before the fix a 16 MiB mapping produced **8192 failing page operations in six seconds** and kept going, while the slices held VmRegion's `kTrackMaxPages` = 128 Ki-page external budget (512 MiB at 4 KiB pages) despite being permanently uncompressible. Now it produces 0.
 
   The skip needs a second half. `mremap`'s flags cannot say `MAP_HUGETLB`, and the `mremap` interposer used to register the destination of any move or growth unconditionally, so moving a hugetlb mapping re-registered it. It now tracks a moved or grown range only if the source was tracked (`vm->contains(old_addr)`), which carries the `mmap` filter's verdict across the remap. **Verified as a real discriminator for each half:** with the `MAP_HUGETLB` skip removed the strict test sees 8192 failing operations and fails; with only the `mremap` gate removed it sees 1024 — from the single moved 2 MiB mapping — and fails; with both it sees 0. Ordinary anonymous mappings grown by `mremap` are still tracked and compressed (both halves leave RSS, as before). A file-backed mapping grown by `mremap` stayed resident *before* the gate as well, so the gate is not claimed to fix a demonstrated file-mapping problem — only to keep the filter's verdict.
@@ -482,6 +482,106 @@ With a 30 s timeout nothing goes cold by itself, so a compressed page was hinted
 
 19 mutants, each failing at least one of the four (results in the commit message of the port). Not covered: the hints under `idle`/`yt` and with `SMASH_THP_UNIT` (root; `hintRestore`'s unit path has never run), a cold mark on a page that is compressed before its scan (only a race sets one; the scan clears it), `SMASH_WATCH_GROUP_PAGES` (a hinted page takes its group's lowest count like any other), a hint that could not be restored quietly at the VMA cap (falls back to a touch), pages outside the arena.
 
+## External mappings: what their owner does to them (2026-12-10, from upstream #127)
+
+The mechanism is in [external-tracking.md](external-tracking.md).
+
+**`test_external_patterns`, `test_external_patterns_large_only`**
+(`tests/external_patterns_test.cpp`; one executable in both malloc modes,
+preloaded, `SMASH_TRACK_EXTERNAL=1`, cold timeout 1 s; about 100 s). Each
+case maps private anonymous memory itself, waits for it to be compressed and
+then does to it what a bundled allocator, a runtime or a coroutine library
+does. A first argument runs one case; `EXTPAT_KEEPGOING=1` reports every
+failure instead of stopping at the first.
+
+**The wait is for the state COMPRESSED** (`smash_page_info`, which answers
+for tracked external pages since this port). Upstream's test waits until
+half the range is inaccessible in `/proc/self/maps`, which on this branch is
+also what a page armed for the read check looks like: with that wait `ops`
+and `thp` passed on the library from before the port, and both failed on it
+(old contents after a purge, zeros after `mprotect`) once the pages were
+given the time to be compressed. The kernel's view is still used where the
+claim is about protection (the guard page, locked memory, untouched pages).
+
+| Case | What it does to a compressed range | Fails without the port with |
+|---|---|---|
+| `ops` dontneed | `madvise(MADV_DONTNEED)`: reads zero, and no page is still compressed | the old contents came back |
+| `ops` free, unmap | `munmap` whole and in the middle; head and tail intact | (passed) |
+| `ops` fixed, fixedfile | `MAP_FIXED` anonymous and file mappings over it | (passed) |
+| `ops` mprotect | `mprotect(PROT_READ)`, then read | page 0 wrong (zeros) |
+| `ops` mremap | `mremap` to twice the size, may move | page 0 wrong |
+| `ops` second round | every range but the mprotect one is written again and **must be compressed again** | n/a |
+| `guard` | a `PROT_NONE` page in the middle keeps its protection and its contents | contents changed |
+| `fork`, `shared` | a child reads the range; a `MAP_SHARED` mapping shows the child's write | (passed) |
+| `sigmask`, `path` | the two default-path fixes of this step, on external memory | see the section below |
+| `mlock` | `mlock` succeeds, the range is never compressed again; a `MAP_LOCKED` mapping is never tracked | `mlock` errno 12 |
+| `noreserve` | a 64 MiB `MAP_NORESERVE` reservation, 2 MiB touched: the untouched part stays accessible | 15872 untouched pages inaccessible |
+| `thp` | `MADV_DONTNEED` of a 2 MiB-aligned part | not zero |
+| `sbrk` | break growth is tracked and compressed | never compressed |
+| `ucstack` | a suspended `makecontext` stack is compressed and resumed | (passed: this branch's alternate stack) |
+| `vmacap` | 32 MiB with every other page kept hot, the map 3000 short of `vm.max_map_count` | (passed) |
+| `vmarestore` | a page in the middle of a fully compressed 4 MiB run is read **with the map full** | abort after a 2 s stall |
+| `release` | `munmap`, `MAP_FIXED` anonymous and `MAP_FIXED` file over three compressed ranges: `stored_bytes` (`smash_get_stats`) falls by at least half of each range's copies, and the unmapped and the file-mapped page are no longer tracked | n/a |
+| `reprotect` | `mprotect(RW)` on a compressed RW range: restored, and compressed again | n/a |
+| `churn` | 5 GiB of cumulative 1 MiB map/touch/unmap, then a mapping must still be compressed | slot budget used up |
+| `mlockall` | `mlockall(MCL_FUTURE)`: nothing stays compressed, and neither the old mapping nor one made afterwards is compressed again. Last: it ends tracking for the process | n/a |
+
+`vmarestore`, `release`, `reprotect`, `mlockall`, the strict second round,
+the no-longer-compressed check after a purge and the `MAP_LOCKED` check are
+this branch's. They exist because of the mutations: with upstream's cases
+alone C1, C2, C12 and C15 below survived, and three of them are real defects
+nobody reading the mapping can see (every copy of every unmapped mapping
+kept; a file mapping left as a page smash believes compressed; a purged page
+whose old copy the next whole-VMA restore or drain writes back). `munmap`
+without its settle passed because the next mapping at the address is
+registered over the old slots and marked in use. Upstream's `churn` was 2 GiB
+against a budget its own change had raised to 4 GiB, so it passed with no
+slot ever recycled; it is 5 GiB here.
+
+Mutations (19, all caught; `SMASH_LARGE_ONLY=1`, the case named):
+
+| | Mutation | Caught by |
+|---|---|---|
+| C1 | `munmap` does not settle the range | `release` |
+| C2 | a `MAP_FIXED` `mmap` does not settle the range | `release` |
+| C3 | a discarding `madvise` does not settle the range | `ops` dontneed, `thp` |
+| C4 | `mprotect` does not settle the range | `ops` mprotect, `guard`, `reprotect` |
+| C5 | `mprotect(RW)` does not register the range again | `reprotect` |
+| C6 | `mremap` does not settle the old range | `ops` (SIGSEGV) |
+| C7 | `mremap` does not register its result | `ops` second round |
+| C8 | `sbrk` growth is not registered | `sbrk` |
+| C9 | `mlock` does not settle the range | `mlock` |
+| C10 | `mlockall` does not untrack | `mlockall` |
+| C11 | `mlockall(MCL_FUTURE)` leaves registration on | `mlockall` |
+| C12 | a purge keeps the blob | `ops` dontneed, `thp` |
+| C13 | a restore does not decompress | `ops` mprotect and mremap, `mlock` |
+| C14 | an untracked slot is not recycled | `churn` |
+| C15 | an unmapped page stays tracked (as EMPTY) | `release` |
+| C16 | an untouched page is not taken for written | `noreserve` |
+| C17 | no whole-VMA restore for an external page | `vmarestore` (abort) |
+| C18 | `mlockall` drops the blobs and keeps the pages tracked | `mlockall` |
+| C19 | a `MAP_LOCKED` mapping is tracked | `mlock` |
+
+Not verified by mutation: `fork` (the track lock in the fork lock set needs a
+fork while another thread registers), `shared`, `ucstack` and `vmacap`,
+which passed before the port and guard what was already there. `mlock`
+skips its body when `RLIMIT_MEMLOCK` is under 4 MiB and `mlockall` under
+256 MiB, with a line on stderr; `vmarestore` and `vmacap` when
+`vm.max_map_count` is above 1 048 576 (filling the map takes too long).
+These are skips of one case inside a test that passes, so read the output
+when changing them.
+
+**`test_stdio_first_fill`, `test_stdio_first_fill_large_only`**
+(`tests/stdio_first_fill_test.cpp`, upstream's as it is). Opens, reads and
+closes a file with pauses past the cold timeout, so that the buffer libc
+allocates at a stream's first read is a recycled block on a compressed page.
+Upstream's full mode failed there (libc's internal `read` got `EFAULT`) and
+its fix retries in the `fread`/`fgets`/`fgetc` wrappers. **Here the test
+passed before the port**: stdio buffers come from the system allocator
+(`StdioBufferCaller`). It is kept as a second guard of that rule, in the
+shape of the failure upstream found; it has not been shown to fail on this
+branch by a mutation, and `test_stdio_*` is what guards the rule.
+
 ## Blocked fault signals and paths on compressed pages (2026-12-10, from upstream #127)
 
 Both are failures of the default path that need no `SMASH_TRACK_EXTERNAL`;
@@ -622,7 +722,7 @@ Mechanism and differences from upstream: [safety.md](safety.md). Upstream's five
 
 ## The slab purge and the lock (2026-11-10, issue #49)
 
-- `test_slab_purge_unlocked` / `test_slab_purge_fork` (`slab_purge_test.cpp`, interposed, one arena, `SMASH_EMPTY_RESIDENT_MB=256`) — the tick's purge of long-empty slab spans drops their pages without the slab's lock. The program defines `madvise()` itself (default visibility and `used`: the tests build with `-fvisibility=hidden` and LTO, which otherwise drop it), so libsmash's calls reach it first and it can hold the purge inside one.
+- `test_slab_purge_unlocked` / `test_slab_purge_fork` (`slab_purge_test.cpp`, interposed, one arena, `SMASH_EMPTY_RESIDENT_MB=256`) — the tick's purge of long-empty slab spans drops their pages without the slab's lock. The program takes libsmash's own `madvise` calls through `smash_set_madvise_hook` (`vm::g_madvise_hook`, read by `vm::rawMadvise`), so it sees every purge call and can hold the purge inside one. Until 2026-12-10 it defined `madvise()` itself and was found through libsmash's PLT; since the port of upstream #127 libsmash exports a `madvise` of its own and makes its own calls raw, and both tests failed with "no purge within 60 s" (the purge ran; nothing saw it). With the hook the three mutations rerun give the recorded results (lock held: the other thread waits 10 s; one call per span: 2047 calls; fork pause ignored: 65504 of 65536 KiB dropped at return).
   - `unlocked`, part 1: 32 MiB of 256-byte objects freed; inside the purge's first `madvise` a second thread allocates the same number from the same call site, which uses up every empty span of the slab, and fills them. It must finish while the purge is still inside the call, none of its objects may lie in the range being dropped, and all must hold their bytes afterwards. It also checks that at least half of those objects came from the freed spans, or the two threads did not share a slab and the test shows nothing.
   - `unlocked`, part 2: those objects freed, the next purge counted: at least 90% dropped, in calls of 128 KiB or more on average (one call per span is 16 KiB; measured 33 calls of 992 KiB).
   - `fork`: 64 MiB freed, every purge call slowed by 5 ms; `fork()` during the purge must return within 1.5 s and before three quarters of the purge is done (10 ms and 1 MiB of 64 measured), the child must be able to allocate from that slab, and the rest must be purged afterwards.
@@ -632,7 +732,7 @@ Mechanism and differences from upstream: [safety.md](safety.md). Upstream's five
 
 ## smash's own threads (2026-11-10, issue #7)
 
-- `test_smash_thread_alloc_full` / `test_smash_thread_alloc_large_only` (`smash_thread_alloc_test.cpp`, interposed, `SMASH_COLD_TIMEOUT_SEC=1`) — a thread smash creates never gets arena memory from `malloc`, `calloc`, `realloc`, `posix_memalign`, `aligned_alloc`, `operator new` or `strdup`. The program defines `usleep()`, `madvise()` and `sched_getcpu()` (default visibility and `used`, as in `slab_purge_test.cpp`); libsmash calls them through its PLT on its own threads (the coordinator sleeps with `usleep` between ticks, the purge and the decommit thread call `madvise`, node workers call `sched_getcpu`), and each thread that arrives runs the set of allocations once and records what `smash_in_arena` says. A thread-local set on the main thread tells the program's own thread apart.
+- `test_smash_thread_alloc_full` / `test_smash_thread_alloc_large_only` (`smash_thread_alloc_test.cpp`, interposed, `SMASH_COLD_TIMEOUT_SEC=1`) — a thread smash creates never gets arena memory from `malloc`, `calloc`, `realloc`, `posix_memalign`, `aligned_alloc`, `operator new` or `strdup`. The program defines `usleep()` and `sched_getcpu()` (default visibility and `used`: the tests build with `-fvisibility=hidden` and LTO, which otherwise drop them) and takes libsmash's own `madvise` calls through `smash_set_madvise_hook`, as `slab_purge_test.cpp` does and for its reason (with `madvise()` defined in the program the test still passed after the port of #127, on the threads the other two calls reach, and no longer on those that only call `madvise`); libsmash calls them on its own threads (the coordinator sleeps with `usleep` between ticks, the purge and the decommit thread call `madvise`, node workers call `sched_getcpu`), and each thread that arrives runs the set of allocations once and records what `smash_in_arena` says. A thread-local set on the main thread tells the program's own thread apart.
   - The main thread runs the same set as the control: in full mode all ten blocks must be in the arena, in large-only mode the three of 2 MiB. Without that the set would say nothing about the other threads.
   - On each of smash's threads none may be, every block must be usable for its whole size, `malloc_usable_size` must cover it, a `realloc` must keep the bytes, and the frees must work. At least one thread must be reached (10-17 are on the 8-CPU, 4-node host).
   - The three 2 MiB requests are made from `usleep()` only, where the caller holds no lock: with the defect, such a request from inside `madvise()` could need a lock the calling thread holds.

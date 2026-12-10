@@ -1153,6 +1153,33 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# SMASH_TRACK_EXTERNAL: what a bundled allocator, a runtime's arenas and a
+# coroutine library do to memory smash has registered and compressed (munmap,
+# madvise, mprotect, mremap, MAP_FIXED, sbrk, mlock, fork, slot churn, the map
+# limit). From upstream #127; the wait is for the COMPRESSED state here, and
+# `vmarestore` is this branch's (agents/tests.md). One executable, both malloc
+# modes: external tracking does not depend on SMASH_LARGE_ONLY.
+add_executable(external_patterns_test external_patterns_test.cpp)
+set_target_properties(external_patterns_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(external_patterns_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+smash_add_preload_test(test_external_patterns external_patterns_test
+  ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1")
+smash_add_preload_test(test_external_patterns_large_only external_patterns_test
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1")
+set_tests_properties(test_external_patterns test_external_patterns_large_only PROPERTIES TIMEOUT 300)
+
+# A stdio stream's buffer, allocated by libc at the first read, on a compressed
+# page: the read libc makes into it must not fail the stream (from upstream
+# #127, where it failed in full mode; here the buffer comes from the system
+# allocator, StdioBufferCaller, and the test guards that).
+add_executable(stdio_first_fill_test stdio_first_fill_test.cpp)
+set_target_properties(stdio_first_fill_test PROPERTIES CXX_STANDARD 20)
+smash_add_preload_test(test_stdio_first_fill stdio_first_fill_test
+  ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1")
+smash_add_preload_test(test_stdio_first_fill_large_only stdio_first_fill_test
+  ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+set_tests_properties(test_stdio_first_fill test_stdio_first_fill_large_only PROPERTIES TIMEOUT 120)
+
 # A path string on a compressed page: the kernel copies it itself and the call
 # fails with EFAULT (from upstream #127; see agents/tests.md).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1582,8 +1609,9 @@ if(NOT APPLE)
   # resident-empty cap above what the test frees, so the free drops nothing.
   add_executable(slab_purge_test slab_purge_test.cpp)
   target_link_libraries(slab_purge_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
-  # The test defines madvise(); libsmash must find that definition.
-  set_target_properties(slab_purge_test PROPERTIES ENABLE_EXPORTS ON)
+  # The test watches libsmash's own madvise calls through
+  # smash_set_madvise_hook (it used to define madvise() and need its symbols
+  # exported for libsmash to find it).
   add_test(NAME test_slab_purge_unlocked COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_NUM_ARENAS=1"
     "SMASH_EMPTY_RESIDENT_MB=256" "SMASH_DEFER_PHASES_MS=0"

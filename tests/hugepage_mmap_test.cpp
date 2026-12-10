@@ -2,8 +2,9 @@
 //
 // smash's Linux mmap interposer registers application-direct mappings so the
 // compressor can see them (src/linux_syscall_wrappers.cpp, SMASH_TRACK_EXTERNAL=1).
-// Its filter, isTrackableMapping(), takes anonymous writable mappings and skips
-// MAP_HUGETLB. It did not always skip MAP_HUGETLB, and registerLinuxExternalRange
+// Its filter, ext::eligibleMapping() (src/external_track.h), takes private
+// anonymous read-write mappings and skips MAP_HUGETLB. It did not always skip
+// MAP_HUGETLB, and the registration (ext::registerRange)
 // walks a mapping in kPageSize (4 KiB) strides, so an application that allocated
 //
 //     mmap(NULL, n, PROT_READ|PROT_WRITE,
@@ -309,8 +310,8 @@ int main() {
                     "FAIL: smash attempted %zu page operations on hugetlb "
                     "pages, all of which the kernel must reject (hugetlb VMAs "
                     "require huge-page-aligned addresses and lengths).\n"
-                    "      The mmap interposer in src/linux_syscall_wrappers.cpp "
-                    "(isTrackableMapping) must skip MAP_HUGETLB; this means "
+                    "      The mmap interposer's filter in src/external_track.h "
+                    "(eligibleMapping) must skip MAP_HUGETLB; this means "
                     "each 4 KiB slice of an application hugepage mapping was "
                     "registered as an external page again. Nothing "
                     "records the failure, so the compressor retries every tick "
@@ -324,7 +325,7 @@ int main() {
             printf("WARN: smash attempted %zu page operations on hugetlb "
                    "pages, all necessarily rejected by the kernel. "
                    "The MAP_HUGETLB skip in the mmap interposer "
-                   "(isTrackableMapping) has regressed; the retries repeat "
+                   "(ext::eligibleMapping) has regressed; the retries repeat "
                    "every tick and the slices consume "
                    "VmRegion's external slot budget. Run with "
                    "SMASH_TEST_STRICT_HUGEPAGE=1 to make this a failure.\n",

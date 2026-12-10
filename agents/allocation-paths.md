@@ -5,7 +5,7 @@ How allocations are routed (arena vs direct mapping, slab vs LargeAlloc, mid-siz
 ## Hugepages and THP
 
 **Explicit hugepages (`MAP_HUGETLB`): supported by exclusion.** The mmap
-interposer's filter skips them (`isTrackableMapping()`), so an application's
+interposer's filter skips them (`ext::eligibleMapping()`), so an application's
 hugetlb mappings keep working and are never tracked or compressed. That skip is
 load-bearing, not an omission — a hugetlb VMA only accepts huge-page-aligned
 operations, so every `mprotect`/`madvise`/`MAP_FIXED` smash would issue on one

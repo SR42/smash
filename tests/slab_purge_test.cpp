@@ -9,8 +9,11 @@
 // it. The spans now leave the slab's lists 64 at a time and their pages are
 // dropped with the lock released, neighbours in one call.
 //
-// This program defines madvise(), so libsmash's calls come here first: it
-// sees every purge call, and can hold the purge inside one.
+// This program takes libsmash's own madvise calls (smash_set_madvise_hook):
+// it sees every purge call, and can hold the purge inside one. It used to
+// define madvise() and be found through libsmash's PLT; libsmash has a
+// madvise of its own now (the application's, for SMASH_TRACK_EXTERNAL) and
+// makes its own calls raw.
 //
 //   unlocked   (1) Free 32 MiB of 256-byte objects and wait for the purge.
 //              Inside its first madvise a second thread allocates the same
@@ -103,11 +106,8 @@ bool awaitBytes(uint64_t want, int seconds) {
 }
 }  // namespace
 
-// libsmash calls madvise through its PLT; this definition is found first.
-// Default visibility and `used`: the tests build with -fvisibility=hidden
-// and LTO, which otherwise drop it as an unreferenced local.
-extern "C" __attribute__((visibility("default"), used))
-int madvise(void* addr, size_t len, int advice) noexcept {
+// Where libsmash's own madvise calls go once main() has registered it.
+static int purgeHook(void* addr, size_t len, int advice) {
     const int mode = g_mode.load(std::memory_order_acquire);
     const auto a = reinterpret_cast<uintptr_t>(addr);
     if (mode != kOff && advice == MADV_DONTNEED && a >= g_lo.load() && a < g_hi.load()) {
@@ -341,6 +341,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: not running under libsmash (smash_in_arena not found)\n");
         return 1;
     }
+    using set_hook_fn = void (*)(int (*)(void*, size_t, int));
+    auto set_hook = reinterpret_cast<set_hook_fn>(dlsym(RTLD_DEFAULT, "smash_set_madvise_hook"));
+    if (!set_hook) {
+        std::fprintf(stderr, "FAIL: libsmash has no smash_set_madvise_hook: its purge cannot be watched\n");
+        return 1;
+    }
+    set_hook(purgeHook);
     void* probe = site(kObj);
     if (!probe || !in_arena(probe)) {
         std::fprintf(stderr, "FAIL: a %zu-byte block is not in the arena (SMASH_LARGE_ONLY=0 needed)\n", kObj);

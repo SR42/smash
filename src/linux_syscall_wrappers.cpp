@@ -22,6 +22,7 @@
 
 #include "smash_heap.h"
 #include "vm/syscall_compat.h"
+#include "external_track.h"
 
 #include <atomic>
 #include <dlfcn.h>
@@ -2444,115 +2445,18 @@ SMASH_VISIBLE ssize_t pwritev2_226(int fd, const struct iovec* iov, int iovcnt, 
     return pwritev2(fd, iov, iovcnt, offset, flags);
 }
 
-// ── External-mapping interposers (mmap / munmap) ────────────────────────────
+// ── External-mapping interposers (mmap / munmap / madvise / mprotect / mremap)
 //
-// Application-direct mmap calls (e.g., SpiderMonkey GC arenas, jemalloc
-// internal slabs in projects that bundle it) bypass smash's malloc and so
-// escape compression. Track MAP_ANONYMOUS + PROT_WRITE mappings via
-// VmRegion's external-page hash so the compressor's tick can see them.
-// File-backed and read-only mappings are explicitly skipped (the former
-// would break msync semantics under compression; the latter never need it).
+// Application-direct mmap calls (bundled jemalloc / mimalloc arenas, CPython
+// obmalloc arenas, FFmpeg frame pools) bypass smash's malloc and so escape
+// compression. With SMASH_TRACK_EXTERNAL=1, private anonymous RW mappings are
+// registered with VmRegion's external-page hash so the compressor's tick sees
+// them (policy: ext::eligibleMapping in external_track.h), and every later
+// call that changes such memory first settles smash's state for it
+// (ext::detachRange → CompressorThread::detachExternalRange).
 //
-// External tracking is OFF by default; set SMASH_TRACK_EXTERNAL=1 to
-// enable. Same opt-in polarity as the macOS path — see smash_heap.cpp
-// for the rationale (Firefox-on-macOS regression with the registration
-// path active).
-
-namespace {
-
-inline bool externalTrackingEnabledLinux() {
-    static const bool enabled = []{
-        const char* v = std::getenv("SMASH_TRACK_EXTERNAL");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
-
-inline void registerLinuxExternalRange(smash::VmRegion* vm, void* base, size_t len) {
-    if (!vm || !base || !len) return;
-    if (!externalTrackingEnabledLinux()) return;
-    // Profile-driven skip: if we already know external pages are hot from a
-    // prior run, skip the O(pages) registration loop entirely.
-    if (smash::g_smash_skip_external_tracking.load(std::memory_order_acquire)) return;
-    // Safety check: page_states must be initialized
-    if (!smash::g_smash_page_states_for_external) return;
-
-    size_t npages = (len + smash::kPageSize - 1) / smash::kPageSize;
-
-    // Oversized single mapping guard. A mapping larger than the entire
-    // external-page slot budget can never be fully tracked, and such mappings
-    // are invariably app-managed arenas (a DB buffer pool, a JVM/GC heap) that
-    // the application keeps warm — so compressing them is counterproductive
-    // AND the registration loop would burn O(slot-budget) work inside the
-    // caller's mmap() (observed wedging mariadbd startup for minutes on a
-    // 6 GiB InnoDB buffer pool). Skip the whole mapping rather than tracking a
-    // useless prefix. Logged once so the coverage gap is never silent.
-    if (npages > vm->externalSlotCapacity()) {
-        static std::atomic<bool> warned{false};
-        bool expected = false;
-        if (warned.compare_exchange_strong(expected, true,
-                                           std::memory_order_relaxed)) {
-            char buf[192];
-            int n = smash::safe_snprintf(buf, sizeof(buf),
-                "[smash] SMASH_TRACK_EXTERNAL: skipping mmap of %zu pages "
-                "(> %zu slot budget) at %p — likely an app-managed arena kept "
-                "warm; not compressible. Further such skips are silent.\n",
-                npages, vm->externalSlotCapacity(), base);
-            if (n > 0) (void)!::write(2, buf, (size_t)n);
-        }
-        return;
-    }
-
-    auto start = reinterpret_cast<uintptr_t>(base) & ~(uintptr_t{smash::kPageSize} - 1);
-    auto end = (reinterpret_cast<uintptr_t>(base) + len + smash::kPageSize - 1)
-               & ~(uintptr_t{smash::kPageSize} - 1);
-    for (uintptr_t p = start; p < end; p += smash::kPageSize) {
-        size_t idx = vm->trackExternalPage(p);
-        if (idx == 0) continue;
-        smash::g_smash_page_states_for_external->set(idx, smash::PageState::ACTIVE);
-    }
-}
-
-inline void deregisterLinuxExternalRange(smash::VmRegion* vm, void* base, size_t len) {
-    if (!vm || !base || !len) return;
-    if (!externalTrackingEnabledLinux()) return;
-    // Safety check: page_states must be initialized
-    if (!smash::g_smash_page_states_for_external) return;
-
-    auto start = reinterpret_cast<uintptr_t>(base) & ~(uintptr_t{smash::kPageSize} - 1);
-    auto end = (reinterpret_cast<uintptr_t>(base) + len + smash::kPageSize - 1)
-               & ~(uintptr_t{smash::kPageSize} - 1);
-    for (uintptr_t p = start; p < end; p += smash::kPageSize) {
-        // Untrack UNDER the per-page lock so a compressor worker mid-snapshot on
-        // this external page can't race the real munmap (in the caller, AFTER
-        // this returns) and read an unmapped page. Proven necessary +
-        // deadlock-free by model/SmashExternalRace.{lean,tla}: no
-        // mprotect/munmap is performed while the per-page lock is held.
-        vm->untrackExternalPageLocked(p,
-            smash::g_smash_page_locks_for_external,
-            smash::g_smash_page_states_for_external);
-    }
-}
-
-// Which application mmaps are compression candidates. Anonymous and writable
-// only (see above), and never MAP_HUGETLB: a hugetlb VMA only accepts
-// huge-page-aligned addresses and lengths, so every 4 KiB mprotect / madvise /
-// MAP_FIXED smash would issue on a registered slice is rejected with EINVAL or
-// ENOMEM. Nothing records that a page is unmanageable, so the compressor used
-// to retry every tick forever — 8192 failing page operations in 6 s for one
-// 16 MiB mapping — while the slices permanently held external slots
-// (test_hugepage_no_mprotect_storm).
-inline bool isTrackableMapping(int prot, int flags, size_t len) {
-    if (len == 0) return false;
-    if (!(flags & MAP_ANONYMOUS)) return false;
-    if (!(prot & PROT_WRITE)) return false;
-#ifdef MAP_HUGETLB
-    if (flags & MAP_HUGETLB) return false;
-#endif
-    return true;
-}
-
-}  // namespace
+// smash's own mmap/madvise/mprotect go through raw syscalls (platform_mem.h),
+// so none of these wrappers ever sees smash-internal memory.
 
 // Unresolved (a dlsym recursion on this thread): the raw syscall. Returning
 // MAP_FAILED here failed an application's own mmap once, with a stale errno.
@@ -2563,12 +2467,32 @@ static void* rawMmap(void* addr, size_t len, int prot, int flags, int fd, off64_
 SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     using fn_t = void*(*)(void*, size_t, int, int, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, mmap);
+    auto* vm = smash::g_smash_vm_region;
+    // MAP_FIXED replaces whatever was mapped there: settle tracked pages
+    // first. Restore (not discard): if the mmap fails, the old mapping may
+    // survive and must still hold its data.
+    if (vm && (flags & MAP_FIXED) && addr && len)
+        smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
     void* ret = real_mmap ? real_mmap(addr, len, prot, flags, fd, offset)
                           : rawMmap(addr, len, prot, flags, fd, offset);
-    if (ret == MAP_FAILED) return ret;
-    if (!isTrackableMapping(prot, flags, len)) return ret;
+    if (ret == MAP_FAILED || len == 0) return ret;
+    if (vm && smash::ext::eligibleMapping(prot, flags))
+        smash::ext::registerRange(vm, ret, len);
+    return ret;
+}
+
+// mmap64 is the LFS (Large File Support) version used internally by glibc
+SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
+    using fn_t = void*(*)(void*, size_t, int, int, int, off64_t);
+    SMASH_LAZY_RESOLVE(fn_t, mmap64);
     auto* vm = smash::g_smash_vm_region;
-    if (vm) registerLinuxExternalRange(vm, ret, len);
+    if (vm && (flags & MAP_FIXED) && addr && len)
+        smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
+    void* ret = real_mmap64 ? real_mmap64(addr, len, prot, flags, fd, offset)
+                            : rawMmap(addr, len, prot, flags, fd, offset);
+    if (ret == MAP_FAILED || len == 0) return ret;
+    if (vm && smash::ext::eligibleMapping(prot, flags))
+        smash::ext::registerRange(vm, ret, len);
     return ret;
 }
 
@@ -2576,25 +2500,117 @@ SMASH_VISIBLE int munmap(void* addr, size_t len) {
     using fn_t = int(*)(void*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, munmap);
     auto* vm = smash::g_smash_vm_region;
-    if (vm && addr && len) deregisterLinuxExternalRange(vm, addr, len);
+    // Untrack and free the blobs under the page locks BEFORE the real munmap,
+    // so that no compressor thread is reading a page as it goes away; no
+    // system call runs under a page lock.
+    if (vm && addr && len) smash::ext::detachRange(vm, addr, len, smash::ext::kUnmap);
     if (!real_munmap) return static_cast<int>(syscall(SYS_munmap, addr, len));
     return real_munmap(addr, len);
 }
 
-// mmap64 is the LFS (Large File Support) version used internally by glibc
-SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
-    using fn_t = void*(*)(void*, size_t, int, int, int, off64_t);
-    SMASH_LAZY_RESOLVE(fn_t, mmap64);
-    void* ret = real_mmap64 ? real_mmap64(addr, len, prot, flags, fd, offset)
-                            : rawMmap(addr, len, prot, flags, fd, offset);
-    if (ret == MAP_FAILED) return ret;
-    if (!isTrackableMapping(prot, flags, len)) return ret;
+// sbrk / __sbrk: bundled allocators that grow the program break themselves
+// (gperftools tcmalloc's SbrkSysAllocator calls __sbrk) get private anonymous
+// RW heap. glibc malloc's own break growth is an internal call and never
+// reaches these wrappers.
+namespace {
+using sbrk_fn = void* (*)(intptr_t);
+void* trackedSbrk(sbrk_fn real, intptr_t inc) {
     auto* vm = smash::g_smash_vm_region;
-    if (vm) registerLinuxExternalRange(vm, ret, len);
-    return ret;
+    if (vm && inc < 0) {
+        // Shrink: [brk+inc, brk) goes away. Drop smash's state first (same
+        // ordering as munmap, so no worker is mid-snapshot on it).
+        char* cur = static_cast<char*>(real(0));
+        if (cur != reinterpret_cast<char*>(-1))
+            smash::ext::detachRange(vm, cur + inc, static_cast<size_t>(-inc), smash::ext::kUnmap);
+    }
+    void* old = real(inc);
+    if (vm && inc > 0 && old != reinterpret_cast<void*>(-1))
+        smash::ext::registerRange(vm, old, static_cast<size_t>(inc));
+    return old;
+}
+}  // namespace
+
+SMASH_VISIBLE void* sbrk(intptr_t inc) {
+    using fn_t = void*(*)(intptr_t);
+    SMASH_LAZY_RESOLVE(fn_t, sbrk);
+    if (!real_sbrk) { errno = ENOMEM; return reinterpret_cast<void*>(-1); }
+    return trackedSbrk(real_sbrk, inc);
 }
 
-// mremap can grow/move mappings — track new range, untrack old if moved
+SMASH_VISIBLE void* __sbrk(intptr_t inc) {
+    using fn_t = void*(*)(intptr_t);
+    SMASH_LAZY_RESOLVE(fn_t, __sbrk);
+    if (!real___sbrk) { errno = ENOMEM; return reinterpret_cast<void*>(-1); }
+    return trackedSbrk(real___sbrk, inc);
+}
+
+// madvise: allocators purge freed extents with DONTNEED / FREE. Drop smash's
+// blob for those pages first, or a later access would decompress stale data
+// over memory the allocator believes is zero (jemalloc's calloc fast path).
+SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
+    // Direct syscall (glibc's madvise is a bare syscall wrapper): no dlsym
+    // resolution window in which the call could fail.
+    auto* vm = smash::g_smash_vm_region;
+    if (vm && addr && len && smash::ext::discardAdvice(advice))
+        smash::ext::detachRange(vm, addr, len, smash::ext::kPurge);
+    return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+}
+
+// mprotect: the app takes over the protection of these pages (guard pages,
+// read-only freezing, W^X). Put compressed contents back and untrack them,
+// then re-register if the range ends up plain RW again.
+SMASH_VISIBLE int mprotect(void* addr, size_t len, int prot) {
+    auto* vm = smash::g_smash_vm_region;
+    size_t tracked = 0;
+    if (vm && addr && len)
+        tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
+    int rc = static_cast<int>(syscall(SYS_mprotect, addr, len, prot));
+    // Only re-track a range that was wholly tracked before (so it is known
+    // private anonymous memory).
+    if (rc == 0 && tracked && prot == (PROT_READ | PROT_WRITE) &&
+        tracked == (smash::ext::pageUp(addr, len) - smash::ext::pageDown(addr)) / smash::kPageSize)
+        smash::ext::registerRange(vm, addr, len);
+    return rc;
+}
+
+// mlock / mlock2 / mlockall: locked memory is to stay resident (and may hold
+// secrets kept out of swap), so a tracked external page is restored and
+// untracked before it is locked; locking a compressed one failed with ENOMEM
+// (it is PROT_NONE). mlockall untracks every external page, and with
+// MCL_FUTURE no later mapping is tracked. From upstream #127. Raw system
+// calls: glibc's are bare wrappers, and smash's own mlock of a pinned store
+// must not wait for a dlsym.
+SMASH_VISIBLE int mlock(const void* addr, size_t len) {
+    auto* vm = smash::g_smash_vm_region;
+    if (vm && addr && len)
+        smash::ext::detachRange(vm, const_cast<void*>(addr), len, smash::ext::kRestore);
+    return static_cast<int>(syscall(SYS_mlock, addr, len));
+}
+SMASH_VISIBLE int mlock2(const void* addr, size_t len, unsigned int flags) {
+    auto* vm = smash::g_smash_vm_region;
+    if (vm && addr && len)
+        smash::ext::detachRange(vm, const_cast<void*>(addr), len, smash::ext::kRestore);
+#ifdef SYS_mlock2
+    return static_cast<int>(syscall(SYS_mlock2, addr, len, flags));
+#else
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+SMASH_VISIBLE int mlock2_227(const void* addr, size_t len, unsigned int flags) {
+    return mlock2(addr, len, flags);
+}
+__asm__(".symver mlock2_227,mlock2@GLIBC_2.27");
+SMASH_VISIBLE int mlockall(int flags) {
+    if (flags & MCL_FUTURE) smash::ext::g_no_new_tracking.store(true, std::memory_order_relaxed);
+    smash::ext::detachAll(smash::g_smash_vm_region);
+    return static_cast<int>(syscall(SYS_mlockall, flags));
+}
+
+// mremap can grow / shrink / move a mapping, carrying its (possibly PROT_NONE
+// compressed) pages along. Restore + untrack the old range first, re-register
+// the result.
 SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int flags, ...) {
     using fn_t = void*(*)(void*, size_t, size_t, int, ...);
     SMASH_LAZY_RESOLVE(fn_t, mremap);
@@ -2607,6 +2623,13 @@ SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int
         va_end(ap);
     }
 
+    auto* vm = smash::g_smash_vm_region;
+    size_t tracked = 0;
+    if (vm && old_addr && old_size)
+        tracked = smash::ext::detachRange(vm, old_addr, old_size, smash::ext::kRestore);
+    if (vm && (flags & MREMAP_FIXED) && new_addr && new_size)
+        smash::ext::detachRange(vm, new_addr, new_size, smash::ext::kRestore);
+
     void* ret;
     if (!real_mremap) {   // a dlsym recursion on this thread: the raw syscall
         ret = reinterpret_cast<void*>(syscall(SYS_mremap, old_addr, old_size, new_size, flags, new_addr));
@@ -2615,31 +2638,11 @@ SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int
     } else {
         ret = real_mremap(old_addr, old_size, new_size, flags);
     }
-
-    if (ret == MAP_FAILED) return ret;
-
-    auto* vm = smash::g_smash_vm_region;
-    // mremap's flags say nothing about the mapping's type, so a moved or grown
-    // range is tracked only if its source was: that keeps the mmap filter's
-    // verdict (MAP_HUGETLB, file-backed, read-only are never tracked) instead
-    // of registering whatever the application remaps.
-    if (vm && externalTrackingEnabledLinux() &&
-        vm->contains(reinterpret_cast<uintptr_t>(old_addr))) {
-        // If mapping moved (ret != old_addr), untrack old and track new
-        if (ret != old_addr) {
-            deregisterLinuxExternalRange(vm, old_addr, old_size);
-            registerLinuxExternalRange(vm, ret, new_size);
-        } else if (new_size > old_size) {
-            // Grew in place — track additional pages
-            registerLinuxExternalRange(vm,
-                reinterpret_cast<char*>(ret) + old_size,
-                new_size - old_size);
-        } else if (new_size < old_size) {
-            // Shrunk — untrack removed pages
-            deregisterLinuxExternalRange(vm,
-                reinterpret_cast<char*>(ret) + new_size,
-                old_size - new_size);
-        }
+    // mremap's flags say nothing about the mapping's type, so the result is
+    // tracked only if its source was: that keeps the mmap filter's verdict.
+    if (vm && tracked) {
+        if (ret != MAP_FAILED) smash::ext::registerRange(vm, ret, new_size);
+        else smash::ext::registerRange(vm, old_addr, old_size);  // unchanged
     }
     return ret;
 }

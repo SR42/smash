@@ -570,7 +570,10 @@ public:
 #if defined(__linux__)
             // In place only: a moved mapping would need the page map and
             // the span re-pointed, which the copy path already does.
-            void* r = mremap(base, size_t{old_pages} * kPageSize, new_bytes, 0);
+            // A raw call: libsmash's mremap wrapper is for the application's
+            // mappings (it settles and registers tracked external ranges).
+            void* r = reinterpret_cast<void*>(
+                syscall(SYS_mremap, base, size_t{old_pages} * kPageSize, new_bytes, 0));
             if (r == MAP_FAILED || r != base) return false;
 #else
             return false;

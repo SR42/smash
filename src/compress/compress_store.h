@@ -152,9 +152,9 @@ class CompressStore {
     void decommitStore(char* addr, size_t len) {
         if (pin_mode_ == PinMode::kMlock) vm::unlockPages(addr, len);
 #if defined(__linux__)
-        (void)madvise(addr, len, MADV_DONTNEED);
+        (void)vm::rawMadvise(addr, len, MADV_DONTNEED);
 #elif defined(__APPLE__)
-        (void)madvise(addr, len, MADV_FREE_REUSABLE);
+        (void)vm::rawMadvise(addr, len, MADV_FREE_REUSABLE);
 #else
         vm::decommitPages(addr, len);
 #endif
@@ -577,7 +577,7 @@ public:
                            r->page_live[q].load(std::memory_order_relaxed) != 0)
                         ++q;
 #if defined(__linux__)
-                    (void)madvise(r->base + (p << sh), (q - p) << sh, MADV_WILLNEED);
+                    (void)vm::rawMadvise(r->base + (p << sh), (q - p) << sh, MADV_WILLNEED);
 #endif
                     swapin_budget -= q - p;
                     if (swapin_issued) *swapin_issued += q - p;

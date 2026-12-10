@@ -5484,7 +5484,7 @@ private:
                 uintptr_t start = a & ~(uintptr_t)(kPageSize - 1);
                 size_t len = (a + new_comp_size) - start;
                 len = (len + kPageSize - 1) & ~(size_t)(kPageSize - 1);
-                (void)madvise(reinterpret_cast<void*>(start), len, MADV_PAGEOUT);
+                (void)vm::rawMadvise(reinterpret_cast<void*>(start), len, MADV_PAGEOUT);
             }
 #endif
         }
@@ -8662,6 +8662,108 @@ private:
     }
 #endif
 
+#ifdef __linux__
+    // restoreWholeVma for a page of a tracked external mapping
+    // (SMASH_TRACK_EXTERNAL; from upstream #127, on this branch's
+    // restoreRange). External indices are not in address order, so the VMA
+    // is walked by address and each page looked up. Without it a compressed
+    // external page whose VMA could not be split never came back: here the
+    // access stalled for 2 s and aborted (upstream: it spun; a fork child
+    // that inherits a map near the cap has no compressor to back off).
+    // Every page of the piece must be a tracked external page, so a region
+    // of the owner's own that the kernel merged into the VMA keeps its
+    // protection; of a VMA longer than kMaxVmaRunPages the piece toward its
+    // nearer end is restored, which needs no split either.
+    bool restoreWholeVmaExternal(size_t page_idx, const void* data) {
+        const auto addr = reinterpret_cast<uintptr_t>(vm_->pageAddress(page_idx));
+        if (!addr) return false;
+        uintptr_t vlo = 0, vhi = 0;
+        if (!findVma(addr, &vlo, &vhi)) return false;
+        const uintptr_t span = kMaxVmaRunPages * kPageSize;
+        if (vhi - vlo > span) {
+            if (addr - vlo <= vhi - addr) vhi = addr + kPageSize;   // the piece from the VMA's start
+            else vlo = addr;                                          // the piece to its end
+            if (vhi - vlo > span) return false;
+        }
+        const size_t contig = vm_->contigPages();
+        auto idxOf = [&](uintptr_t a) -> size_t {
+            const size_t k = vm_->pageIndex(a);
+            return k >= contig ? k : 0;
+        };
+        auto unlockOthers = [&](uintptr_t end) {
+            for (uintptr_t a = vlo; a < end; a += kPageSize)
+                if (a != addr) locks_->unlock(idxOf(a));
+        };
+        uintptr_t a = vlo;
+        for (; a < vhi; a += kPageSize) {
+            if (a == addr) continue;
+            const size_t k = idxOf(a);
+            if (!k || !locks_->tryLock(k)) break;
+            const PageState sk = states_->get(k);
+            if (sk == PageState::COMPRESSING || sk == PageState::EMPTY ||
+                reinterpret_cast<uintptr_t>(vm_->pageAddress(k)) != a) {
+                locks_->unlock(k);
+                break;
+            }
+        }
+        if (a < vhi) {
+            unlockOthers(a);
+            return false;
+        }
+
+        bool ok = !data || writeViaMem(reinterpret_cast<void*>(addr), data);
+        int slot = -1;
+        for (a = vlo; ok && a < vhi; a += kPageSize) {
+            if (a == addr) continue;
+            const size_t k = idxOf(a);
+            if (states_->get(k) != PageState::COMPRESSED) continue;
+            if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
+            noteDecompressed(engine_->decompressWithDCtx(
+                fault_slots_[slot].dctx,
+                compressed_[k].data, fault_slots_[slot].buf,
+                compressed_[k].compressedSize(), kPageSize,
+                compressed_[k].algorithm(), lookupSizeClass(k)));
+            ok = writeViaMem(reinterpret_cast<void*>(a), fault_slots_[slot].buf);
+        }
+        if (slot >= 0) releaseFaultSlot(slot);
+        if (ok) ok = vm::protectPages(reinterpret_cast<void*>(vlo), vhi - vlo, true, true);
+        if (!ok) {
+            unlockOthers(vhi);
+            return false;
+        }
+        for (a = vlo; a < vhi; a += kPageSize) {
+            if (a == addr) continue;
+            const size_t k = idxOf(a);
+            const PageState st = states_->get(k);
+            if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW) {
+                if (deferred_pending_ && deferred_pending_[k].exchange(false, std::memory_order_acq_rel))
+                    deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
+                releaseBlob(k);
+                compressed_[k] = {};
+                if (shadow_tick_) shadow_tick_[k] = 0;
+                if (page_tier_) page_tier_[k] = kTierNone;
+                cold_count_[k] = refaultColdStart();
+                noteRestored(k);
+                states_->set(k, PageState::ACTIVE);   // last: see releaseCompressedPages
+            } else if (st == PageState::ACTIVE_MONITORING) {
+                if (group_unwatched_) group_unwatched_[k] = 1;
+                states_->set(k, PageState::ACTIVE);
+            }
+            locks_->unlock(k);
+        }
+        if (vma_cap_run_restores_.fetch_add(1, std::memory_order_relaxed) == 0) {
+            char buf[192];
+            int n = smash::safe_snprintf(buf, sizeof(buf),
+                "[smash WARN] near vm.max_map_count: restored the whole VMA of %zu "
+                "pages around %p (an external mapping) instead of splitting it\n",
+                static_cast<size_t>((vhi - vlo) / kPageSize), reinterpret_cast<void*>(addr));
+            if (n > static_cast<int>(sizeof(buf)) - 1) n = static_cast<int>(sizeof(buf)) - 1;
+            if (n > 0) (void)!::write(2, buf, (size_t)n);
+        }
+        return true;
+    }
+#endif
+
     // The VMA is usually exactly the run of inaccessible pages around the
     // fault (COMPRESSED or watched, bounded by RW pages), which the page
     // states give for free; that run goes first. /proc/self/maps is read
@@ -8672,7 +8774,8 @@ private:
     bool restoreWholeVma([[maybe_unused]] size_t page_idx, [[maybe_unused]] const void* data) {
 #ifdef __linux__
         const size_t contig = vm_->contigPages();
-        if (page_idx >= contig) return false;  // external / tracking-mode page
+        if (page_idx >= contig)   // an external page (none in tracking mode: contig is 0 and so is every index)
+            return contig ? restoreWholeVmaExternal(page_idx, data) : false;
         {
             size_t end = vm_->committedPages();
             if (end > contig) end = contig;
@@ -8920,6 +9023,11 @@ private:
 
         // Phase 1: Contiguous arena pages (can read in bulk)
         size_t contig_end = (end < contig_pages) ? end : contig_pages;
+        // With an external page tracked, `end` lies past the whole arena
+        // (external indices start behind it): the arena in use still ends
+        // at the bump pointer, and the rest of the reservation was 33 MiB
+        // of pagemap read per tick for a 16 GiB arena.
+        if (const size_t bump = vm_->rawNextPage(); contig_end > bump) contig_end = bump;
         size_t i = start;
         while (i < contig_end) {
             size_t batch = contig_end - i;
@@ -8954,18 +9062,30 @@ private:
                 accessed_[i].store(true, std::memory_order_relaxed);
             }
         } else {
+            // A mapping's pages take consecutive slots, so consecutive
+            // indices with consecutive addresses are read in one call (it
+            // was one pread per page: a million a tick for 4 GiB tracked).
+            // A page that is neither written (bit 55) nor in memory or in
+            // swap (63, 62) was never touched, or its owner has thrown it
+            // away: there is nothing to compress, and compressing it turned
+            // its owner's first touch into a fault (the untouched part of a
+            // MAP_NORESERVE reservation; from upstream #127). It counts as
+            // written, so it never goes cold.
             if (start < contig_pages) start = contig_pages;
-            for (i = start; i < end; ++i) {
-                void* pa = vm_->pageAddress(i);
-                if (!pa) continue;
-                uint64_t pfn_off =
-                    (reinterpret_cast<uintptr_t>(pa) / kPageSize) *
-                    sizeof(uint64_t);
-                uint64_t entry = 0;
-                ssize_t got = pread(pagemap_fd_, &entry, sizeof(entry), pfn_off);
-                if (got == sizeof(entry) && (entry & dirty)) {
-                    accessed_[i].store(true, std::memory_order_relaxed);
-                }
+            for (i = start; i < end;) {
+                const auto a0 = reinterpret_cast<uintptr_t>(vm_->pageAddress(i));
+                if (!a0 || states_->get(i) == PageState::EMPTY) { ++i; continue; }
+                size_t n = 1;
+                while (i + n < end && n < kBatchPages &&
+                       reinterpret_cast<uintptr_t>(vm_->pageAddress(i + n)) == a0 + n * kPageSize)
+                    ++n;
+                const ssize_t got = pread(pagemap_fd_, buf, n * sizeof(uint64_t),
+                                          static_cast<off_t>(a0 / kPageSize * sizeof(uint64_t)));
+                const size_t have = got > 0 ? static_cast<size_t>(got) / sizeof(uint64_t) : 0;
+                for (size_t k = 0; k < have; ++k)
+                    if ((buf[k] & dirty) || !(buf[k] & (3ULL << 62)))
+                        accessed_[i + k].store(true, std::memory_order_relaxed);
+                i += n;
             }
         }
 #else
@@ -9410,7 +9530,7 @@ private:
             uintptr_t s = a & ~(uintptr_t)(kPageSize - 1);
             size_t len = (a + csz) - s;
             len = (len + kPageSize - 1) & ~(size_t)(kPageSize - 1);
-            (void)madvise(reinterpret_cast<void*>(s), len, MADV_PAGEOUT);
+            (void)vm::rawMadvise(reinterpret_cast<void*>(s), len, MADV_PAGEOUT);
         }
 #endif
         locks_->unlock(page_idx);
@@ -9524,7 +9644,11 @@ private:
         // Buffer of page indices in the current contiguous run we hold locks on.
         size_t run[kSweepCoalesceMax];
         size_t i = 0;
+        // Never-allocated contiguous pages [bump, contig) hold no pending bit;
+        // with external pages tracked, total spans them — skip the gap.
+        const size_t gap_lo = vm_->rawNextPage(), gap_hi = vm_->contigPages();
         while (i < total) {
+            if (i >= gap_lo && i < gap_hi) { i = gap_hi; continue; }
             // VMA budget: stop arming new PROT_NONE regions when near the cap.
             // Leave remaining pending pages for a later tick (no crash, no
             // livelock — they're still COMPRESSED and fault-decompress fine).
@@ -11147,6 +11271,10 @@ public:
         // can be counted.
         size_t zero_now = 0;
         size_t raw_bump = self->vm_->rawNextPage();
+        // Tracked external pages (SMASH_TRACK_EXTERNAL) have the indices
+        // behind the arena's.
+        const size_t ext_from = self->vm_->isTrackingMode() ? total : self->vm_->contigPages();
+        size_t ext_compressed = 0;
         for (size_t i = 0; i < total; ++i) {
             switch (self->states_->get(i)) {
             case PageState::EMPTY: ++empty; break;
@@ -11155,6 +11283,7 @@ public:
             case PageState::COMPRESSING: ++compressing; break;
             case PageState::COMPRESSED:
                 ++compressed;
+                if (i >= ext_from) ++ext_compressed;
                 if (self->compressed_ && !self->compressed_[i].data &&
                     self->compressed_[i].algorithm() == CompressAlgo::NONE)
                     ++zero_now;
@@ -11357,6 +11486,16 @@ public:
         // marked __wur there). We're inside a signal handler — there's
         // no useful recovery if write() short-returns.
         if (n > 0) (void)!write(2, buf, (size_t)n);
+        // A second line once an external mapping has been tracked: pages
+        // tracked now, how many of them are compressed, and the slots ever
+        // in use (they are recycled; from upstream #127).
+        if (total > ext_from) {
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                "[smash stats] external live=%zu cpages=%zu slots_hw=%zu\n",
+                self->vm_->externalLivePages(), ext_compressed, total - ext_from);
+            if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
+            if (n > 0) (void)!write(2, buf, (size_t)n);
+        }
 
         // SMASH_BUCKET_STATS=1: dump per-(arena, size_class) stats
         static const bool bucket_stats = []{
@@ -14140,6 +14279,156 @@ public:
         *bulk = b;
     }
 
+    // What a free does to one page, its lock held: the blob goes, every
+    // record kept of the page is cleared, and the page is left in `to`
+    // (EMPTY for a free; ACTIVE for a page whose owner threw its contents
+    // away and keeps it). True when the page was COMPRESSED, so its frame
+    // is gone and it has no access.
+    bool releasePageLocked(size_t i, PageState to, bool observing, uint8_t* fill) {
+        // Clear deferred-madvise pending BEFORE the state transitions
+        // away from COMPRESSED. Sweeper double-checks state under the
+        // per-page lock; this just makes the bit consistent with the
+        // observed state.
+        if (deferred_pending_) {
+            if (deferred_pending_[i].exchange(false, std::memory_order_acq_rel)) deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        const PageState st = states_->get(i);
+        if ((st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW)
+            && compressed_[i].data) {
+            releaseBlob(i);
+            compressed_[i] = {};
+        }
+        if (shadow_tick_) shadow_tick_[i] = 0;
+        if (observing) [[unlikely]] obsClear(i, 1);
+        if (rearm_exp_) { rearm_exp_[i] = 0; rearm_wait_[i] = 0; }
+        if (group_unwatched_) group_unwatched_[i] = 0;
+        // The page is going back to the allocator; whoever takes it next
+        // decides its node.
+        if (page_node_) page_node_[i] = 0;
+        if (blob_node_) blob_node_[i] = 0;
+        states_->set(i, to);
+        cold_count_[i] = 0;
+        recompress_count_[i] = 0;
+        settle_ticks_[i] = 0;
+        page_bucket_[i] = 0;
+        (void)states_->takeAllocReopened(i);
+        compress_fail_count_[i] = 0;
+        if (own_read_) own_read_[i] = 0;
+        if (fill && fill[i]) [[unlikely]] __atomic_store_n(&fill[i], uint8_t{kFillUnseen}, __ATOMIC_RELAXED);
+        accessed_[i].store(false, std::memory_order_relaxed);
+        return st == PageState::COMPRESSED;
+    }
+
+    // ── External pages: what their owner does to them ─────────────────────
+    // (SMASH_TRACK_EXTERNAL; from upstream #127, on this branch's restore.)
+    //
+    // A mapping smash did not make stays its owner's: a bundled allocator
+    // (jemalloc, mimalloc, CPython's obmalloc) goes on unmapping, purging,
+    // protecting and moving memory smash has registered and may have
+    // compressed. The interposers settle smash's view of each page BEFORE
+    // the owner's system call:
+    //
+    //   kUnmap    munmap, sbrk(<0): the page is released as a free releases
+    //             one (the blob used to leak) and its slot goes back.
+    //   kPurge    madvise(DONTNEED / FREE / REMOVE): the contents are being
+    //             thrown away. The blob goes and the page is made accessible;
+    //             it stays tracked. A later access used to decompress the
+    //             old blob over a page its owner takes for zero.
+    //   kRestore  mprotect, mremap, mmap(MAP_FIXED) over it, mlock: the
+    //             owner takes the mapping in hand. The contents go back,
+    //             then the page is untracked: mprotect(PROT_READ) showed a
+    //             dropped (zero) page, mremap moved a PROT_NONE page away
+    //             from its blob, and a PROT_NONE guard page was made
+    //             read-write, compressed, and came back zero.
+    //
+    // A restore here is the kill switch's (drainCompressedLocked): not an
+    // access, so nothing is counted against the page or its bucket. Upstream
+    // goes through the fault handler. Runs on an application thread outside
+    // any handler and waits for each page's lock; the track lock is a leaf.
+    // Returns the pages that were tracked.
+    enum class ExtDetach : uint8_t { kUnmap = 0, kPurge = 1, kRestore = 2, kRestoreAll = 3 };
+
+    size_t detachExternalRange(uintptr_t start, uintptr_t end, ExtDetach mode) {
+        if (!vm_ || !states_ || !locks_ || !compressed_) return 0;
+        const size_t contig = vm_->contigPages();
+        size_t n = 0;
+        if (mode == ExtDetach::kRestoreAll) {   // mlockall
+            const size_t total = vm_->committedPages();
+            for (size_t idx = contig; idx < total; ++idx) {
+                const auto a = reinterpret_cast<uintptr_t>(vm_->pageAddress(idx));
+                if (a && detachExternalPage(a, idx, ExtDetach::kRestore)) ++n;
+            }
+            return n;
+        }
+        for (uintptr_t p = start; p < end; p += kPageSize) {
+            const size_t idx = vm_->pageIndex(p);
+            if (idx < contig) continue;   // 0: not tracked; otherwise the arena's
+            if (detachExternalPage(p, idx, mode)) ++n;
+        }
+        return n;
+    }
+
+    bool detachExternalPage(uintptr_t addr, size_t idx, ExtDetach mode) {
+        void* const pa = reinterpret_cast<void*>(addr);
+        for (;;) {
+            locks_->lock(idx);
+            if (vm_->pageIndex(addr) != idx) {   // untracked meanwhile
+                locks_->unlock(idx);
+                return false;
+            }
+            const PageState st = states_->get(idx);
+            bool ok = true;
+            if (mode == ExtDetach::kRestore) {
+                if (st == PageState::COMPRESSED)
+                    ok = drainCompressedLocked(idx);
+                else if (st == PageState::COMPRESSED_SHADOW || st == PageState::ACTIVE_MONITORING)
+                    ok = makeResidentPageWritable(idx, pa);   // resident and the truth; perhaps PROT_READ or PROT_NONE
+            }
+            if (!ok) {
+                // The VMA cap. With the page left as it is the owner's call
+                // would act on a page without its contents: wait as a fault
+                // does, and give up as loudly.
+                locks_->unlock(idx);
+                capStall(pa);
+                continue;
+            }
+            capStallDone();
+            if (mode == ExtDetach::kPurge) {
+                // Stays tracked. What is armed or watched may stay so (its
+                // next access is a fault the handler knows); what was
+                // compressed has no frame and no access, and gets both back
+                // from the owner's call and from here. Should the mprotect
+                // fail at the VMA cap, the page is ACTIVE and inaccessible,
+                // which the handler puts right at the first access.
+                if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW)
+                    (void)makeResidentPageWritable(idx, pa);
+                const bool watched = st == PageState::ACTIVE_MONITORING;
+                (void)releasePageLocked(idx, watched ? st : PageState::ACTIVE, obs_stage_ != nullptr, fill_mark_);
+                resetExternalPageMeta(idx, /*keep_watch=*/watched);
+                locks_->unlock(idx);
+                return true;
+            }
+            (void)releasePageLocked(idx, PageState::EMPTY, obs_stage_ != nullptr, fill_mark_);
+            resetExternalPageMeta(idx, false);
+            vm_->untrackExternalPage(addr, /*recycle=*/true);
+            locks_->unlock(idx);
+            return true;
+        }
+    }
+
+    // The records a free leaves alone because the next block on the page
+    // inherits them harmlessly, or because Phase 1 clears them for a live
+    // page. An external slot goes to an unrelated page next.
+    void resetExternalPageMeta(size_t i, bool keep_watch) {
+        if (!keep_watch && read_armed_ && read_armed_[i]) read_armed_[i] = 0;
+        if (hint_cold_ && hint_cold_[i]) __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);
+        if (page_tier_ && page_tier_[i]) page_tier_[i] = kTierNone;
+        if (restore_mark_ && restore_mark_[i]) restore_mark_[i] = 0;
+#ifdef __linux__
+        if (!keep_watch && idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;
+#endif
+    }
+
     // Release any compressed data for a range of pages (called during span
     // release). Returns true when no page was COMPRESSED — i.e. every page is
     // still mapped read/write-able (a PROT_READ page from monitoring faults
@@ -14213,38 +14502,7 @@ public:
                 continue;
             }
             locks_->lock(i);
-            // Clear deferred-madvise pending BEFORE the state transitions
-            // away from COMPRESSED. Sweeper double-checks state under the
-            // per-page lock; this just makes the bit consistent with the
-            // observed state.
-            if (deferred_pending_) {
-                if (deferred_pending_[i].exchange(false, std::memory_order_acq_rel)) deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
-            }
-            PageState st = states_->get(i);
-            if (st == PageState::COMPRESSED) reusable = false;
-            if ((st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW)
-                && compressed_[i].data) {
-                releaseBlob(i);
-                compressed_[i] = {};
-            }
-            if (shadow_tick_) shadow_tick_[i] = 0;
-            if (observing) [[unlikely]] obsClear(i, 1);
-            if (rearm_exp_) { rearm_exp_[i] = 0; rearm_wait_[i] = 0; }
-            if (group_unwatched_) group_unwatched_[i] = 0;
-            // The page is going back to the allocator; whoever takes it next
-            // decides its node.
-            if (page_node_) page_node_[i] = 0;
-            if (blob_node_) blob_node_[i] = 0;
-            states_->set(i, PageState::EMPTY);
-            cold_count_[i] = 0;
-            recompress_count_[i] = 0;
-            settle_ticks_[i] = 0;
-            page_bucket_[i] = 0;
-            (void)states_->takeAllocReopened(i);
-            compress_fail_count_[i] = 0;
-            if (own_read_) own_read_[i] = 0;
-            if (fill && fill[i]) [[unlikely]] __atomic_store_n(&fill[i], uint8_t{kFillUnseen}, __ATOMIC_RELAXED);
-            accessed_[i].store(false, std::memory_order_relaxed);
+            if (releasePageLocked(i, PageState::EMPTY, observing, fill)) reusable = false;
             locks_->unlock(i);
         }
         // SMASH_THP_UNIT: a unit with a page freed is no unit. After the

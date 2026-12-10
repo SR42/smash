@@ -1,22 +1,224 @@
 # External-Mapping Tracking (`SMASH_TRACK_EXTERNAL=1`)
 
-Standard smash compresses pages within its own `MAP_ANON` arena. Application code that calls `mmap()` / `mach_vm_allocate()` directly bypasses malloc and so escapes the compressor. The mmap and Mach VM interposers in `smash_heap.cpp` (macOS) and `linux_syscall_wrappers.cpp` (Linux) register such mappings with the VmRegion's external-page hash so the compressor's tick can walk them. **Opt-in**: set `SMASH_TRACK_EXTERNAL=1` to enable the registration path; default off.
+smash compresses pages of its own `malloc` arena. Memory a process maps
+itself never passes through `malloc`: a bundled allocator's arenas (Valkey or
+Redis built with jemalloc, mimalloc, gperftools tcmalloc), CPython's obmalloc
+arenas, a frame pool. With `SMASH_TRACK_EXTERNAL=1` the `mmap` / `sbrk` /
+Mach VM interposers register such memory in the VmRegion's external-page
+table and the compressor treats it like arena pages. **Opt-in, off unless
+set**; why is at the end.
 
-## VmRegion full+tracking hybrid (`vm/vm_region.h`)
+The lifecycle described here is from upstream #127 (interface, registration
+policy, slot table, the list of calls). What the compressor does at each call
+is this branch's, on the machinery it already had; the differences are listed
+under "Differences from upstream".
 
-In full mode VmRegion keeps the contiguous bump-arena (indices `0..contig_pages_-1`) AND a tracking hash for external pages (indices `contig_pages_..contig_pages_+kTrackMaxPages-1`). `total_pages_ = contig_pages_ + kTrackMaxPages` so `PageStateTable` / `PageLockTable` cover both ranges; `committedPages()` returns the high-water across both; `pageAddress(idx)`, `pageIndex(addr)`, and `contains(addr)` route on idx range / address range. The compressor's existing tick / dispatch logic processes external pages without modification — they're just pages with high indices.
+Code: `src/external_track.h` (policy and hooks, both platforms), the
+interposers in `src/linux_syscall_wrappers.cpp` and `src/smash_heap.cpp`
+(macOS), `VmRegion::trackExternalPage` / `untrackExternalPage`
+(`src/vm/vm_region.h`), `CompressorThread::detachExternalRange` /
+`detachExternalPage` / `restoreWholeVmaExternal`
+(`src/compress/compressor_thread.h`). Tests: `test_external_patterns`,
+`test_external_patterns_large_only` ([tests.md](tests.md)).
 
-Cost: ~1 MB extra bootstrap memory (track hash + reverse map + page-state slots for `kTrackMaxPages = 128 K` external slots).
+## Indices
 
-## Filter rules (deliberately strict)
+In full mode the VmRegion keeps the contiguous arena (indices
+`0 .. contig_pages_-1`) and a hash of external pages (indices
+`contig_pages_ .. contig_pages_ + kTrackMaxPages - 1`), so the page-state and
+lock tables and every per-page array of the compressor cover both.
+`committedPages()` is the high-water mark across both; `pageIndex(addr)` is 0
+for an address that is neither, and `pageAddress(idx)` is null for a slot that
+is not in use. External indices are **not in address order**: anything that
+walks neighbours (`restoreWholeVma`, `inaccessibleNeighbors`, batched
+`mprotect`) is the arena's, and the external case needs its own code.
 
-- `mmap` only registers `MAP_ANON | PROT_WRITE` mappings. File-backed mappings are skipped — compressing them would break `msync` semantics and the OS already evicts them. Read-only mappings are skipped — no dirty bits, no compression value.
-- `mach_vm_allocate` / `vm_allocate` only register when `target == mach_task_self()`. Cross-task allocations belong to children.
-- `BootstrapAlloc`-routed `mmap` calls happen before `g_smash_vm_region` is set, so they're never tracked. Smash's own contiguous reservation uses `PROT_NONE` and is filtered by the writable-only rule.
-- On `munmap` / `mach_vm_deallocate` we mark pages EMPTY before the actual unmap so the compressor stops scanning them. Compressed-buffer leakage on unmap is possible (we don't free the associated compressed bytes); bounded by workload churn.
+`kTrackMaxPages` is 4 GiB of **live** tracked memory (1M slots at 4 KiB). It
+was 128K slots that were never given back: a process that maps and unmaps
+1 MiB arenas (CPython) used them up, and tracking ended for the rest of the
+run. Slots of untracked pages go on a free list now; the hash reuses
+tombstones and clears a run of them that ends at an empty slot. Track, untrack
+and recycle are serialized by `track_lock_` (a leaf lock, taken on the
+interposer paths only, and in the fork lock set); lookups from the fault
+handler and the compressor take no lock. Every per-page table is demand-zero,
+so the larger budget costs address space, not memory.
+
+## What is registered
+
+`ext::eligibleMapping`: private anonymous, protection exactly
+`PROT_READ|PROT_WRITE`, and none of `MAP_SHARED` (a forked child's write would
+leave the parent's blob stale), `MAP_STACK` / `MAP_GROWSDOWN`, `MAP_HUGETLB`,
+`MAP_LOCKED`. Read-only and `PROT_EXEC` mappings are skipped: a restore makes
+a page `PROT_RW`, which would take the exec bit from a JIT region.
+
+- the result of `mmap` / `mmap64`;
+- growth of the break through `sbrk` / `__sbrk` (gperftools tcmalloc calls
+  `__sbrk`); glibc malloc's own growth is an internal call and never reaches
+  the wrapper;
+- `mach_vm_allocate` / `vm_allocate` in the process's own task (macOS);
+- not a mapping larger than the whole slot budget (one warning): such a
+  mapping is an application's own pool, kept warm.
+
+smash's own `mmap`, `madvise`, `mprotect`, `mremap`, `mlock` and
+`sigaltstack` are raw system calls (`vm::rawMadvise`, `rawMprotect`, ...), so
+the exported wrappers never see smash's memory. `LargeAlloc::resizeInPlace`
+called `mremap` through the wrapper, which registered the grown part of a
+block of smash's own as an external mapping.
+
+## What the application may do to a tracked page
+
+Each call that changes tracked memory runs
+`CompressorThread::detachExternalRange` **before** the real system call, page
+by page under the page's lock; no system call of the application's runs under
+a page lock.
+
+| Call | Mode | What happens to each tracked page |
+|---|---|---|
+| `munmap`, `sbrk(<0)` | `kUnmap` | the blob is freed, the page untracked, its slot recycled |
+| `madvise` with `MADV_DONTNEED`, `MADV_FREE`, `MADV_REMOVE`, `MADV_DONTNEED_LOCKED` (macOS: `MADV_FREE_REUSABLE` too) | `kPurge` | the blob is freed and a compressed page made accessible; the page stays tracked |
+| `mprotect` | `kRestore` | restored and untracked; registered again only when the whole range was tracked and the new protection is plain read-write |
+| `mremap` | `kRestore` | the old range (and a `MREMAP_FIXED` target) restored and untracked; the result registered if the source was tracked |
+| `mmap(MAP_FIXED)` over tracked pages | `kRestore` | restored and untracked. Restored, not discarded: a `MAP_FIXED` that fails leaves the old mapping |
+| `mlock`, `mlock2` | `kRestore` | restored and untracked: locked memory is to stay resident. `mlockall` untracks every page, and with `MCL_FUTURE` nothing is registered afterwards |
+
+What went wrong without each, on this branch before the port
+(`test_external_patterns`' cases, [tests.md](tests.md); the first is from
+the code and this file's earlier text, the rest were run):
+
+- `munmap` marked the pages EMPTY and kept the blobs: every compressed page
+  of every unmapped mapping stayed in the store.
+- `madvise(MADV_DONTNEED)` on a compressed range did nothing to smash's
+  state, and the next access decompressed the **old** contents over memory
+  the allocator took for zero (jemalloc's `calloc`).
+- `mprotect(PROT_READ)` on a compressed range made the dropped pages
+  readable: zeros. A `PROT_NONE` guard page inside a tracked mapping was
+  watched like any page, made writable by the fault handler and compressed.
+- `mremap` moved the pages and left the state behind: wrong data.
+- `mlock` of a compressed range failed with `ENOMEM`.
+- `sbrk` growth was not tracked at all.
+
+**A restore here is the kill switch's drain** (`drainCompressedLocked`), not a
+fault: nothing is counted against the page's bucket and no page backs off, so
+a range that is settled and registered again (an allocator's
+`mprotect(RW)` "commit", a `mremap`) is compressed again after one cold
+floor. Upstream restores through the fault path. At the VMA cap the restore
+waits as a fault does (`capStall`, fatal after 2 s) instead of letting the
+application's call act on a page without its contents.
+
+**A purge keeps a watched page watched.** `kPurge` on an ACTIVE_MONITORING
+page frees nothing (there is no blob) and leaves the protection: the next
+access is a fault the handler knows. Only a compressed or shadow page is made
+accessible, since the application's `madvise` is about to give it a zero
+frame.
+
+## Reads of a page nobody has touched
+
+A large reservation (mimalloc maps 1 GiB `MAP_NORESERVE` arenas) is mostly
+pages that were never touched. They are tracked, and under soft-dirty they
+read as "not written", so they aged, were armed and "compressed" to zero
+marks: no memory saved, the application's first touch a fault, and a VMA
+split per run. The soft-dirty scan now takes a page that is neither
+soft-dirty nor present nor swapped for written (`readSoftDirty`'s external
+part, which also reads address-contiguous runs in one `pread` instead of one
+per page), so such a page never ages. From upstream, where the same rule sits
+in its `PAGEMAP_SCAN` path.
+
+## The VMA cap
+
+External pages are protected one by one like arena pages, so they split VMAs
+the same way, and at `vm.max_map_count` a single-page restore fails with
+`ENOMEM`. `restoreWholeVma` and `restoreNearCap` walk neighbours by index and
+returned false for an external page: the access stalled for 2 s and the
+process aborted ("could not be made accessible"; upstream's spun for ever,
+found there in a Valkey `BGSAVE` child). `restoreWholeVmaExternal` finds the
+page's VMA in `/proc/self/maps`, walks it by address, and restores it in one
+`mprotect` when every page of it is a tracked external page (a region of the
+application's own that the kernel merged into the VMA keeps its protection);
+of a VMA longer than `kMaxVmaRunPages` it restores the piece toward the
+nearer end, which needs no split either.
+
+## fork
+
+`track_lock_` is in the fork lock set. Page locks need nothing new here:
+`PageLockTable::resetForFork` resets every page lock in the child whether or
+not a tick was in flight, which is what upstream's fork gate
+(`pauseForFork` waiting for detaches, the child releasing locks whose owner
+is gone) is for there.
+
+## Alternate signal stacks
+
+A suspended coroutine's stack in a plain read-write mapping goes cold and is
+compressed; the first touch on resume faults with the stack pointer inside
+the inaccessible range, and without an alternate stack the kernel cannot push
+the signal frame. This branch gives every thread smash's own alternate stack
+in every configuration (`ensureAltStackForThread`, `SA_ONSTACK`) and records
+an application's `sigaltstack()` without installing it, so the case passed
+before the port and there is no `sigaltstack` row in the table above.
+Upstream installs the application's stack and therefore restores and untracks
+it.
+
+## Statistics
+
+With `SMASH_STATS_SIGNAL=1`, SIGUSR2 prints a second line once anything has
+been tracked: `[smash stats] external live=N cpages=M slots_hw=K` (pages
+tracked now, how many of them are compressed, slots ever in use).
+`smash_page_info` answers for a tracked external page (it was the arena's
+only), which is how the tests wait for compression.
+
+## Differences from upstream
+
+- **No userfaultfd mode on this branch** (the port of upstream's uffd write
+  tracking is deferred to the last step that touches it), so upstream's
+  per-run async write-protect registration of external pages, its
+  `vmaCountNow` change and `scanExternalWritten` are not here. External pages
+  are tracked by soft-dirty like the arena.
+- Restores are quiet (above); the purge keeps a watch; at the VMA cap a
+  detach waits.
+- No fork gate, no `sigaltstack` detach (both above).
+- Upstream's check of the `PROT_NONE` result before a shadow page is dropped
+  is not part of this port: the reclaim that drops a page whose `PROT_NONE`
+  the kernel refused is the arena's too, and is fixed on its own.
+- The macOS interposers in `smash_heap.cpp` (madvise, mprotect, mlock,
+  mlockall, the path calls, stdio first fill) are upstream's text and **have
+  not been compiled or run on this branch**.
+- The test waits for the state COMPRESSED. Upstream's waits for half the
+  range to be inaccessible, which here is also what the read check's arming
+  looks like; and five cases are this branch's (`vmarestore`, `release`,
+  `reprotect`, `mlockall`, the strict second round), because upstream's cases
+  passed with the code they are named after removed.
+
+## Not covered
+
+- An application's `mprotect`, `madvise(MADV_DONTNEED)` or `mlock` on
+  **malloc'd** memory that smash has compressed. `detachExternalRange` skips
+  arena pages, as upstream's does, and none of this needs
+  `SMASH_TRACK_EXTERNAL`: measured on an 8 MiB block with every page
+  compressed, in both modes, `mprotect(PROT_READ)` then a read gives zeros on
+  2048 of 2048 pages, `madvise(MADV_DONTNEED)` leaves the old contents on
+  2048 of 2048, and `mlock` fails with `ENOMEM`.
+- A thread smash has not seen (no `threadInit`) whose own alternate stack is
+  in a tracked mapping.
+- Kernel access outside the interposed system calls: io_uring registered
+  buffers, AIO and `O_DIRECT` submission, RDMA or VFIO pinning,
+  `process_vm_readv` from another process. A frame the kernel holds pinned is
+  not the frame a restore writes. This exists for `malloc` memory too;
+  tracking widens it to every private anonymous mapping.
+- An application that uses userfaultfd on its own mappings: nothing here
+  conflicts with it (no uffd registration), unlike upstream.
+- GC runtimes (JVM, Go, V8): a collector touches every live object each
+  cycle, installs its own SIGSEGV handler, and Go maps with raw system calls
+  that no interposer sees.
 
 ## Why opt-in
 
-Single-trial Firefox 5-tab Wikipedia at 90 s (full smash + DEFER 30 s + all-procs) showed the registration path possibly regressing stability (33-35 s lifetime vs 61 s with tracking off), but the variance across nominally-identical configs is too high to claim a regression with confidence — FIREFOX_STUDY's "10/10 alive at 60 s" baseline used N=10. Conservative default is off; targets with controlled allocation patterns (e.g. redb-style workloads) can opt in. The interposers themselves still install regardless of the env var, so the runtime cost when off is one branch per `mmap` / `mach_vm` call.
+Upstream's decision, kept: the default stays off. Its reasons, measured on
+its own library (x86-64, kernel 6.12): fill time +6 % to +22 % on four
+bundled-allocator workloads at a 1 s cold timeout, and a Valkey that parks at
+the VMA guard at about 22 % reduction because every scattered restore splits
+a `PROT_NONE` run. Its not-tested list is the "Not covered" list above.
 
-The "compressed=266K pages = 4.2 GB" figure observed under tracking-on on Firefox is misleading: most of those are virtual-address-space artifacts (SpiderMonkey + Skia reserve large `MAP_ANON` ranges that never fault in; the compressor processes zero pages to ~30-byte buffers). A correct Firefox-RSS measurement needs virt-vs-RSS reconciliation in the SIGUSR2 stats handler before claiming any Firefox win.
+Earlier note, still unresolved: one Firefox trial (5 tabs, 90 s) suggested
+the registration path cost stability (33-35 s lifetime against 61 s), with
+variance too high to call it. The "compressed=266K pages" seen then was
+mostly reservations that were never touched; those are no longer aged (above;
+not measured again on Firefox).

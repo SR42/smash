@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 399 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 403 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -206,7 +206,15 @@ That audit found 21 exposed syscalls; all of them are wrapped now except `futex`
 
 ## External-Mapping Tracking (`SMASH_TRACK_EXTERNAL=1`)
 
-See [agents/external-tracking.md](agents/external-tracking.md) for details on the VmRegion tracking hybrid, filter rules, and opt-in rationale.
+From upstream #127 (registration policy, slot table, the list of calls); what the compressor does at each call is this branch's. Details and the differences: [agents/external-tracking.md](agents/external-tracking.md).
+
+- Opt-in. Private anonymous read-write memory the process maps itself (`mmap`, `sbrk`, `mach_vm_allocate`) is registered in the VmRegion's external-page table, which is how smash reaches a bundled jemalloc/mimalloc/tcmalloc or CPython's arenas. Shared, file-backed, read-only, executable, locked, stack and hugetlb mappings are never tracked (`ext::eligibleMapping`, `src/external_track.h`).
+- **Every interposed call that changes tracked memory runs `CompressorThread::detachExternalRange` before the system call**, page by page under the page's lock: `munmap` and `sbrk(<0)` free the blob and recycle the slot (`kUnmap`); a discarding `madvise` frees the blob and keeps the page tracked (`kPurge`); `mprotect`, `mremap`, `mmap(MAP_FIXED)`, `mlock`/`mlock2`/`mlockall` restore and untrack (`kRestore`). A new wrapper for a call that unmaps, moves, discards or re-protects memory must do the same. **A restore there is the kill switch's drain** (`drainCompressedLocked`), not a fault: nothing is counted and nothing backs off.
+- **smash's own `mmap`/`madvise`/`mprotect`/`mremap`/`mlock` are raw system calls** (`vm::rawMadvise`, `rawMprotect`, `syscall(SYS_mremap…)`): the exported wrappers are the application's, and one of smash's calls through them registers smash's memory as an external mapping (`LargeAlloc::resizeInPlace` did).
+- External indices are not in address order: code that walks a page's neighbours by index is the arena's. At `vm.max_map_count` an external page comes back with its whole VMA, found by address (`restoreWholeVmaExternal`).
+- A page of a reservation that nobody has touched is never aged: the soft-dirty scan takes a page that is neither soft-dirty nor present nor swapped for written.
+- Slots are recycled (`kTrackMaxPages` is 4 GiB of live tracked memory); `smash_page_info` answers for tracked pages, and the stats line gains `external live= cpages= slots_hw=`.
+- Tests: `test_external_patterns`, `test_external_patterns_large_only` (one executable, both modes; every case waits for the state COMPRESSED, not for an inaccessible page, which here is also what the read check's arming looks like). The macOS interposers are upstream's text, not compiled on this branch.
 
 ## Production Configuration
 
