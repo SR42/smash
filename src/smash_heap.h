@@ -617,6 +617,33 @@ struct SystemAllocFns {
 
 extern SystemAllocFns g_system_alloc;
 
+// ── Allocations the dynamic linker makes (Linux) ─────────────────────────
+// glibc frees an exiting thread's stack, and the stacks it keeps cached for
+// earlier threads, with EVERY signal blocked (start_thread ->
+// __nptl_deallocate_stack -> __nptl_free_stacks -> _dl_deallocate_tls), and
+// _dl_deallocate_tls reads each stack's DTV, which ld.so calloc'd when the
+// thread was created and rarely touches again. A cached stack's DTV sits idle
+// until the cache overflows, so smash reclaimed its page; the read then
+// faulted with the fault signal blocked, the kernel forced the default
+// action, and the whole process died with SIGBUS (uffd) / SIGSEGV (PROT_NONE):
+// clangd closing files (its ASTWorker threads exit), rust-analyzer and cargo
+// at shutdown. A fault there can never be handled, so memory ld.so allocates
+// (DTVs, dynamic TLS blocks, link maps) is served by the system allocator and
+// never compressed or protected; it is a few hundred bytes per thread. The
+// caller is ld.so when the allocation's return address (appCallerRA) lies in
+// its executable segment, found from AT_BASE at startup. free / realloc find
+// such pointers by address (not smash's), as for every foreign pointer.
+// tests/thread_exit_tls_test.cpp; model/SmashBlockedFault.tla.
+// SMASH_RTLD_SYSTEM_ALLOC=0 turns it off (negative control).
+struct RtldRange {
+    uintptr_t lo = 0, hi = 0;  // [lo, hi): ld.so's executable segment; empty until init
+};
+extern RtldRange g_rtld_text;
+void initRtldRange();  // smash_heap.cpp, at the system-allocator constructor
+[[gnu::always_inline]] inline bool fromDynamicLinker(uintptr_t ra) {
+    return ra - g_rtld_text.lo < g_rtld_text.hi - g_rtld_text.lo;
+}
+
 // The application's allocation call site, for arena routing. alloc8's
 // app-facing wrapper entries (malloc/calloc/realloc/memalign/operator new/...)
 // store __builtin_return_address(0) into alloc8_caller_ra before dispatching
@@ -1764,6 +1791,8 @@ public:
         // App call site for arena routing, captured by the alloc8 wrapper
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
+        if (fromDynamicLinker(caller_ra) && g_system_alloc.malloc) [[unlikely]]
+            return g_system_alloc.malloc(size);  // see fromDynamicLinker
         const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
         if (__builtin_expect(fork_respawn_pending_.load(std::memory_order_relaxed), 0))
             respawnAfterFork();
@@ -1955,6 +1984,11 @@ public:
             return nullptr;
         }
 
+        if (fromDynamicLinker(appCallerRA()) && g_system_alloc.posix_memalign) [[unlikely]] {
+            void* ptr = nullptr;  // see fromDynamicLinker
+            if (g_system_alloc.posix_memalign(&ptr, alignment, size ? size : 1) == 0) return ptr;
+            return nullptr;
+        }
         if (size == 0) size = 1;
         // Large-only: small aligned allocs go to system allocator
         if (isLargeOnlyMode() && size <= largeOnlyThreshold()) {
@@ -1986,6 +2020,8 @@ public:
             trackAllocation(ptr, count * size);
             return ptr;
         }
+        if (fromDynamicLinker(appCallerRA()) && g_system_alloc.calloc) [[unlikely]]
+            return g_system_alloc.calloc(count, size);  // see fromDynamicLinker
         size_t total;
         if (__builtin_mul_overflow(count, size, &total)) [[unlikely]] {
             errno = ENOMEM;

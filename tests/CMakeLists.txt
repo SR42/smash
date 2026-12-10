@@ -299,6 +299,34 @@ foreach(_lo 0 1)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
 endforeach()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # A thread exit that frees cached thread stacks whose DTVs (ld.so's
+  # allocations) went cold: glibc reads them with every signal blocked, so a
+  # fault there killed the process (clangd closing files, rust-analyzer and
+  # cargo at shutdown). Full mode (in large-only mode a DTV is system memory
+  # anyway), uffd reclaim on and off; SMASH_RTLD_SYSTEM_ALLOC=0 is the
+  # negative control (must be killed).
+  add_executable(thread_exit_tls_test thread_exit_tls_test.cpp)
+  set_target_properties(thread_exit_tls_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(thread_exit_tls_test PRIVATE Threads::Threads)
+  foreach(_uffd 1 0)
+    set(_name test_thread_exit_tls)
+    if(_uffd STREQUAL "0")
+      string(APPEND _name "_nouffd")
+    endif()
+    add_test(NAME ${_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+        "SMASH_UFFD=${_uffd}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:thread_exit_tls_test>)
+    set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
+  endforeach()
+  add_test(NAME test_thread_exit_tls_nofix_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_RTLD_SYSTEM_ALLOC=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:thread_exit_tls_test>)
+  set_tests_properties(test_thread_exit_tls_nofix_fails PROPERTIES TIMEOUT 180 WILL_FAIL TRUE)
+endif()
+
 # Futex waiters outside the pthread / sem wrappers (#147): raw
 # syscall(SYS_futex) untimed and timed, futex_waitv, C++20 std::atomic::wait,
 # interrupted by an SA_RESTART signal, SIGSTOP/SIGCONT and ptrace while their

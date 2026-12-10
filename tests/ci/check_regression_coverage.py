@@ -54,6 +54,8 @@ REQUIRED = [
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
      r"test_symbol_versions", "linux", 1),
     ("Lazily resolved wrappers: ENOSYS on concurrent first calls", r"test_lazy_resolve_race", "linux", 1),
+    ("clangd / rust-analyzer SIGBUS: cached thread stacks' DTVs freed with every signal blocked",
+     r"test_thread_exit_tls.*", "linux", 3),
     ("smash-estimate: unmanaged thread stacks counted in the projection", r"test_smash_estimate_stack", "linux", 1),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),

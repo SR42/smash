@@ -8,8 +8,14 @@
 #include <alloc8/alloc8.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <unistd.h>
+#if defined(__linux__)
+#include <elf.h>
+#include <link.h>      // ElfW
+#include <sys/auxv.h>  // getauxval(AT_BASE): ld.so's load address
+#endif
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -54,6 +60,33 @@ extern "C" void _putchar(char c) {
 // ── System allocator function pointers for compress-only mode ───────────────
 smash::SystemAllocFns smash::g_system_alloc;
 
+// ld.so's executable segment (see fromDynamicLinker in smash_heap.h). From
+// the auxiliary vector and the ELF headers ld.so has mapped: no allocation,
+// no libc lock, safe this early.
+smash::RtldRange smash::g_rtld_text;
+void smash::initRtldRange() {
+#if defined(__linux__)
+    const char* off = std::getenv("SMASH_RTLD_SYSTEM_ALLOC");
+    if (off && off[0] == '0') return;
+    const uintptr_t base = static_cast<uintptr_t>(getauxval(AT_BASE));
+    if (!base) return;  // statically linked, or ld.so run as a program
+    const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(base);
+    if (std::memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) return;
+    const auto* ph = reinterpret_cast<const ElfW(Phdr)*>(base + eh->e_phoff);
+    uintptr_t lo = 0, hi = 0;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+        const uintptr_t a = base + ph[i].p_vaddr, b = a + ph[i].p_memsz;
+        if (!lo || a < lo) lo = a;
+        if (b > hi) hi = b;
+    }
+    if (lo < hi) {
+        g_rtld_text.lo = lo;
+        g_rtld_text.hi = hi;
+    }
+#endif
+}
+
 // Early init: resolve system malloc/free before alloc8 interposition.
 // Needed for compress-only mode and large-only mode (small alloc passthrough).
 #pragma GCC diagnostic push
@@ -61,6 +94,7 @@ smash::SystemAllocFns smash::g_system_alloc;
 __attribute__((constructor(50)))  // Run before alloc8 (priority 101)
 static void smash_resolve_system_alloc() {
     smash::g_system_alloc.resolve();
+    smash::initRtldRange();
 }
 
 #if defined(SMASH_USE_TSD)
