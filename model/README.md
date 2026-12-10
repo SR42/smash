@@ -150,6 +150,22 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   `buggy_lost`.
   Assumption: uffd write-protect tracking is WP_ASYNC (the kernel resolves
   it itself), so it never blocks a kernel write and is not modeled.
+- `SmashStdioPin` — a stdio call (fgets / fread / getline / fgetc) whose
+  glibc-internal read() blocks in the kernel while the compressor may
+  reclaim the FILE buffer; the kernel copies the data in whenever it
+  arrives. Found with clangd under smash: fgets(stdin) waiting for the next
+  LSP request, the FILE buffer reclaimed under it after the cold timeout,
+  the request's copy failed with EFAULT ("Transport error: Bad address").
+  The compressor is one abstract step that reclaims any unpinned page (the
+  pin itself vs every compressor path is `SmashKernelPin`); a lazily
+  allocated buffer may land on an already-reclaimed page.
+  `_warm_buggy` (the wrappers before the fix: touch on entry, no pin):
+  block, reclaim, copy fails. `_pinlazy_buggy` (pin only a buffer that
+  already exists): the first call's buffer is allocated inside glibc and
+  never pinned. `_pinalloc_fixed` (`_IO_doallocbuf` first, pin for the
+  whole call): no error. Invariants `BlockedWritable`, `NoEFault`.
+  Lean (`SmashStdioPin.lean`, unbounded calls): `reachable_safe` (propext
+  only), `warm_efault`, `pinlazy_efault`.
 
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:

@@ -360,6 +360,39 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       endforeach()
     endforeach()
   endforeach()
+  # stdio calls (fgets / fread / getline / fgetc) blocked in glibc's internal
+  # read() while their buffer passes the cold timeout: the kernel's copy when
+  # the data arrives must not hit a reclaimed page (clangd: "Transport error:
+  # Bad address"). Both malloc modes, uffd reclaim on and off; the
+  # SMASH_SYSGUARD=0 run is the negative control (no pins: must fail).
+  add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
+  set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
+  foreach(_lo 0 1)
+    foreach(_uffd 1 0)
+      set(_name test_stdio_blocked_read)
+      # The default 4 KiB FILE buffer is system memory in large-only mode.
+      set(_cases "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc")
+      if(_lo STREQUAL "1")
+        string(APPEND _name "_large_only")
+        set(_cases "fgets_big,fread_direct,getline,fgetc")
+      endif()
+      if(_uffd STREQUAL "0")
+        string(APPEND _name "_nouffd")
+      endif()
+      add_test(NAME ${_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+          "SMASH_LARGE_ONLY=${_lo}" "SMASH_UFFD=${_uffd}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1"
+          $<TARGET_FILE:stdio_blocked_read_test> ${_cases})
+      set_tests_properties(${_name} PROPERTIES TIMEOUT 300)
+    endforeach()
+  endforeach()
+  add_test(NAME test_stdio_blocked_read_nosysguard_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_SYSGUARD=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:stdio_blocked_read_test> fgets)
+  set_tests_properties(test_stdio_blocked_read_nosysguard_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
   # Rust std Condvar / Mutex / park (syscall(SYS_futex) from libstd), when a
   # Rust toolchain is installed. Stopped and ptraced by futex_interrupt_driver.
   find_program(SMASH_RUSTC rustc)

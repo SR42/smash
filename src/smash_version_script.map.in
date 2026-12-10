@@ -101,9 +101,20 @@
 
     # Buffered I/O wrappers (glibc internal __read bypasses our read wrapper)
     fread;
+    fread_unlocked;
     fgets;
+    fgets_unlocked;
     fgetc;
+    fgetc_unlocked;
     getc;
+    getc_unlocked;
+    getchar;
+    getchar_unlocked;
+    __uflow;
+    __underflow;
+    __getdelim;
+    getdelim;
+    getline;
     fwrite;
     fflush;
 

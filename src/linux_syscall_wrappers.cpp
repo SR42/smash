@@ -1382,12 +1382,35 @@ SMASH_VISIBLE char* getcwd(char* buf, size_t size) {
 // Legacy getcwd hooks removed - the direct wrapper above handles everything.
 
 // ── Buffered I/O wrappers ───────────────────────────────────────────────────
-// glibc's fread/fgets/fgetc call __read() internally without going through
-// the PLT, so our read() wrapper never sees those calls.  We interpose the
-// higher-level functions to warm+pin the FILE's internal buffer (where the
-// kernel writes via copyin/copyout) before passing through to the real impl.
+// glibc's stdio fills and drains a FILE's buffer (and, for a large fread /
+// fwrite, the caller's buffer) with internal read() / write() calls that do
+// not go through the PLT, so smash's read() / write() wrappers never see
+// them. We interpose the stdio entry points instead.
+//
+// The kernel's copy into or out of those buffers happens whenever the data
+// is there, which for a pipe or socket can be long after the call started:
+// an LSP server's fgets on stdin blocks until the next request. Touching the
+// buffers on entry (what these wrappers used to do) does not keep them
+// resident for that long: the compressor reclaimed the FILE buffer under a
+// blocked fgets once it passed the cold timeout, and the kernel's copy when
+// the request arrived failed with EFAULT (UFFD_FEATURE_SIGBUS makes a kernel
+// access to a reclaimed uffd page fail rather than wait; PROT_NONE pages fail
+// the same way). glibc then set the stream's error flag and fgets returned
+// NULL: clangd's "Transport error: Bad address". tests/stdio_blocked_read_test
+// reproduces it.
+//
+// StdioPin pins the pages for the whole call with the syscall guard's page
+// pin (the compressor's pinWaitPage, model/SmashKernelPin.tla; the stdio
+// wrapper's use of it, model/SmashStdioPin.tla): pinned pages are settled
+// plain resident and writable and never compressed or protected until the
+// pin is dropped when the call returns. A read call on a stream that has no
+// buffer yet allocates it first (glibc's own _IO_doallocbuf, which the call
+// would run as its first step), so the buffer is pinned before the first
+// fill starts. The touch is kept for SMASH_SYSGUARD=0 (no pins).
 //
 // glibc FILE struct: _IO_buf_base .. _IO_buf_end is the reserve area.
+
+extern "C" int _IO_doallocbuf(FILE*);
 
 static inline void warmGlibcFileBuffer(FILE* stream, smash::VmRegion* vm) {
     if (!stream || !vm) return;
@@ -1401,11 +1424,56 @@ static inline void warmGlibcFileBuffer(FILE* stream, smash::VmRegion* vm) {
     }
 }
 
+namespace {
+// Pins for one stdio call; released when the call returns.
+class StdioPin {
+public:
+    // reading: the call may fill the FILE's buffer, so allocate it first if
+    // the stream has none. locked: take the FILE lock for that allocation
+    // (false for the *_unlocked entry points, whose caller holds it).
+    StdioPin(FILE* f, const void* ra, bool reading, bool locked) {
+        vm_ = smash::g_smash_vm_region;
+        if (!vm_ || !f || smash::sysguard::fromSmash(ra)) { vm_ = nullptr; return; }
+        const int saved = errno;
+        if (reading && !f->_IO_buf_base) {
+            if (locked) flockfile(f);
+            if (!f->_IO_buf_base) _IO_doallocbuf(f);
+            if (locked) funlockfile(f);
+        }
+        char* base = f->_IO_buf_base;
+        char* end = f->_IO_buf_end;
+        if (base && end > base) {
+            const size_t n = static_cast<size_t>(end - base);
+            if (bufferInHeap(base, n, vm_)) {
+                g_.pinRange(reinterpret_cast<uintptr_t>(base), n);
+                smash::vm::warmPages(base, n, vm_);
+            }
+        }
+        errno = saved;
+    }
+    // The caller's buffer, which glibc may hand to the kernel directly.
+    void user(const void* p, size_t n) {
+        if (!vm_ || !p || !n || !bufferInHeap(p, n, vm_)) return;
+        const int saved = errno;
+        g_.pinRange(reinterpret_cast<uintptr_t>(p), n);
+        smash::vm::warmPages(p, n, vm_);
+        errno = saved;
+    }
+    StdioPin(const StdioPin&) = delete;
+    StdioPin& operator=(const StdioPin&) = delete;
+
+private:
+    smash::sysguard::Guard g_;
+    smash::VmRegion* vm_ = nullptr;
+};
+}  // namespace
+
 // The stdio buffer is malloc'd lazily on a stream's first read — INSIDE
-// glibc, after the warm above — and in full mode it can land on a smash page
-// that is compressed, so glibc's internal read() into it fails with EFAULT
-// and the stream reports an error (Valkey: "Short read or OOM loading DB" on
-// every DEBUG RELOAD in full mode, with or without SMASH_TRACK_EXTERNAL).
+// glibc — and in full mode it can land on a smash page that is compressed,
+// so glibc's internal read() into it fails with EFAULT and the stream
+// reports an error (Valkey: "Short read or OOM loading DB" on every DEBUG
+// RELOAD in full mode, with or without SMASH_TRACK_EXTERNAL). StdioPin now
+// allocates and pins it before the call; this retry stays for SMASH_SYSGUARD=0.
 // When the stream had no buffer before the call and the call failed with
 // EFAULT, nothing was delivered or consumed (the first fill failed): warm the
 // new buffer, clear the error and retry once.
@@ -1423,9 +1491,9 @@ SMASH_VISIBLE size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     auto* vm = smash::g_smash_vm_region;
     size_t total = size * nmemb;
     bool pin_buf = total && bufferInHeap(ptr, total, vm);
-    if (pin_buf) smash::vm::warmPages(ptr, total, vm);
-    warmGlibcFileBuffer(stream, vm);
     const bool had_buf = stream && stream->_IO_buf_base;
+    StdioPin pin(stream, __builtin_return_address(0), true, true);
+    if (pin_buf) pin.user(ptr, total);
     size_t ret = real_fread(ptr, size, nmemb, stream);
     if (ret < nmemb && firstFillFaulted(stream, had_buf)) {
         warmGlibcFileBuffer(stream, vm);
@@ -1435,6 +1503,15 @@ SMASH_VISIBLE size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return ret;
 }
 
+SMASH_VISIBLE size_t fread_unlocked(void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    using fn_t = size_t(*)(void*, size_t, size_t, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fread_unlocked);
+    if (!real_fread_unlocked) return 0;
+    StdioPin pin(stream, __builtin_return_address(0), true, false);
+    pin.user(ptr, size * nmemb);
+    return real_fread_unlocked(ptr, size, nmemb, stream);
+}
+
 SMASH_VISIBLE char* fgets(char* s, int size, FILE* stream) {
     using fn_t = char*(*)(char*, int, FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fgets);
@@ -1442,8 +1519,8 @@ SMASH_VISIBLE char* fgets(char* s, int size, FILE* stream) {
     auto* vm = smash::g_smash_vm_region;
     bool pin_s = (s && size > 0) && bufferInHeap(s, static_cast<size_t>(size), vm);
     if (pin_s) smash::vm::warmPages(s, size, vm);
-    warmGlibcFileBuffer(stream, vm);
     const bool had_buf = stream && stream->_IO_buf_base;
+    StdioPin pin(stream, __builtin_return_address(0), true, true);
     char* ret = real_fgets(s, size, stream);
     if (!ret && firstFillFaulted(stream, had_buf)) {
         warmGlibcFileBuffer(stream, vm);
@@ -1452,13 +1529,21 @@ SMASH_VISIBLE char* fgets(char* s, int size, FILE* stream) {
     return ret;
 }
 
+SMASH_VISIBLE char* fgets_unlocked(char* s, int size, FILE* stream) {
+    using fn_t = char*(*)(char*, int, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fgets_unlocked);
+    if (!real_fgets_unlocked) return nullptr;
+    StdioPin pin(stream, __builtin_return_address(0), true, false);
+    return real_fgets_unlocked(s, size, stream);
+}
+
 SMASH_VISIBLE int fgetc(FILE* stream) {
     using fn_t = int(*)(FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fgetc);
     if (!real_fgetc) return EOF;
     auto* vm = smash::g_smash_vm_region;
-    warmGlibcFileBuffer(stream, vm);
     const bool had_buf = stream && stream->_IO_buf_base;
+    StdioPin pin(stream, __builtin_return_address(0), true, true);
     int ret = real_fgetc(stream);
     if (ret == EOF && firstFillFaulted(stream, had_buf)) {
         warmGlibcFileBuffer(stream, vm);
@@ -1472,15 +1557,72 @@ SMASH_VISIBLE int getc(FILE* stream) {
     return fgetc(stream);
 }
 
+// glibc's <bits/stdio.h> defines getchar, fgetc_unlocked, getc_unlocked,
+// getchar_unlocked and getline as `extern inline` when optimizing, and clang
+// rejects redefining those in C++. These wrappers therefore get other C++
+// names and the libc symbol name through an asm label.
+SMASH_VISIBLE int smash_getchar(void) __asm__("getchar");
+SMASH_VISIBLE int smash_getchar(void) { return fgetc(stdin); }
+
+SMASH_VISIBLE int smash_fgetc_unlocked(FILE* stream) __asm__("fgetc_unlocked");
+SMASH_VISIBLE int smash_fgetc_unlocked(FILE* stream) {
+    using fn_t = int(*)(FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fgetc_unlocked);
+    if (!real_fgetc_unlocked) return EOF;
+    StdioPin pin(stream, __builtin_return_address(0), true, false);
+    return real_fgetc_unlocked(stream);
+}
+
+SMASH_VISIBLE int smash_getc_unlocked(FILE* stream) __asm__("getc_unlocked");
+SMASH_VISIBLE int smash_getc_unlocked(FILE* stream) { return smash_fgetc_unlocked(stream); }
+
+SMASH_VISIBLE int smash_getchar_unlocked(void) __asm__("getchar_unlocked");
+SMASH_VISIBLE int smash_getchar_unlocked(void) { return smash_fgetc_unlocked(stdin); }
+
+// The slow paths that glibc's inline getc_unlocked / getchar_unlocked
+// macros call into once the buffer is empty.
+SMASH_VISIBLE int __uflow(FILE* stream) {
+    using fn_t = int(*)(FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, __uflow);
+    if (!real___uflow) return EOF;
+    StdioPin pin(stream, __builtin_return_address(0), true, false);
+    return real___uflow(stream);
+}
+
+SMASH_VISIBLE int __underflow(FILE* stream) {
+    using fn_t = int(*)(FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, __underflow);
+    if (!real___underflow) return EOF;
+    StdioPin pin(stream, __builtin_return_address(0), true, false);
+    return real___underflow(stream);
+}
+
+// getline calls glibc's __getdelim internally, so all three are needed. The
+// line buffer is filled with memcpy from the FILE buffer (user mode).
+SMASH_VISIBLE ssize_t __getdelim(char** lineptr, size_t* n, int delim, FILE* stream) {
+    using fn_t = ssize_t(*)(char**, size_t*, int, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, __getdelim);
+    if (!real___getdelim) { errno = ENOSYS; return -1; }
+    StdioPin pin(stream, __builtin_return_address(0), true, true);
+    return real___getdelim(lineptr, n, delim, stream);
+}
+
+SMASH_VISIBLE ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream) {
+    return __getdelim(lineptr, n, delim, stream);
+}
+
+SMASH_VISIBLE ssize_t smash_getline(char** lineptr, size_t* n, FILE* stream) __asm__("getline");
+SMASH_VISIBLE ssize_t smash_getline(char** lineptr, size_t* n, FILE* stream) {
+    return __getdelim(lineptr, n, '\n', stream);
+}
+
 SMASH_VISIBLE size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     using fn_t = size_t(*)(const void*, size_t, size_t, FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fwrite);
     if (!real_fwrite) return 0;
-    auto* vm = smash::g_smash_vm_region;
-    size_t total = size * nmemb;
-    if (total && bufferInHeap(ptr, total, vm))
-        smash::vm::warmPages(const_cast<void*>(ptr), total, vm);
-    warmGlibcFileBuffer(stream, vm);
+    // A write to a full pipe blocks with the kernel still to read the buffer.
+    StdioPin pin(stream, __builtin_return_address(0), false, true);
+    pin.user(ptr, size * nmemb);
     size_t ret = real_fwrite(ptr, size, nmemb, stream);
     return ret;
 }
@@ -1489,8 +1631,7 @@ SMASH_VISIBLE int fflush(FILE* stream) {
     using fn_t = int(*)(FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fflush);
     if (!real_fflush) return EOF;
-    auto* vm = smash::g_smash_vm_region;
-    warmGlibcFileBuffer(stream, vm);
+    StdioPin pin(stream, __builtin_return_address(0), false, true);
     int ret = real_fflush(stream);
     return ret;
 }

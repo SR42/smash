@@ -59,6 +59,7 @@ Linux costs more per call. A likely reason, not measured: its descriptions merge
 ## Not covered
 
 - Calls a library makes to its own syscall functions (glibc internal `__read`; macOS shared-cache calls between libSystem dylibs), as before.
+  For glibc stdio, smash interposes the entry points and pins the FILE buffer (allocated first if the stream has none) and the caller's buffer for the whole call (`StdioPin`, src/linux_syscall_wrappers.cpp; `model/SmashStdioPin.tla`): `fread`, `fgets`, `fgetc`, `getc`, `getchar`, their `_unlocked` forms, `__uflow` / `__underflow` (the inline `getc_unlocked` slow path), `getline` / `getdelim` / `__getdelim`, `fwrite`, `fflush`. Touching the buffers on entry, as before, was not enough: a call that blocks (fgets on a pipe with no data yet) outlives the cold timeout, the buffer is reclaimed under it and the kernel's copy fails with EFAULT (clangd: "Transport error: Bad address"; `tests/stdio_blocked_read_test.cpp`). Other stdio functions (`fscanf`, `fputs`, `fprintf`, ...) are not covered.
 - macOS MIG routines: excluded on the reasoning that their replies are copied out in user mode (not verified). This leaves `mach_vm_read_overwrite` / `vm_copy`-style calls, whose destination addresses the kernel writes, uncovered.
 - Linux `timer_create` / `timer_gettime` / `timer_settime`: glibc's base version on x86-64 is an older ABI. Also `execl*` (variadic argv).
 

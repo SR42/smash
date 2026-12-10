@@ -57,6 +57,8 @@ REQUIRED = [
     ("clangd / rust-analyzer SIGBUS: cached thread stacks' DTVs freed with every signal blocked",
      r"test_thread_exit_tls.*", "linux", 3),
     ("smash-estimate: unmanaged thread stacks counted in the projection", r"test_smash_estimate_stack", "linux", 1),
+    ("clangd EFAULT: stdio calls blocked in glibc's internal read() while their buffer goes cold",
+     r"test_stdio_blocked_read.*", "linux", 5),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
     ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),
