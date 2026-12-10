@@ -125,16 +125,16 @@ On Linux all four interpose under `LD_PRELOAD`. On macOS only mimalloc and Hoard
 │   VmRegion: one contiguous reservation      │
 │                    │                        │
 │   PageState table · Compressor thread ·     │
-│   Fault handler (signals or userfaultfd)    │
+│   Fault handler (signals)                   │
 │                    │                        │
 │   CompressEngine (zstd-1) → CompressStore   │
 └─────────────────────────────────────────────┘
 ```
 
-- **Placement.** A hash of the caller's return address routes each call site to an arena, so a page holds objects from one place in the program. Temperature-aware placement (TAP) keeps new objects off cold pages.
+- **Placement.** A hash of the caller's return address routes each call site to an arena, so a page holds objects from one place in the program. With `SMASH_AGE_ORDER=3`, temperature-aware placement (TAP) keeps new objects off cold pages.
 - **Compressor tick (1 s).** Phase 1 records which pages were accessed. Phase B releases the memory of compressed pages that stayed unwritten through the deferred-reclaim window. Phase 2 compresses pages that are cold and pass the cost model. Phase 3 write-protects pages to track the next interval's writes. Work is spread over an adaptive pool of workers, `N = ⌈λ/μ⌉` with a CPU-pressure cap.
 - **Cost model.** Statistics are kept per (arena, size class): observed compression ratio, compression cost and how often pages come back. Compression proceeds when the bytes saved per microsecond of CPU clear a threshold.
-- **Faults.** Touching a compressed page traps (`SIGSEGV`/`SIGBUS`, or a `userfaultfd` event on Linux 6.8+). The handler restores the page, plus up to two neighbors in each direction within the same span, and the access resumes.
+- **Faults.** Touching a compressed page traps (`SIGSEGV`/`SIGBUS`; upstream's `userfaultfd` restore path is not on this branch yet). The handler restores the page, plus up to two neighbors in each direction within the same span, and the access resumes.
 - **Guards.** The compressor budgets new memory mappings against `vm.max_map_count` and backs off as the process nears it.
 
 See [CONFIGURATION.md](CONFIGURATION.md) for every knob.

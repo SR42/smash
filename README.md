@@ -44,19 +44,19 @@ How to read it:
 - **Throughput stays within 10% of glibc.** The first touch of a compressed page costs a decompression (on the order of 100 µs); after that the page is ordinary memory.
 - **Redis gains the least.** `redis-benchmark` fills values with random text, which compresses to only about 40% of its size. Real data usually compresses better.
 
-Measured on an AWS c7a.2xlarge (AMD EPYC 9R14, 8 vCPUs, 16 GB, Ubuntu 22.04, Linux 6.8) with `bench/run_paper_experiments.py`, which runs `SMASH_COLD_TIMEOUT_SEC=1` so the runs stay short. With the default 10 s, expect the same idle numbers about 10 seconds later.
+Measured on an AWS c7a.2xlarge (AMD EPYC 9R14, 8 vCPUs, 16 GB, Ubuntu 22.04, Linux 6.8) with `bench/run_paper_experiments.py`, which runs `SMASH_COLD_TIMEOUT_SEC=1` so the runs stay short. With the default 10 s, expect the same idle numbers about 10 seconds later. These are upstream's measurements of upstream's defaults, which include TAP placement and the `userfaultfd` restore path; they have not been repeated on this branch.
 
 ## Why it works out of the box
 
 The defaults are the tuned configuration. Each one targets a way a compressing allocator usually goes wrong:
 
 - **Only cold data is compressed.** smash tracks every page and compresses one only after it has gone untouched for the cold timeout. A page that stays in use is never compressed, so the hot path pays nothing.
-- **Tracking is cheap.** On Linux 6.8+ smash uses `userfaultfd` with no setup. Writes are tracked with write-protection, and a compressed page that gets touched comes back through a lightweight fault instead of a signal. On older kernels and macOS it falls back to `mprotect`-based tracking. The optional `smash-idled` helper (below) gives exact read tracking from the kernel's idle-page bitmap.
+- **Tracking is cheap.** Writes are tracked with the kernel's soft-dirty bits or `userfaultfd` write-protection where the kernel has one of them, with no setup, and with `mprotect`-based tracking elsewhere (and on macOS). A page that is read all the time and never written is watched for reads before it is compressed. The optional `smash-idled` helper (below) adds exact read tracking. A compressed page that gets touched comes back through smash's fault handler. (Upstream also restores through `userfaultfd` on Linux 6.8+; this branch does not have that mode yet.)
 - **A page is released only after it proves it is cold.** smash first compresses a copy and keeps the original page for a couple of seconds. If the program writes to it in that window, the copy is discarded and nothing is lost. Redis, for example, updates an object's LRU field on every read.
-- **New objects stay off cold pages.** smash's temperature-aware placement (TAP) never puts a new object into a free slot on a cold page; it uses a warm or empty page instead. Cold pages stay cold and stay compressed, instead of being woken up by one new object.
+- **New objects can be kept off cold pages.** With `SMASH_AGE_ORDER=3`, temperature-aware placement (TAP) never puts a new object into a free slot on a cold page; it uses a warm or empty page instead, so cold pages stay cold and stay compressed. It is the default upstream and opt-in on this branch, because it is a trade: with overwrites on a hot 5% of a Redis keyspace it lowered memory by a fifth, with overwrites spread over all keys it raised memory and CPU time.
 - **Similar data lands together.** Allocations from the same call site share an arena, so pages hold similar objects. That compresses better and makes each page's compressibility predictable.
 - **Incompressible pages are skipped.** A return-on-investment check compares each page group's observed compression ratio and CPU cost against how long the page has been idle. Data that won't shrink is left alone. Compression uses zstd level 1.
-- **It stays out of the way.** The compressor scales its worker threads with the amount of cold data and backs off when the CPU is busy. It also budgets the number of memory mappings it creates, so it never runs into the kernel's `vm.max_map_count` limit.
+- **It stays out of the way.** The compressor sizes its worker pool by its own load and backs off when the CPU is busy. It also budgets the number of memory mappings it creates, so it never runs into the kernel's `vm.max_map_count` limit.
 
 ## When to use it, and when not
 
@@ -85,7 +85,8 @@ Everything below is optional; the defaults are what the results above use.
 | `SMASH_TRACK_EXTERNAL=1` | Also compress anonymous memory the program maps itself with `mmap`. Opt-in. |
 | `SMASH_STATS=1` | Print a one-line summary of what smash did when the process exits. |
 | `SMASH_BANNER=1` | Print a line when smash loads, to confirm the preload worked. |
-| `SMASH_UFFD=0` | Turn off `userfaultfd` tracking (on by default on Linux 6.8+). `SMASH_UFFD=1` reports why it is unavailable. |
+| `SMASH_AGE_ORDER=3` | Temperature-aware placement (see above). Off unless set. |
+| `SMASH_CODEC=lz4` | Compress with LZ4 instead of zstd level 1 (faster, lower ratio). |
 
 The full list, including tuning and diagnostic knobs, is in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -103,7 +104,11 @@ LD_PRELOAD=$PWD/build/libsmash.so ./your_server
 smash_hint_cold(ptr, size);   // compress this region now
 smash_hint_hot(ptr, size);    // keep this region uncompressed
 SmashStats stats; smash_get_stats(&stats);
+
+void* buf = malloc_numa(1, 64 << 20);  // 64 MiB bound to NUMA node 1; free() as usual
 ```
+
+`malloc_numa(node, size)` binds the block with `MPOL_BIND | MPOL_F_STATIC_NODES`: its pages come only from `node`, and on a host with two or more memory nodes they are compressed by threads pinned to that node into a store bound to it.
 
 ## How it works
 

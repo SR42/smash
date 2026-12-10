@@ -2,6 +2,8 @@
 
 smash needs no configuration: the defaults are the tuned settings. Everything here is for special cases, experiments and diagnosis.
 
+This page lists the variables most users meet. Every variable and constant this branch reads, with the measurements behind them, is in [agents/config.md](../agents/config.md).
+
 All runtime behavior is controlled by `SMASH_*` environment variables, read once at process start. Compile-time constants live in [`include/smash/config.h`](../include/smash/config.h).
 
 ## Modes
@@ -19,9 +21,9 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `SMASH_COLD_TIMEOUT_SEC=N` | 10 | Seconds a page must go untouched before it can be compressed. The main time/space dial. A CPU-pressure cap can raise it on a busy machine. |
+| `SMASH_COLD_TIMEOUT_SEC=N` | 10 | Seconds a page must go untouched before it can be compressed (at most 254). The main time/space dial. It sets this floor and nothing else: the cost model decides the same way whether the timeout is the default or was set. A CPU-pressure cap can raise it on a busy machine. |
 | `SMASH_COLD_TICKS=N` | 10 | The same threshold in compressor ticks (one per second); used when `SMASH_COLD_TIMEOUT_SEC` is unset. |
-| `SMASH_ROI_THRESHOLD=N` | 1024 | Bytes saved per microsecond of compression CPU a page group must offer to be compressed. |
+| `SMASH_ROI_THRESHOLD=N` | 1024 | Bytes saved per microsecond of compression CPU a page group must offer to be compressed. `0` switches the check off: every page past the cold timeout goes to the codec. |
 | `SMASH_MIN_COMPRESS_RATIO=F` | 0.75 | Keep a compressed page only if it shrinks to less than `F` of its size. |
 | `SMASH_RECOMPRESS_BACKOFF=0` | on | Disable the back-off for page groups that keep getting decompressed and recompressed (ablation switch). |
 
@@ -29,11 +31,12 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `SMASH_UFFD=0\|1` | auto | `userfaultfd` tracking is on automatically when the kernel supports it (Linux 6.8+, `UFFDIO_MOVE`). `0` turns it off; `1` also reports why it is unavailable. |
-| `SMASH_READ_CHECK_TICKS=N` | 1 | Without `userfaultfd` or `smash-idled`, how many ticks a cold candidate page stays protected to catch reads before it is compressed (1–60). |
+| `SMASH_WRITE_TRACK=auto\|softdirty\|uffd\|none\|idle\|yt` | auto | How writes are detected. `auto` tests soft-dirty and `userfaultfd` write-protection and takes what works; `idle` and `yt` (root) read the kernel's accessed bit instead and protect nothing. Upstream's `SMASH_UFFD` (restore through `userfaultfd`, Linux 6.8+) is not on this branch yet. |
+| `SMASH_READ_CHECK=0` | on | Skip the read check: compress a page that has gone unwritten without first watching it for reads. |
+| `SMASH_READ_CHECK_TICKS=N` | 1 | Under a tracker that sees only writes and without `smash-idled`, how many ticks a cold candidate page stays protected to catch reads before it is compressed (1–60). |
 | `SMASH_DEFERRED_RECLAIM=0` | on | Release a page's memory as soon as it is compressed, instead of keeping the original until it is confirmed unwritten. Off is not recommended: the immediate path can deadlock with concurrent faults. |
 | `SMASH_DEFERRED_RECLAIM_DELAY=N` | 2 | Ticks a compressed page's original is kept before its memory is released. A write in that window discards the compressed copy. |
-| `SMASH_AGE_ORDER=N` | 3 | Placement policy. `3` is temperature-aware placement (TAP): never fill a free slot on a cold page. `0` turns placement policy off. `1`, `2` and `4` are experimental alternatives. |
+| `SMASH_AGE_ORDER=N` | unset | Placement policy; none unless set (upstream defaults to `3`). `3` is temperature-aware placement (TAP): never fill a free slot on a cold page. `1`, `2` and `4` are experimental alternatives. |
 | `SMASH_EMPTY_RESIDENT_MB=N` | RAM/32 (64 MB–1 GB) | How much memory in fully empty spans to keep resident for reuse before returning it to the kernel. |
 | `SMASH_NUM_ARENAS=N` | from CPU count | Number of call-site arenas (a power of 2). |
 
@@ -81,7 +84,7 @@ At startup smash measures compression speed on this machine to feed its cost mod
 smash compresses every page with **zstd level 1**. The cost model decides only *whether* a page is worth compressing. Other options exist but are off by default:
 
 - **A zstd-9 "deep" tier**, built with `-DSMASH_ENABLE_DEEP_TIER`. On 4 KB pages zstd-9 produces blobs about the same size as zstd-1, because its larger match window needs more input, so it costs CPU with no memory gain. `SMASH_VERY_COLD_TICKS` (default 60) sets when it applies. A UCB bandit can pick between tiers per page group: `SMASH_UCB=1`, with `SMASH_UCB_VARIANT`, `SMASH_UCB_MIN_PULLS`, `SMASH_UCB_WARMSTART` and `SMASH_UCB_FORCE_DEEP_EVERY`. With the deep tier, `SMASH_DEEP_COMP_MBS_HI/LO` and `SMASH_DEEP_DECOMP_MBS_HI/LO` override its calibration.
-- **LZ4 as the compressor**, built with `-DSMASH_USE_LZ4` (faster, lower ratio).
+- **LZ4 as the compressor**, with `SMASH_CODEC=lz4` at run time (faster, lower ratio). There is no `SMASH_USE_LZ4` variable, and the build option of that name is gone.
 - **Dictionary compression** (zstd + trained dictionary), enabled by setting `kDictTrainSamples` above 0.
 
 A page keeps the algorithm it was first compressed with until an access decompresses it.
@@ -95,9 +98,9 @@ From [`include/smash/config.h`](../include/smash/config.h):
 | `kCompressIntervalMs` | 1000 | Compressor tick interval (ms) |
 | `kColdTicksDefault` | 10 | Default cold threshold in ticks |
 | `kMinCompressRatio` | 0.75 | Keep a compressed page only below this ratio |
-| `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault |
+| `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault (`SMASH_PREFETCH_WINDOW=N` at run time; 0 = off) |
 | `kDictTrainSamples` | 0 | Pages sampled before training a dictionary (0 = off) |
 | `kNumClasses` | 36 | Small-object size classes (16 B–16 KB) |
 | `kMaxArenas` | 128 | Upper bound on call-site arenas |
-| `kMaxCompressorWorkers` | 8 | Cap on compressor worker threads |
+| `kMaxCompressorWorkers` | 32 | Size of the compressor's worker pool; the run-time cap is `SMASH_MAX_WORKERS` (default `clamp(nproc/4, 8, 32)`) |
 | `kCompressStoreShards` | 8 | Lock shards in the compressed-page store |
