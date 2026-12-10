@@ -287,6 +287,7 @@ inline void warmupEnvStatics() {
     (void)getDeferredReclaimDelay();
     (void)getColdTicks();
     (void)getSmashMode();
+    (void)isObserveMode();
     (void)isLargeOnlyMode();
     (void)vm::noDecommitEnabled();
     (void)vm::madvMode();
@@ -2085,7 +2086,10 @@ private:
     void armShadowBudget(bool ran, size_t committed) {
         shadow_cap_on_.store(false, std::memory_order_relaxed);
         if (!ran || cfg_shadow_cap_div_ <= 0) return;
-        const int64_t out = shadow_out_.load(std::memory_order_relaxed);
+        // Observe mode: no page is in shadow, and the blobs of the pages that
+        // would be are what a run's cap counts.
+        const int64_t out = obs_stage_ ? obs_.shadow_blob.load(std::memory_order_relaxed)
+                                       : shadow_out_.load(std::memory_order_relaxed);
         if (out > shadow_out_max_.load(std::memory_order_relaxed))
             shadow_out_max_.store(out, std::memory_order_relaxed);
         int64_t cap = static_cast<int64_t>(committed * kPageSize) / cfg_shadow_cap_div_;
@@ -2598,6 +2602,11 @@ private:
                     }
                 }
 #endif
+                // Observe mode: the page's stage hears of the access. Under a
+                // scanning tracker a scan that reports the compressor's own
+                // read says nothing about the application, and no scan tells
+                // a write from a read.
+                if (obs_stage_) [[unlikely]] obsPhase1(i, accessed && !own_read, written && !idle_track);
                 if (accessed) {
                     ++n_accessed;
                     // Refault probation lasts the restore window: an access
@@ -3131,7 +3140,7 @@ private:
         size_t cmp[kCompressBatch];
         int cmp_node[kCompressBatch];   // the node whose store takes the blob (-1: this worker's)
         size_t n_cmp = 0;
-        const bool deferred_mode = isDeferredReclaimMode();
+        const bool deferred_mode = isDeferredReclaimMode() || observe_;
         // The end (exclusive) of the run of pages this range has charged to
         // the VMA budget for compression; ~0 = no run (from upstream #100).
         // The range is walked in ascending order, so page i == run end means
@@ -3249,6 +3258,9 @@ private:
             }
             if (st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING)
                 return;
+            // Observe mode: compressed already, as far as a run goes; it
+            // would be COMPRESSED until an access, so no second snapshot.
+            if (obs_stage_ && obs_stage_[i].load(std::memory_order_relaxed) != kObsNone) return;
             ++n_at_floor;
 
             // SMASH_THP_UNIT: a page of one cold folio is compressed with the
@@ -3304,7 +3316,8 @@ private:
                 // splits a VMA only if the page is not already RW (watched).
                 // A deferred-mode ACTIVE page costs nothing, and neither
                 // does a page that extends the run charged before it.
-                if (st == PageState::ACTIVE_MONITORING || !deferred_mode) {
+                // (Observe mode changes no protection: nothing to charge.)
+                if (!observe_ && (st == PageState::ACTIVE_MONITORING || !deferred_mode)) {
                     if (charge_run_end != i && !chargeVmaBudget(2)) {
                         charge_run_end = ~size_t{0};
                         return;  // VMA budget spent this tick
@@ -3685,7 +3698,7 @@ private:
     // mprotect and one charge to the VMA budget; a stretch the budget
     // refuses goes back to ACTIVE and is tried again next tick.
     void armReadBatch(const size_t* pages, size_t n) {
-        if (n == 0) return;
+        if (n == 0 || observe_) return;   // observe mode never makes a page PROT_NONE
         for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
         size_t seg = 0;
         bool open = false;
@@ -3778,6 +3791,7 @@ private:
         // there is no shadow re-inflate to avoid).
         if (isDeferredReclaimMode()) return;
 #endif
+        if (observe_) return;             // observe mode never makes a page PROT_NONE
         if (!chargeVmaBudget(2)) return;  // VMA budget spent: stay PROT_READ
         locks_->lock(page_idx);
         if (states_->get(page_idx) == PageState::ACTIVE_MONITORING) {
@@ -4030,6 +4044,10 @@ private:
     // old path. Pages end PROT_READ, as the shadow window wants them.
     static constexpr size_t kCompressBatch = 256;
     void makeReadableForSnapshot(const size_t* pages, size_t n, bool* readable) {
+        if (observe_) {   // nothing is PROT_NONE, and no protection changes: read through /proc/self/mem
+            for (size_t k = 0; k < n; ++k) readable[k] = false;
+            return;
+        }
         bool held[kCompressBatch];
         for (size_t k = 0; k < n; ++k) {
             readable[k] = false;
@@ -4078,7 +4096,7 @@ private:
     // check, without its per-page call (half of phase 2's mprotects, each a
     // TLB shootdown to every core, on a 128-core box: 611 s of one tick).
     void escalateBatch(const size_t* pages, size_t n) {
-        if (n == 0) return;
+        if (n == 0 || observe_) return;   // observe mode never makes a page PROT_NONE
         for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
         size_t seg = 0;
         bool open = false;
@@ -4110,7 +4128,11 @@ private:
 
     __attribute__((cold)) bool compressPage(size_t page_idx, CompressWorker& worker,
                                             bool readable = false) {
-        const bool deferred = isDeferredReclaimMode();
+        // Observe mode (SMASH_MODE=observe) takes the deferred path up to the
+        // blob: tryLock, a snapshot that changes no protection, the codec and
+        // the gates. The blob is then dropped and the page is as it was.
+        const bool observe = observe_;
+        const bool deferred = isDeferredReclaimMode() || observe;
 
         // Shadow cap: see shadow_budget_. Every path to here is a tick's.
         if (!worker.unit_mode && shadowCapSpent()) [[unlikely]] {
@@ -4131,6 +4153,17 @@ private:
             locks_->unlock(page_idx);
             return false;
         }
+        // Observe mode: a page with a stage is compressed already as far as
+        // a run goes (and with no stage array nothing can be recorded).
+        if (observe && (!obs_stage_ || obs_stage_[page_idx].load(std::memory_order_relaxed) != kObsNone)) {
+            locks_->unlock(page_idx);
+            return false;
+        }
+        // The state a page that is not compressed goes back to. Observe mode
+        // changes no protection, so a page Phase 3 watches (PROT_READ) stays
+        // ACTIVE_MONITORING; a run restores PROT_RW or lets Phase 3 arm it
+        // again, and says ACTIVE.
+        const PageState back = observe ? st : PageState::ACTIVE;
         // SMASH_TEST_CLAIM_DELAY_US (tests): hold the lock on a page that is
         // still ACTIVE, which is when a release may take it (below).
         if (test_claim_delay_us_) [[unlikely]] usleep(test_claim_delay_us_);
@@ -4279,7 +4312,7 @@ private:
                 compress_fail_count_[page_idx]++;
             cold_count_[page_idx] = 0;
             if (looked) noteOwnRead(page_idx);
-            states_->set(page_idx, PageState::ACTIVE);
+            states_->set(page_idx, back);
             locks_->unlock(page_idx);
             pc_.cp_roi_skip.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -4374,7 +4407,7 @@ private:
             }
         }
         if (!profile) {
-            states_->set(page_idx, PageState::ACTIVE);
+            states_->set(page_idx, back);
             locks_->unlock(page_idx);
             return false;
         }
@@ -4451,7 +4484,14 @@ private:
             } else {
                 snapshot_via_mem = readPageViaMem(page_addr, worker.page_buf);
             }
-            if (!direct && !snapshot_via_mem) {
+            if (!direct && !snapshot_via_mem && observe) {
+                // No /proc/self/mem, and observe mode changes no protection:
+                // the page is readable (nothing is ever PROT_NONE there), so
+                // it is copied directly, announced like every direct copy.
+                t_snapshot_page_plus1 = page_idx + 1;
+                __builtin_memcpy(worker.page_buf, page_addr, kPageSize);
+                t_snapshot_page_plus1 = 0;
+            } else if (!direct && !snapshot_via_mem) {
                 pc_.p2_mprotect.fetch_add(1, std::memory_order_relaxed);
                 {
                     SyscallTimer t(pc_.sc_p2_mprotect_us);
@@ -4470,10 +4510,14 @@ private:
                     t_snapshot_page_plus1 = page_idx + 1;
                     __builtin_memcpy(verify_buf, page_addr, kPageSize);
                     t_snapshot_page_plus1 = 0;
+                } else if (observe && !snapshot_via_mem) {
+                    t_snapshot_page_plus1 = page_idx + 1;
+                    __builtin_memcpy(verify_buf, page_addr, kPageSize);
+                    t_snapshot_page_plus1 = 0;
                 } else if (!readPageViaMem(page_addr, verify_buf)) {
                     // The page must be readable here; the fallback above made it so.
-                    if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                        states_->set(page_idx, PageState::ACTIVE);
+                    if (observe || !vm::protectPages(page_addr, kPageSize, true, true)) {
+                        states_->set(page_idx, back);
                         locks_->unlock(page_idx);
                         return false;
                     }
@@ -4481,7 +4525,7 @@ private:
                 }
                 if (__builtin_memcmp(verify_buf, worker.page_buf, kPageSize) != 0) {
                     snapshot_verify_fails_.fetch_add(1, std::memory_order_relaxed);
-                    states_->set(page_idx, PageState::ACTIVE);
+                    states_->set(page_idx, back);
                     locks_->unlock(page_idx);
                     return false;
                 }
@@ -4538,7 +4582,7 @@ private:
                                                &remote_iov, 1, 0);
                 if (got != static_cast<ssize_t>(kPageSize)) {
                     vm::protectPages(page_addr, kPageSize, true, true);
-                    states_->set(page_idx, PageState::ACTIVE);
+                    states_->set(page_idx, back);
                     locks_->unlock(page_idx);
                     return false;
                 }
@@ -4571,7 +4615,7 @@ private:
                 if (__builtin_memcmp(verify_buf, worker.page_buf, kPageSize) != 0) {
                     snapshot_verify_fails_.fetch_add(1, std::memory_order_relaxed);
                     vm::protectPages(page_addr, kPageSize, true, true);  // PROT_RW
-                    states_->set(page_idx, PageState::ACTIVE);
+                    states_->set(page_idx, back);
                     locks_->unlock(page_idx);
                     return false;
                 }
@@ -4623,7 +4667,7 @@ private:
                 compress_fail_count_[page_idx]++;
             cold_count_[page_idx] = 0;
             noteOwnRead(page_idx);
-            states_->set(page_idx, PageState::ACTIVE);
+            states_->set(page_idx, back);
             locks_->unlock(page_idx);
             pc_.cp_roi_skip.fetch_add(1, std::memory_order_relaxed);
             pc_.cp_roi_stale.fetch_add(1, std::memory_order_relaxed);
@@ -4752,7 +4796,11 @@ private:
                 compress_fail_count_[page_idx]++;
             cold_count_[page_idx] = 0;
             noteOwnRead(page_idx);
-            states_->set(page_idx, PageState::ACTIVE);
+            if (observe) {
+                obs_.rejected.fetch_add(1, std::memory_order_relaxed);
+                obs_.hist[0].fetch_add(1, std::memory_order_relaxed);
+            }
+            states_->set(page_idx, back);
             locks_->unlock(page_idx);
             pc_.cp_gate_fail.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -4762,7 +4810,9 @@ private:
         // nothing — the sentinel recorded below carries all the information.
         size_t alloc_size = 0;
         void* stored = nullptr;
-        if (!zero_page) {
+        if (!zero_page && observe) {
+            alloc_size = obsBlobCost(comp_size);   // what store() would charge; no blob is kept
+        } else if (!zero_page) {
             stored = workerStore(worker)->store(worker.compress_buf, comp_size,
                                                 &alloc_size, page_idx);
             if (!stored) {
@@ -4782,7 +4832,7 @@ private:
                     compress_fail_count_[page_idx]++;
                 cold_count_[page_idx] = 0;
                 noteOwnRead(page_idx);
-                states_->set(page_idx, PageState::ACTIVE);
+                states_->set(page_idx, back);
                 locks_->unlock(page_idx);
                 if (pc_.cp_store_fail.fetch_add(1, std::memory_order_relaxed) == 0) {
                     char wbuf[200];
@@ -4835,6 +4885,20 @@ private:
                 if (cfg.ucb_warmstart && arena_id < kNumArenas)
                     worker.arena_arm[arena_id].recordReward(chosen_tier, r);
             }
+        }
+
+        // Observe mode ends here: the bucket's statistics have their sample,
+        // as after a run's compression, and the page gets a stage in place
+        // of a blob. Nothing was stored, so the run's counters (cp_stored
+        // and the bytes) stay as they are; the tick's count does not, it is
+        // what the page budget and the worker scaling go by.
+        if (observe) {
+            obsRecord(page_idx, worker.page_buf, comp_size, alloc_size, zero_page);
+            noteOwnRead(page_idx);
+            tick_compressed_.fetch_add(1, std::memory_order_relaxed);
+            states_->set(page_idx, back);
+            locks_->unlock(page_idx);
+            return true;
         }
 
         // Record compressed page info (with algo in top 2 bits). Zero pages
@@ -6820,7 +6884,18 @@ private:
     }
 
     WriteTracker writeTracker() {
-        if (write_tracker_ == WriteTracker::kUnprobed) write_tracker_ = selectWriteTracker();
+        if (write_tracker_ == WriteTracker::kUnprobed) {
+            write_tracker_ = selectWriteTracker();
+            // Observe mode with no write signal: every page would look cold
+            // and none would ever fault back. A run finds its writes by the
+            // faults on what it compressed; a dry run has to watch.
+            if (observe_ && write_tracker_ == WriteTracker::kNone) {
+                write_tracker_ = WriteTracker::kProtRead;
+                static const char kMsg[] = "[smash observe] no write tracking without page protection here: "
+                                           "pages are watched PROT_READ (a fault per first write)\n";
+                (void)!::write(2, kMsg, sizeof(kMsg) - 1);
+            }
+        }
         return write_tracker_;
     }
 
@@ -7263,6 +7338,7 @@ private:
         unit_decided_ = true;
         if (!cfg_thp_unit_) return;
         const char* why = nullptr;
+        if (observe_) why = "SMASH_MODE=observe projects page by page";
 #ifdef __linux__
         size_t pmd = 0;
         if (const int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY | O_CLOEXEC);
@@ -7271,7 +7347,8 @@ private:
             if (read(fd, b, sizeof(b) - 1) > 0) pmd = static_cast<size_t>(std::strtoull(b, nullptr, 10));
             close(fd);
         }
-        if (write_tracker_ != WriteTracker::kIdle)
+        if (why) {
+        } else if (write_tracker_ != WriteTracker::kIdle)
             why = "it needs SMASH_WRITE_TRACK=idle (root and the page_idle bitmap)";
         else if (!isDeferredReclaimMode())
             why = "it needs deferred reclaim (SMASH_DEFERRED_RECLAIM, on by default)";
@@ -9450,6 +9527,8 @@ private:
         if (!ensureIdleReadFds() && !idled_tried_) idledConnect();
         if (idled_) idledQuery(committed);
 #endif
+        // Observe mode: the read check only where arming it protects nothing.
+        if (observe_ && !haveIdleBit()) read_check_now_ = false;
         if (!unit_decided_) decideUnitMode();
 
         // Blob store compaction: mark the regions to empty; phase 1 moves
@@ -9838,6 +9917,7 @@ private:
                 self->pressureSample();
             }
             self->runStatsTick();
+            if (self->observe_) [[unlikely]] self->observeTickSample();
             {
                 const auto ms = static_cast<uint64_t>(std::chrono::duration_cast<
                     std::chrono::milliseconds>(std::chrono::steady_clock::now() - tick_t0).count());
@@ -9977,6 +10057,7 @@ public:
             read_armed_ = bootstrapArray<uint8_t>(max_pages);
             arm_cc_ = bootstrapArray<uint8_t>(max_pages);
         }
+        observeInit(max_pages);
         recompress_count_ = bootstrapArray<uint8_t>(max_pages);
         settle_ticks_ = bootstrapArray<uint8_t>(max_pages);
         page_bucket_ = bootstrapArray<uint16_t>(max_pages);
@@ -11302,6 +11383,377 @@ public:
     static inline CompressorThread* s_report_instance_ = nullptr;
     static inline bool s_report_registered_ = false;
 
+    // ── Observe (dry-run) mode (SMASH_MODE=observe; from upstream #118) ──
+    // compressPage() claims, snapshots and compresses a cold page exactly
+    // as a run would, and then throws the blob away: nothing is stored, no
+    // page is made PROT_NONE or dropped, and no byte of the heap changes.
+    // What is left is a per-page stage that mirrors deferred reclaim:
+    //   kObsShadow    snapshot taken at nominal tick obs_tick_[i]. A run
+    //                 holds frame and blob here; a write before the reclaim
+    //                 delay is up cancels it at no cost (a discard).
+    //   kObsReclaimed still the snapshot's contents after the delay: a run
+    //                 would have dropped the frame. Any access the tracker
+    //                 reports from then on is a fault back that the run
+    //                 would have taken (a projected refault).
+    // A stage ends with an exchange or a CAS, since a free clears it from an
+    // application thread without the page lock (releaseCompressedPages) and
+    // exactly one side may take the page's bytes out of the totals.
+    //
+    // What differs from a run, and why (agents/estimator.md has the rest):
+    //   - Reads are seen only by a tracker that sees them without a fault:
+    //     the idle bitmap (root, or smash-idled) and SMASH_WRITE_TRACK=
+    //     idle|yt. The read check's and the escalation's PROT_NONE are never
+    //     applied, so without one of those a page that is read and never
+    //     written counts as cold, and its faults back are not projected.
+    //   - With no write signal at all (kNone) every page would look cold
+    //     for ever; observe mode takes PROT_READ monitoring there.
+    //   - Under idle|yt the compressor's own two reads of a page (snapshot,
+    //     and the compare at the end of the delay) are what the next scan
+    //     reports; that scan says nothing about the application (own_read_).
+    //   - The shadow cap counts the blobs of the pages in kObsShadow, so a
+    //     heap that goes cold at once is paced as a run paces it.
+    //   - SMASH_THP_UNIT is off: a unit is compressed and rolled back whole.
+    static constexpr uint8_t kObsNone = 0, kObsShadow = 1, kObsReclaimed = 2;
+    static constexpr int kObsHistBins = 7;   // see obsHistBin()
+    bool observe_ = false;
+    std::atomic<uint8_t>* obs_stage_ = nullptr;
+    uint16_t* obs_blob_ = nullptr;   // what the store would charge for the blob (0: zero page)
+    uint32_t* obs_hash_ = nullptr;   // hash of the snapshot, free slots zeroed
+    uint32_t* obs_tick_ = nullptr;   // nominal_clock_ at the snapshot
+    struct ObserveStats {
+        std::atomic<uint64_t> snapshots{0};      // pages virtually compressed
+        std::atomic<uint64_t> rejected{0};       // failed the ratio gate
+        std::atomic<uint64_t> zero{0};           // all-zero snapshots (no blob)
+        std::atomic<uint64_t> discards{0};       // written inside the shadow window
+        std::atomic<uint64_t> reclaims{0};       // reached kObsReclaimed
+        std::atomic<uint64_t> refault_w{0};      // write seen after reclaim
+        std::atomic<uint64_t> refault_r{0};      // read (or, under idle|yt, any access) seen after reclaim
+        std::atomic<uint64_t> freed{0};          // freed while virtually compressed
+        std::atomic<int64_t> shadow_pages{0}, shadow_blob{0};
+        std::atomic<int64_t> recl_pages{0}, recl_blob{0};
+        std::atomic<uint64_t> hist[kObsHistBins] = {};
+        // The coordinator's samples, one per tick.
+        uint64_t ticks = 0;
+        uint64_t rss_kb = 0, peak_rss_kb = 0, min_proj_rss_kb = UINT64_MAX;
+        uint64_t max_saving_kb = 0;
+        long double sum_rss_kb = 0, sum_proj_kb = 0;
+        uint64_t last_report_sec = 0;
+    } obs_;
+    const char* cfg_observe_report_ = nullptr;   // SMASH_OBSERVE_REPORT=path (JSON)
+    int cfg_observe_interval_ = 10;              // SMASH_OBSERVE_INTERVAL=seconds (0: at exit only)
+    pid_t obs_pid_ = 0;                          // the pid that read the config (a fork child's file gets a suffix)
+    std::atomic<bool> obs_final_done_{false};
+
+    void observeInit(size_t max_pages) {
+        observe_ = isObserveMode();
+        if (!observe_) return;
+        obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages);
+        obs_blob_ = bootstrapArray<uint16_t>(max_pages);
+        obs_hash_ = bootstrapArray<uint32_t>(max_pages);
+        obs_tick_ = bootstrapArray<uint32_t>(max_pages);
+        if (!obs_stage_ || !obs_blob_ || !obs_hash_ || !obs_tick_) {
+            static const char kMsg[] = "[smash observe] no memory for the per-page state; observe mode is off "
+                                       "and NOTHING is compressed either\n";
+            (void)!::write(2, kMsg, sizeof(kMsg) - 1);
+            obs_stage_ = nullptr;   // compressPage declines every page (observe_ stays set)
+            return;
+        }
+        cfg_observe_report_ = std::getenv("SMASH_OBSERVE_REPORT");
+        if (const char* e = std::getenv("SMASH_OBSERVE_INTERVAL")) {
+            const int v = std::atoi(e);
+            cfg_observe_interval_ = v < 0 ? 0 : v;
+        }
+        obs_pid_ = getpid();
+        static const char kMsg[] = "[smash observe] dry run: cold pages are compressed and the blobs thrown "
+                                   "away; nothing is reclaimed and no page changes\n";
+        (void)!::write(2, kMsg, sizeof(kMsg) - 1);
+    }
+
+    // CompressStore::store() rounds a blob up to 16 B, one FreeNode at
+    // least: the bytes a run would charge to the store. Fragmentation and
+    // the slack of a region are not in it.
+    static uint32_t obsBlobCost(size_t comp_size) {
+        const size_t a = (comp_size + 15) & ~static_cast<size_t>(15);
+        return static_cast<uint32_t>(a < 16 ? 16 : a);
+    }
+    // 0 = failed the ratio gate, 1 = <2x, 2 = 2-4x, 3 = 4-8x, 4 = 8-16x,
+    // 5 = >=16x, 6 = all-zero page.
+    static int obsHistBin(size_t comp_size, bool zero_page) {
+        if (zero_page) return 6;
+        if (comp_size > kPageSize / 2) return 1;
+        if (comp_size > kPageSize / 4) return 2;
+        if (comp_size > kPageSize / 8) return 3;
+        if (comp_size > kPageSize / 16) return 4;
+        return 5;
+    }
+    static uint32_t obsHash(const void* p) {
+        uint64_t h = 0x9E3779B97F4A7C15ULL;
+        for (size_t k = 0; k < kPageSize / 8; ++k) {
+            uint64_t w;
+            __builtin_memcpy(&w, static_cast<const unsigned char*>(p) + k * 8, 8);
+            h ^= w;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 29;
+        }
+        return static_cast<uint32_t>(h ^ (h >> 32));
+    }
+    // A page's bytes for the compare at the end of the delay, read as
+    // compressPage reads a snapshot in observe mode: through /proc/self/mem
+    // (an error, not a fault, when the page is gone), and directly where
+    // that file cannot be used or a scanning tracker protects nothing. A
+    // direct read is announced, as every direct snapshot is.
+    bool obsReadPage(void* buf, const void* page_addr, size_t i) {
+        if (!scanTracker()) {
+            if (readPageViaMem(page_addr, buf)) return true;
+#ifdef __linux__
+            if (self_mem_fd_ >= 0 && !cfg_test_no_mem_snapshot_) return false;   // this page, not the file
+#endif
+        }
+        t_snapshot_page_plus1 = i + 1;
+        __builtin_memcpy(buf, page_addr, kPageSize);
+        t_snapshot_page_plus1 = 0;
+        return true;
+    }
+    // compressPage (page lock held): the blob exists and is not kept.
+    void obsRecord(size_t i, const void* snapshot, size_t comp_size, size_t alloc_size, bool zero_page) {
+        const uint32_t blob = zero_page ? 0u : static_cast<uint32_t>(alloc_size);
+        obs_blob_[i] = static_cast<uint16_t>(blob > 0xFFFF ? 0xFFFF : blob);
+        obs_hash_[i] = obsHash(snapshot);
+        obs_tick_[i] = nominal_clock_;
+        obs_.snapshots.fetch_add(1, std::memory_order_relaxed);
+        if (zero_page) obs_.zero.fetch_add(1, std::memory_order_relaxed);
+        obs_.hist[obsHistBin(comp_size, zero_page)].fetch_add(1, std::memory_order_relaxed);
+        obs_.shadow_pages.fetch_add(1, std::memory_order_relaxed);
+        obs_.shadow_blob.fetch_add(obs_blob_[i], std::memory_order_relaxed);
+        // The shadow cap's budget, as the page's real shadow would take it.
+        if (blob && shadow_cap_on_.load(std::memory_order_relaxed))
+            shadow_budget_.fetch_sub(static_cast<int64_t>(blob), std::memory_order_relaxed);
+        obs_stage_[i].store(kObsShadow, std::memory_order_release);
+    }
+    // The page leaves its stage. why: 0 = an access, 1 = freed (or gone),
+    // 2 = contents changed inside the shadow window. One caller wins.
+    void obsClear(size_t i, int why, bool was_write = true) {
+        const uint8_t prev = obs_stage_[i].exchange(kObsNone, std::memory_order_acq_rel);
+        if (prev == kObsNone) return;
+        const int64_t blob = obs_blob_[i];
+        if (prev == kObsShadow) {
+            obs_.shadow_pages.fetch_sub(1, std::memory_order_relaxed);
+            obs_.shadow_blob.fetch_sub(blob, std::memory_order_relaxed);
+            if (why != 1) obs_.discards.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            obs_.recl_pages.fetch_sub(1, std::memory_order_relaxed);
+            obs_.recl_blob.fetch_sub(blob, std::memory_order_relaxed);
+            if (why == 0) {
+                (was_write ? obs_.refault_w : obs_.refault_r).fetch_add(1, std::memory_order_relaxed);
+                // The fault back a run would have taken backs the page off
+                // as that fault does (the restore path): twice the wait
+                // before its next compression. Without it a page touched
+                // once a period was projected compressed and faulted back
+                // every period, where a run gives up after two. (A run does
+                // not count a restore that an allocation on the page
+                // caused; a dry run cannot tell one. The bucket's count of
+                // pages that came back is not kept either.)
+                if (recompress_count_[i] < 255) recompress_count_[i]++;
+            }
+        }
+        if (why == 1) obs_.freed.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Phase 1, for a resident page with a stage. `accessed` is what the
+    // tracker says of the application for this tick. Not inline: a page of
+    // stack that must not be in phase1Range's frame.
+    __attribute__((noinline, cold)) void obsPhase1(size_t i, bool accessed, bool written) {
+        const uint8_t stg = obs_stage_[i].load(std::memory_order_acquire);
+        if (stg == kObsNone) return;
+        if (accessed) { obsClear(i, 0, written); return; }
+        if (stg != kObsShadow) return;
+        if (nominal_clock_ - obs_tick_[i] < static_cast<uint32_t>(getDeferredReclaimDelay())) return;
+        // The reclaim phase's compare: a run drops the frame only if the
+        // page still matches its blob, free slots zeroed on both sides.
+        void* pa = vm_->pageAddress(i);
+        alignas(64) unsigned char live[kPageSize];
+        if (!pa || !obsReadPage(live, pa, i)) { obsClear(i, 1); return; }
+        noteOwnRead(i);
+#ifndef SMASH_ABLATION_NO_ZERO_DEFERRED
+        zeroFreeSlots(live, i);
+#endif
+        if (obsHash(live) != obs_hash_[i]) { obsClear(i, 2); return; }
+        uint8_t expect = kObsShadow;
+        if (!obs_stage_[i].compare_exchange_strong(expect, kObsReclaimed, std::memory_order_acq_rel))
+            return;   // freed meanwhile
+        const int64_t blob = obs_blob_[i];
+        obs_.shadow_pages.fetch_sub(1, std::memory_order_relaxed);
+        obs_.shadow_blob.fetch_sub(blob, std::memory_order_relaxed);
+        obs_.recl_pages.fetch_add(1, std::memory_order_relaxed);
+        obs_.recl_blob.fetch_add(blob, std::memory_order_relaxed);
+        obs_.reclaims.fetch_add(1, std::memory_order_relaxed);
+        // A reclaimed page faults on a read too. Where the idle bitmap is
+        // there, arm it (after the read above, which would have cleared the
+        // mark): Phase 1 then reports a read as an access, with no fault.
+        // A mark that does not take leaves reads of this page unseen.
+        if (!scanTracker() && read_armed_ && haveIdleBit()) (void)armReadIdle(i);
+    }
+
+    int64_t obsSavingBytes() const {
+        // A reclaimed page gives its frame back and keeps its blob; a page
+        // in shadow holds both, which is what a run pays in between.
+        return obs_.recl_pages.load(std::memory_order_relaxed) * static_cast<int64_t>(kPageSize)
+             - obs_.recl_blob.load(std::memory_order_relaxed)
+             - obs_.shadow_blob.load(std::memory_order_relaxed);
+    }
+    static uint64_t obsElapsedSec() {
+        const uint64_t t0 = rstats::g.start_ns.load(std::memory_order_relaxed);
+        const uint64_t now = rstats::monoNs();
+        return t0 && now > t0 ? (now - t0) / 1000000000ull : 0;
+    }
+    // Coordinator, end of every tick.
+    __attribute__((noinline, cold)) void observeTickSample() {
+        if (!obs_stage_) return;
+        auto& o = obs_;
+        const uint64_t rss = residentKb();
+        const int64_t sav_b = obsSavingBytes();
+        const uint64_t sav = sav_b > 0 ? static_cast<uint64_t>(sav_b) / 1024 : 0;
+        const uint64_t proj = rss > sav ? rss - sav : 0;
+        o.rss_kb = rss;
+        if (rss > o.peak_rss_kb) o.peak_rss_kb = rss;
+        if (sav > o.max_saving_kb) o.max_saving_kb = sav;
+        if (proj < o.min_proj_rss_kb) o.min_proj_rss_kb = proj;
+        o.sum_rss_kb += rss;
+        o.sum_proj_kb += proj;
+        ++o.ticks;
+        const uint64_t el = obsElapsedSec();
+        if (cfg_observe_interval_ > 0 &&
+            el >= o.last_report_sec + static_cast<uint64_t>(cfg_observe_interval_)) {
+            o.last_report_sec = el;
+            observeReport(false);
+        }
+    }
+    // Tenths of a percent, clamped to [-1000, 1000].
+    static long obsPct10(long double num, long double den) {
+        if (den <= 0) return 0;
+        long double v = num * 1000.0L / den;
+        if (v > 1000) v = 1000;
+        if (v < -1000) v = -1000;
+        return static_cast<long>(v + (v >= 0 ? 0.5L : -0.5L));
+    }
+    const char* obsReadTrackName() const {
+#ifdef __linux__
+        if (write_tracker_ == WriteTracker::kIdle) return "idle";
+        if (write_tracker_ == WriteTracker::kYt) return "yt";
+        if (idled_) return "smash-idled";
+        if (idle_read_ok_ == 1) return "page_idle";
+#endif
+        return "none";
+    }
+
+    // One line on stderr and, with SMASH_OBSERVE_REPORT=path, a JSON file
+    // written again at every report (temp file and rename, so a reader
+    // never sees half of one, and a killed process leaves its last). No
+    // allocation. The keys are upstream's; the tracker names are the exit
+    // report's.
+    __attribute__((noinline, cold)) void observeReport(bool final) {
+        if (!obs_stage_) return;
+        auto& o = obs_;
+        const uint64_t rss_kb = final || o.ticks == 0 ? residentKb() : o.rss_kb;
+        uint64_t peak_kb = peakRssKb();
+        if (o.peak_rss_kb > peak_kb) peak_kb = o.peak_rss_kb;
+        const uint64_t managed_b = static_cast<uint64_t>(snapshotPages().managed) * kPageSize;
+        const int64_t sav_b = obsSavingBytes();
+        const uint64_t rss_b = rss_kb * 1024;
+        const int64_t proj_b = static_cast<int64_t>(rss_b) - (sav_b > 0 ? sav_b : 0);
+        const uint64_t n = o.ticks ? o.ticks : 1;
+        const long double avg_rss = o.ticks ? o.sum_rss_kb * 1024.0L / n : static_cast<long double>(rss_b);
+        const long double avg_proj = o.ticks ? o.sum_proj_kb * 1024.0L / n : static_cast<long double>(proj_b);
+        const uint64_t reclaims = o.reclaims.load(std::memory_order_relaxed);
+        const uint64_t rw = o.refault_w.load(std::memory_order_relaxed);
+        const uint64_t rr = o.refault_r.load(std::memory_order_relaxed);
+        const uint64_t minp = o.min_proj_rss_kb == UINT64_MAX ? rss_kb : o.min_proj_rss_kb;
+        const long red = obsPct10(static_cast<long double>(sav_b > 0 ? sav_b : 0), rss_b);
+        const long avg_red = obsPct10(avg_rss - avg_proj, avg_rss);
+        const long peak_red = obsPct10(static_cast<long double>(peak_kb) - minp, peak_kb);
+        const long rf = obsPct10(rw + rr, reclaims);
+        const char* wt = writeTrackerName(write_tracker_);
+        const char* rt = obsReadTrackName();
+        const char* md = isLargeOnlyMode() ? "large_only" : "full";
+        uint64_t h[kObsHistBins];
+        for (int k = 0; k < kObsHistBins; ++k) h[k] = o.hist[k].load(std::memory_order_relaxed);
+        const int64_t recl_pg = o.recl_pages.load(std::memory_order_relaxed);
+        const int64_t shad_pg = o.shadow_pages.load(std::memory_order_relaxed);
+        const int64_t blob_b = o.recl_blob.load(std::memory_order_relaxed) +
+                               o.shadow_blob.load(std::memory_order_relaxed);
+        const auto MiB = [](long double b) { return static_cast<long>(b / (1024.0L * 1024.0L) + (b >= 0 ? 0.5L : -0.5L)); };
+        const auto sgn = [](long v) { return v < 0 ? "-" : ""; };
+        const auto ab = [](long v) { return v < 0 ? -v : v; };
+        using ull = unsigned long long;
+
+        char buf[768];
+        const int len = smash::safe_snprintf(buf, sizeof(buf),
+            "[smash observe] %s pid=%d t=%llus mode=%s write_track=%s read_track=%s"
+            " rss=%ldMiB peak_rss=%ldMiB managed=%ldMiB would_compress=%ldMiB blob=%ldMiB"
+            " projected_saving=%ldMiB projected_rss=%ldMiB reduction=%s%ld.%ld%%"
+            " avg_reduction=%s%ld.%ld%% peak_relative=%s%ld.%ld%% refaults=%llu(w=%llu,r=%llu)"
+            " refault_rate=%ld.%ld%% discards=%llu rejected=%llu"
+            " hist[rej,<2,2-4,4-8,8-16,16+,zero]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            final ? "final" : "interval", static_cast<int>(getpid()), static_cast<ull>(obsElapsedSec()),
+            md, wt, rt,
+            MiB(rss_b), MiB(peak_kb * 1024.0L), MiB(static_cast<long double>(managed_b)),
+            MiB(recl_pg * static_cast<long double>(kPageSize)), MiB(static_cast<long double>(blob_b)),
+            MiB(static_cast<long double>(sav_b)), MiB(static_cast<long double>(proj_b)),
+            sgn(red), ab(red) / 10, ab(red) % 10, sgn(avg_red), ab(avg_red) / 10, ab(avg_red) % 10,
+            sgn(peak_red), ab(peak_red) / 10, ab(peak_red) % 10,
+            static_cast<ull>(rw + rr), static_cast<ull>(rw), static_cast<ull>(rr), rf / 10, rf % 10,
+            static_cast<ull>(o.discards.load(std::memory_order_relaxed)),
+            static_cast<ull>(o.rejected.load(std::memory_order_relaxed)),
+            (ull)h[0], (ull)h[1], (ull)h[2], (ull)h[3], (ull)h[4], (ull)h[5], (ull)h[6]);
+        if (len > 0) writeAll(2, buf, static_cast<size_t>(len) < sizeof(buf) ? static_cast<size_t>(len) : sizeof(buf) - 1);
+
+        if (!cfg_observe_report_ || !cfg_observe_report_[0]) return;
+        char path[512], tmp[540];
+        const int pl = (getpid() == obs_pid_)
+            ? smash::safe_snprintf(path, sizeof(path), "%s", cfg_observe_report_)
+            : smash::safe_snprintf(path, sizeof(path), "%s.%d", cfg_observe_report_, static_cast<int>(getpid()));
+        if (pl <= 0 || static_cast<size_t>(pl) >= sizeof(path)) return;
+        const int tl = smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, static_cast<int>(getpid()));
+        if (tl <= 0 || static_cast<size_t>(tl) >= sizeof(tmp)) return;
+        char js[2048];
+        const int jl = smash::safe_snprintf(js, sizeof(js),
+            "{\"pid\": %d, \"final\": %s, \"elapsed_s\": %llu, \"ticks\": %llu,"
+            " \"mode\": \"%s\", \"write_tracking\": \"%s\", \"read_tracking\": \"%s\",\n"
+            " \"rss_bytes\": %llu, \"peak_rss_bytes\": %llu, \"managed_bytes\": %llu,\n"
+            " \"would_compress_bytes\": %lld, \"shadow_bytes\": %lld, \"blob_bytes\": %lld,\n"
+            " \"projected_saving_bytes\": %lld, \"projected_rss_bytes\": %lld,"
+            " \"projected_reduction_pct\": %s%ld.%ld,\n"
+            " \"avg_rss_bytes\": %llu, \"avg_projected_rss_bytes\": %llu, \"avg_projected_reduction_pct\": %s%ld.%ld,\n"
+            " \"max_projected_saving_bytes\": %llu, \"min_projected_rss_bytes\": %llu,"
+            " \"peak_relative_reduction_pct\": %s%ld.%ld,\n"
+            " \"snapshots\": %llu, \"rejected\": %llu, \"zero_pages\": %llu, \"shadow_discards\": %llu,"
+            " \"reclaims\": %llu, \"refaults_write\": %llu, \"refaults_read\": %llu,"
+            " \"refault_rate_pct\": %ld.%ld, \"freed_while_compressed\": %llu,\n"
+            " \"ratio_hist\": {\"rejected\": %llu, \"lt2x\": %llu, \"2_4x\": %llu, \"4_8x\": %llu,"
+            " \"8_16x\": %llu, \"ge16x\": %llu, \"zero\": %llu}}\n",
+            static_cast<int>(getpid()), final ? "true" : "false",
+            static_cast<ull>(obsElapsedSec()), static_cast<ull>(o.ticks), md, wt, rt,
+            (ull)rss_b, (ull)(peak_kb * 1024), (ull)managed_b,
+            (long long)(recl_pg * static_cast<int64_t>(kPageSize)),
+            (long long)(shad_pg * static_cast<int64_t>(kPageSize)), (long long)blob_b,
+            (long long)sav_b, (long long)proj_b, sgn(red), ab(red) / 10, ab(red) % 10,
+            (ull)avg_rss, (ull)avg_proj, sgn(avg_red), ab(avg_red) / 10, ab(avg_red) % 10,
+            (ull)(o.max_saving_kb * 1024), (ull)(minp * 1024),
+            sgn(peak_red), ab(peak_red) / 10, ab(peak_red) % 10,
+            (ull)o.snapshots.load(std::memory_order_relaxed),
+            (ull)o.rejected.load(std::memory_order_relaxed),
+            (ull)o.zero.load(std::memory_order_relaxed),
+            (ull)o.discards.load(std::memory_order_relaxed),
+            (ull)reclaims, (ull)rw, (ull)rr, rf / 10, rf % 10,
+            (ull)o.freed.load(std::memory_order_relaxed),
+            (ull)h[0], (ull)h[1], (ull)h[2], (ull)h[3], (ull)h[4], (ull)h[5], (ull)h[6]);
+        if (jl <= 0 || static_cast<size_t>(jl) >= sizeof(js)) return;
+        const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        writeAll(fd, js, static_cast<size_t>(jl));
+        close(fd);
+        if (rename(tmp, path) != 0) unlink(tmp);
+    }
+
     void runStatsInit() {
         const char* r = std::getenv("SMASH_REPORT");
         cfg_report_ = (r && *r && std::strcmp(r, "0") != 0) ? r : nullptr;
@@ -11400,6 +11852,7 @@ public:
     }
 
     const char* modeName() const {
+        if (observe_) return isLargeOnlyMode() ? "observe+large_only" : "observe";
         if (isCompressOnlyMode()) return "compress_only";
         return isLargeOnlyMode() ? "large_only" : "full";
     }
@@ -11647,7 +12100,11 @@ public:
         put("[smash report]   compressor CPU: %.2f s\n", ld(g.compressor_cpu_ns) / 1e9);
 
         // Why nothing was compressed, most specific cause first.
-        if (ncomp == 0) {
+        if (observe_) {
+            // Observe mode keeps no blob: the projection is in its own report.
+            put("[smash report]   note: SMASH_MODE=observe compresses nothing; what a run would save is in "
+                "the [smash observe] line and SMASH_OBSERVE_REPORT.\n");
+        } else if (ncomp == 0) {
             if (ps.managed == 0 && isLargeOnlyMode()) {
                 put("[smash report]   hint: nothing was compressed because smash managed no pages: with "
                     "SMASH_LARGE_ONLY=1 only allocations of %zu bytes or more "
@@ -11740,6 +12197,7 @@ public:
         // P3: write the profile file so future runs benefit from this
         // run's per-bucket ratio + cost observations.
         writeMetricsFile();   // last snapshot: threads joined, counters settled
+        if (observe_ && !obs_final_done_.exchange(true, std::memory_order_acq_rel)) observeReport(true);
         trace_msg("saving profile...");
         saveProfileFile();
         trace_msg("profile saved");
@@ -12339,6 +12797,9 @@ public:
         release_counters_[currentCpuShard(kReleaseShards)].walked
             .fetch_add(num_pages, std::memory_order_relaxed);
         bool reusable = true;
+        // Read once: the loop's stores could alias a member, so the compiler
+        // would load it again for every page.
+        const bool observing = obs_stage_ != nullptr;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
             // A page that is still ACTIVE owns no blob, and nothing about it
             // needs its lock: every way a compressor thread takes a page out
@@ -12358,6 +12819,7 @@ public:
                     deferred_pending_[i].exchange(false, std::memory_order_acq_rel))
                     deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
                 if (shadow_tick_ && shadow_tick_[i]) shadow_tick_[i] = 0;
+                if (observing) [[unlikely]] obsClear(i, 1);
                 if (rearm_exp_) {
                     if (rearm_exp_[i]) rearm_exp_[i] = 0;
                     if (rearm_wait_[i]) rearm_wait_[i] = 0;
@@ -12392,6 +12854,7 @@ public:
                 compressed_[i] = {};
             }
             if (shadow_tick_) shadow_tick_[i] = 0;
+            if (observing) [[unlikely]] obsClear(i, 1);
             if (rearm_exp_) { rearm_exp_[i] = 0; rearm_wait_[i] = 0; }
             if (group_unwatched_) group_unwatched_[i] = 0;
             // The page is going back to the allocator; whoever takes it next

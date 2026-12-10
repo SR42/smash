@@ -69,6 +69,29 @@ Linux's zswap also compresses memory, but only *reactively*: it compresses pages
 
 Under a tight cgroup memory limit the picture is mixed. smash's compressed data lives in the process and counts against the cgroup, so the kernel can swap it out, and reaching it then costs two faults. Earlier measurements had smash ahead on memcached and zswap ahead on SQLite and Redis inside a tight cap. Those numbers predate the current defaults and are being re-measured; see [docs/ZSWAP.md](docs/ZSWAP.md).
 
+## Will smash help me?
+
+Two ways to find out before running it for real:
+
+- **`smash-estimate <pid>`** (Linux, built with smash): attaches to a running process, with no preload and
+  no restart. It watches which anonymous pages stay idle for a window (default 10 s), compresses a
+  sample of them the way smash would, and prints the projected RSS reduction with a confidence
+  interval, per mapping, with notes on which memory smash manages. It never writes the target's
+  memory. Reading page contents needs ptrace access (root, or launch the program through it:
+  `smash-estimate -- ./your_server`).
+- **`SMASH_MODE=observe`**: run with smash preloaded as a dry run. Cold pages are found and
+  compressed as usual, but every result is thrown away: no page is dropped, protected against
+  reads, or changed. It reports the projected saving, a histogram of compression ratios and the
+  rate at which a real run would have faulted pages back, on stderr and, with
+  `SMASH_OBSERVE_REPORT=path`, as JSON. It still uses smash's allocator, so add
+  `SMASH_LARGE_ONLY=1` for the smallest change. Without root it cannot see reads, so memory that
+  is read often and never written counts as saved.
+
+On the SQLite benchmark here the first came out 2.9 points under the measured reduction and the
+second 2.8 points over it (49.0 % and 57.2 % projected, 51.9 % and 54.4 % measured against the
+respective baseline); upstream measured both over, by 6.6 and 10.8 points, on its host. See
+[agents/estimator.md](agents/estimator.md) for what each does and does not capture.
+
 ## Options worth knowing
 
 Everything below is optional; the defaults are what the results above use.
@@ -77,6 +100,7 @@ Everything below is optional; the defaults are what the results above use.
 |---|---|
 | `SMASH_PROFILE=latency\|balanced\|memory` (`--profile`) | One knob for the tuning variables. `memory` compresses sooner (2 s) and keeps less freed memory resident; `latency` waits 30 s and runs the compressor at idle priority. `balanced` is the default. |
 | `SMASH_COLD_TIMEOUT_SEC=N` | Seconds a page must sit untouched before it is compressed (default 10). Overrides the profile. |
+| `SMASH_MODE=observe` | Dry run: find and compress cold pages but throw the result away, and report the projected saving instead (`SMASH_OBSERVE_REPORT=path` for JSON, `SMASH_OBSERVE_INTERVAL=N` seconds between reports). See "Will smash help me?" above. |
 | `SMASH_LARGE_ONLY=1` (`--large-only`) | Only manage allocations over 16 KB and pass small ones to the system allocator. For runtimes with their own small-object allocator, such as Python 3.13+. |
 | `SMASH_MODE=compress_only` | Don't replace `malloc` at all; just compress cold heap pages, whichever allocator owns them. For programs linked against jemalloc or tcmalloc. |
 | `SMASH_TRACK_EXTERNAL=1` | Also compress anonymous memory the program maps itself with `mmap`. Opt-in. |

@@ -929,7 +929,8 @@ inline size_t getVmRegionSize() {
 }
 
 // ── Runtime mode detection ───────────────────────────────────────────────────
-// Set SMASH_MODE=compress_only to enable compress-only mode at runtime.
+// Set SMASH_MODE=compress_only to enable compress-only mode at runtime
+// (SMASH_MODE=observe is the dry run, isObserveMode() below).
 // In compress-only mode, malloc is forwarded to the system allocator and
 // pages are tracked for compression. This works with any allocator (jemalloc,
 // tcmalloc, etc.) but doesn't benefit from Smash's allocation optimizations.
@@ -954,6 +955,24 @@ inline SmashMode getSmashMode() {
         cached.store(v, std::memory_order_relaxed);
     }
     return static_cast<SmashMode>(v);
+}
+
+// SMASH_MODE=observe (from upstream #118): the allocator and the cold-page
+// detection run as in full (or SMASH_LARGE_ONLY=1) mode, but a page that
+// would be compressed is compressed into the worker's scratch buffer and the
+// blob thrown away. No page is made PROT_NONE, dropped or changed; the
+// compressor only adds up what a run would have saved and faulted back
+// (agents/estimator.md). getSmashMode() says Full: the allocator's side is
+// that of an ordinary run.
+inline bool isObserveMode() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) [[unlikely]] {
+        const char* env = getenv("SMASH_MODE");
+        v = (env && strcmp(env, "observe") == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 }
 
 [[gnu::always_inline, gnu::hot]]

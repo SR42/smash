@@ -670,6 +670,89 @@ if(TARGET smash-estimate)
   set_tests_properties(test_smash_estimate test_smash_estimate_referenced PROPERTIES TIMEOUT 60)
 endif()
 
+# Observe (dry-run) mode, SMASH_MODE=observe (from upstream #118): one
+# executable, in full and in large-only mode. Cold regions must be projected,
+# a region that is rewritten must not, rewriting a projected region must count
+# as refaults, nothing may be compressed for real (SIGUSR2 stats: compressed=0
+# shadow=0), RSS must keep every page and all data must read back. Reads the
+# JSON that SMASH_OBSERVE_REPORT rewrites every SMASH_OBSERVE_INTERVAL=1 s.
+add_executable(observe_mode_test observe_mode_test.cpp)
+target_link_libraries(observe_mode_test PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(observe_mode_test PROPERTIES CXX_STANDARD 20)
+function(add_observe_mode_test test_name large_only)
+  if(APPLE)
+    set(_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_preload "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(
+    NAME ${test_name}
+    COMMAND ${CMAKE_COMMAND} -E env
+      ${_preload}
+      "SMASH_MODE=observe"
+      "SMASH_LARGE_ONLY=${large_only}"
+      "SMASH_DEFER_PHASES_MS=0"
+      "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_STATS_SIGNAL=1"
+      "SMASH_OBSERVE_INTERVAL=1"
+      "SMASH_OBSERVE_REPORT=${CMAKE_CURRENT_BINARY_DIR}/${test_name}.json"
+      ${ARGN}
+      $<TARGET_FILE:observe_mode_test>
+  )
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endfunction()
+add_observe_mode_test(test_observe_full 0)
+add_observe_mode_test(test_observe_large_only 1)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # The same under PROT_READ write tracking (what a kernel without soft-dirty
+  # gets: a watched page stays watched and nothing is made PROT_NONE), and
+  # with no write tracker asked for, where a dry run has to watch all the
+  # same or every page looks cold for ever. At a cold timeout of 2 s, not 1:
+  # a run makes a watched page PROT_NONE in the tick it reaches the floor,
+  # and at a floor of one tick a new page is there before it is watched, so
+  # the step a dry run must leave out never came up.
+  add_observe_mode_test(test_observe_protread 0 "SMASH_SOFTDIRTY=0" "SMASH_COLD_TIMEOUT_SEC=2")
+  add_observe_mode_test(test_observe_no_tracker 0 "SMASH_WRITE_TRACK=none" "SMASH_COLD_TIMEOUT_SEC=2")
+  # Without /proc/self/mem a watched page is copied as it is; the fallback a
+  # run takes (make the page writable first) would end the watch.
+  add_observe_mode_test(test_observe_no_mem 0 "SMASH_SOFTDIRTY=0" "SMASH_TEST_NO_MEM_SNAPSHOT=1"
+                        "SMASH_COLD_TIMEOUT_SEC=2")
+
+  # A projected fault back backs the page off as a real one does.
+  add_executable(observe_backoff_test observe_backoff_test.cpp)
+  target_link_libraries(observe_backoff_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_observe_backoff COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_MODE=observe" "SMASH_LARGE_ONLY=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_OBSERVE_INTERVAL=1"
+    "SMASH_OBSERVE_REPORT=${CMAKE_CURRENT_BINARY_DIR}/test_observe_backoff.json"
+    $<TARGET_FILE:observe_backoff_test>)
+  set_tests_properties(test_observe_backoff PROPERTIES TIMEOUT 120)
+
+  # The shadow cap paces a dry run as it paces a run.
+  add_executable(observe_shadow_cap_test observe_shadow_cap_test.cpp)
+  target_link_libraries(observe_shadow_cap_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_observe_shadow_cap COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_MODE=observe" "SMASH_LARGE_ONLY=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFERRED_RECLAIM_DELAY=3"
+    "SMASH_OBSERVE_INTERVAL=1"
+    "SMASH_OBSERVE_REPORT=${CMAKE_CURRENT_BINARY_DIR}/test_observe_shadow_cap.json"
+    $<TARGET_FILE:observe_shadow_cap_test>)
+  set_tests_properties(test_observe_shadow_cap PROPERTIES TIMEOUT 200)
+endif()
+
+# The exit report under SMASH_MODE=observe names the mode and gives no reason
+# why nothing was compressed (from upstream #118).
+if(APPLE)
+  set(_ro_preload DYLD_INSERT_LIBRARIES)
+else()
+  set(_ro_preload LD_PRELOAD)
+endif()
+add_test(NAME test_report_observe
+  COMMAND ${CMAKE_COMMAND} -DPRELOAD_VAR=${_ro_preload} -DLIB=$<TARGET_FILE:smash>
+    -DPROG=$<TARGET_FILE:report_test> -DOUT=${CMAKE_CURRENT_BINARY_DIR}/test_report_observe.d
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
+set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
+
 # bin/smash launcher, both modes (from upstream #117): library discovery
 # relative to the script, preload, --report/--large-only/--profile, `smash
 # stats` refusal and --stats-signal delivery, and the macOS SIP warning.

@@ -16,7 +16,7 @@ All runtime behavior is controlled by `SMASH_*` environment variables, read once
 | `SMASH_COMPRESSOR_IDLE` | 1 | off | off |
 | `SMASH_EMPTY_RESIDENT_MB` | RAM/32 | RAM/32 | 64 |
 
-The reasoning behind each value is in [agents/config.md](../agents/config.md#smash_profile). A profile's cold timeout is a timeout like any other: it moves the floor and leaves the cost model as it is.
+The reasoning behind each value is in [agents/config.md](../agents/config.md), under `SMASH_PROFILE`. A profile's cold timeout is a timeout like any other: it moves the floor and leaves the cost model as it is.
 
 ## Modes
 
@@ -25,6 +25,9 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `SMASH_MODE=compress_only` | unset | Track and compress heap pages without replacing `malloc`, for programs with their own allocator (jemalloc, tcmalloc, …). Pages are found through `/proc/self/maps` (Linux) or `vm_region` (macOS). |
+| `SMASH_MODE=observe` | unset | Dry run: cold pages are found and compressed as usual, but every result is thrown away. No page is protected against reads, dropped or changed; smash reports what a real run would have saved and how often it would have faulted. Still uses smash's allocator (add `SMASH_LARGE_ONLY=1` for the smallest change). See [agents/estimator.md](../agents/estimator.md). |
+| `SMASH_OBSERVE_REPORT=path` | unset | With `SMASH_MODE=observe`: also write the projection as JSON to `path`, replaced at every report and at exit. A forked child writes `path.<pid>`. |
+| `SMASH_OBSERVE_INTERVAL=N` | 10 | With `SMASH_MODE=observe`: seconds between reports on stderr. `0` reports only at exit. |
 | `SMASH_LARGE_ONLY=1` | unset | Pass allocations of 16 KB or less to the system allocator; only larger ones go through smash. For runtimes with an optimized small-object allocator (Python 3.13+ uses mimalloc). |
 | `SMASH_LARGE_ONLY_THRESHOLD=N` | 16384 | The small/large cutoff in bytes when `SMASH_LARGE_ONLY=1`. |
 | `SMASH_TRACK_EXTERNAL=1` | unset | Also track anonymous, writable memory the program maps itself (`mmap` with `MAP_ANON \| PROT_WRITE`; `mach_vm_allocate`/`vm_allocate` on macOS), so the compressor sees it. File-backed and read-only mappings are never tracked. Opt-in because it has not been validated on Firefox-class workloads, where JS GC arenas and graphics surfaces bypass `malloc`. |

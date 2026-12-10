@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 325 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 333 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -71,6 +71,7 @@ Read the relevant file before working in that area; none of it is loaded automat
 | [agents/syscall-compat.md](agents/syscall-compat.md) | EFAULT retry, interposed functions, `_FORTIFY_SOURCE` aliases |
 | [agents/simulator.md](agents/simulator.md) | `smash_sim`: drive the large-block allocator (arenas, free map, decommit queue, run cache) at full rate with stubbed OS calls, per-site lock contention, invariant checks |
 | [agents/benchmarks.md](agents/benchmarks.md) | Benchmark procedures, paper experiments, `verify_paper_claims.py` |
+| [agents/estimator.md](agents/estimator.md) | `SMASH_MODE=observe` (the dry run: stages, trackers, what is not modelled) and `smash-estimate`; both against real runs |
 | [agents/external-tracking.md](agents/external-tracking.md), [agents/macos-arm64e.md](agents/macos-arm64e.md), [agents/releases.md](agents/releases.md), [agents/neuron-cc-investigation.md](agents/neuron-cc-investigation.md) | As named |
 
 ## Project Structure
@@ -144,6 +145,16 @@ From upstream #117; the counters behind it are this branch's.
 - **Both read the counters the stats line already keeps** (`pc_.cp_stored`, `cp_gate_fail`, the fault counts, and the handler times per kind, `ft_*`: the decompression histogram is the `kFaultCompressed` one, log2 buckets in µs), never a second count of the same event: upstream's `util/run_stats.h` times every fault again and counts every compression again. What was missing is in this branch's `run_stats.h` and `pc_`: bytes in and out of stored compressions, the compressor threads' CPU (each thread adds what it used since it last published, at the end of a phase), and an RSS sample per tick **taken only when a report or a metrics file was asked for**. The page counts come from the live bitmap (`snapshotPages`), the blob bytes from the stores; upstream walks every committed page. A fork child's numbers start at the fork (`runStatsResetForFork`, `test_report_fork`).
 - A program that closes stderr while it exits (every GNU coreutils program: `close_stdout`) prints no report with `SMASH_REPORT=1`; the handler runs after that. Give a path. In a run shorter than one tick the report says `tracking=unprobed`: the tracker is chosen at the first tick.
 - **`bin/smash.in` → `build/bin/smash`** (`configure_file`): `run`, `version`, `doctor`, `stats <pid>`. `install()` puts it in `${prefix}/bin` and libsmash in `${prefix}/lib`, component `smash` (packaging relies on these paths). `doctor` on this branch names the write tracker a process gets (a 2 s probe reporting to a file) where upstream's reports its userfaultfd mode.
+
+## Estimating savings: `SMASH_MODE=observe`, `smash-estimate`
+
+From upstream #118; details, what is and is not modelled, and the comparison with real runs in [agents/estimator.md](agents/estimator.md).
+
+- **`SMASH_MODE=observe`** is a dry run inside the compressor. `compressPage()` takes its deferred path up to the blob (claim by CAS, ROI gate, snapshot, codec, ratio gate, bucket statistics), then drops the blob and puts the page back in the state it had. A per-page stage (`obs_stage_`: shadow, then reclaimed once Phase 1 finds the page's hash unchanged after the reclaim delay) stands in for the blob; an access the tracker reports on a reclaimed page is a projected fault back. **Nothing is ever made PROT_NONE, dropped or written in observe mode**: every path that would (`armReadBatch`, `escalateBatch`, `escalateToDeepMonitoring`, `makeReadableForSnapshot`, the snapshot's make-writable fallback) returns first, and a new one must too. The run's counters (`cp_stored`, the bytes) do not move.
+- **This branch's additions**: a projected fault back backs the page off like a real one (`recompress_count_`; without it a page touched once a period was projected compressed and faulted back every period, where a run gives up after two: `test_observe_backoff`); the shadow cap counts the blobs of pages in the shadow stage, so a heap going cold at once is projected over the ticks a run takes (`test_observe_shadow_cap`); with no write tracker (`SMASH_WRITE_TRACK=none`, or a kernel that offers none) observe mode watches PROT_READ, since a run with no tracker learns of writes from the faults on what it compressed and a dry run compresses nothing (`test_observe_no_tracker`); under `idle`/`yt` a scan that reports the compressor's own read is not taken for the application's.
+- **Reads** are seen only where they leave a mark without a fault (the idle bitmap, `idle`/`yt`). Otherwise a page that is read and never written counts as reclaimed and its faults back are not projected: the saving is an upper bound there.
+- **`smash-estimate <pid>`** (`tools/smash-estimate/`, Linux, upstream's as it is) needs no preload: it samples a running process's idle anonymous pages and compresses the samples under the store's rules.
+- `bench/validate_estimator.py` compares both with a run on `bench_sqlite`.
 
 ## Syscall & Buffered I/O Compatibility
 
@@ -310,6 +321,7 @@ gh release create vX.Y.Z-alpha --target master --prerelease \
 Full list of constants and environment variables: [agents/config.md](agents/config.md). The ones that matter most:
 
 - `SMASH_PROFILE=latency|balanced|memory`: defaults for the cold timeout, the compressor's scheduling class and the empty-span budget; a variable that is set wins. `SMASH_REPORT=1|path`, `SMASH_METRICS_FILE=path`, `SMASH_METRICS_INTERVAL_SEC=N`: exit report and Prometheus metrics file (`%p` = pid). See "Operability" above.
+- `SMASH_MODE=observe`: dry run; cold pages are compressed and the blobs thrown away, nothing is reclaimed or changed, and the projected saving and fault rate are reported (`SMASH_OBSERVE_REPORT=path` for JSON, `SMASH_OBSERVE_INTERVAL=N` seconds, default 10). See "Estimating savings" above.
 - `SMASH_LARGE_ONLY=1`: production-supported mode; allocations ≤ 16 KiB pass through to system malloc.
 - `SMASH_DEFER_MADVISE=1` (default ON): load-bearing for correctness; do not disable in production.
 - `SMASH_VM_GIB=N` (default 16): compressible arena size. Costs address space, not memory; size it above the live set or large blocks silently fall back to uncompressed mappings.
