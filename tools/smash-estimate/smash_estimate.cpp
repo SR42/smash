@@ -1028,6 +1028,9 @@ int main(int argc, char** argv) {
         }
         const double se = pages * r.sd / std::sqrt(static_cast<double>(r.n)) * fpc;
         r.half = 1.96 * se;
+        // Stacks are reported per class (what compressing them would save)
+        // but smash never manages them, so they stay out of the projection.
+        if (c == kStack) continue;
         tot_saving += r.saving;
         tot_saving_nb += r.saving_nb;
         tot_layout += r.layout;

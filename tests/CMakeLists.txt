@@ -1206,8 +1206,13 @@ if(TARGET smash-estimate)
            COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> idle)
   add_test(NAME test_smash_estimate_idle_thp
            COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> idle thp)
+  # _stack: 48 MiB of idle, compressible thread stack must not count toward
+  # the projection (smash never manages stacks).
+  add_test(NAME test_smash_estimate_stack
+           COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> default stack)
   set_tests_properties(test_smash_estimate test_smash_estimate_referenced
-                       test_smash_estimate_idle test_smash_estimate_idle_thp PROPERTIES TIMEOUT 60)
+                       test_smash_estimate_idle test_smash_estimate_idle_thp
+                       test_smash_estimate_stack PROPERTIES TIMEOUT 60)
   set_tests_properties(test_smash_estimate_idle test_smash_estimate_idle_thp PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
