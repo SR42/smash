@@ -900,6 +900,16 @@ the fortified resolver's `dlopen(libc, RTLD_NOLOAD)`, 2.4 KiB.
 `test_early_alloc_old_dlsym{,_full}`: the library before hangs both; with the
 arena disabled the run aborts with alloc8's message.
 
+Upstream fixed the same two startups in #115 by keeping them away from
+`dlsym` instead: `VmRegion::init` maps its two page tables with `vm::rawMmap`
+(the only maps in the constructor that still went through the wrapper), and
+`resolve()` returns at once when the same thread is already in it and makes
+another thread wait for the resolution in flight. Both are here too since
+2026-12-10. With the arena neither changes what happens (the shim tests pass
+with and without them; resolution runs in a priority-50 constructor, before
+there is a second thread): they take the constructor off the wrapper's lazy
+resolve, and keep a later caller from reading the pointers half filled in.
+
 ## The lazy-resolve guard was process-wide (fixed 2026-10-29)
 
 Every wrapper `dlsym`s its real target on first use behind a guard against
