@@ -814,10 +814,21 @@ foreach(lo 0 1)
     ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0"
         "SMASH_WATCHDOG_P99_US=1" "SMASH_WATCHDOG_WINDOW=2")
+  # The budget has to be under what the storm causes, or the floor never
+  # rises. With 4 KiB pages that is about 340 faults/s here; with macOS's
+  # 16 KiB pages a quarter as many pages refault (upstream #122 lowered its
+  # budget from 200 to 50 for that: 182-196/s on its macOS CI). 50 only
+  # there: on 4 KiB pages this branch's controller needs a floor of 26 ticks
+  # and a minute to hold 50, and the test's 40 s rate window comes before.
+  if(APPLE)
+    set(_slo_budget 50)
+  else()
+    set(_slo_budget 200)
+  endif()
   smash_add_preload_test(test_slo_controller${_sfx} storm_test
     ARGS controller
     ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
-        "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=200"
+        "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=${_slo_budget}"
     TIMEOUT 300)
 endforeach()
 
