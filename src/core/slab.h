@@ -374,7 +374,7 @@ class alignas(64) Slab {
     // kResidentEmptyTicks ticks while another class grows.
     // SMASH_EMPTY_RESIDENT_MB=N overrides it (0 = decommit at once).
     static size_t residentEmptyMaxBytesInit() {
-        if (const char* e = std::getenv("SMASH_EMPTY_RESIDENT_MB"))
+        if (const char* e = envOrProfile("SMASH_EMPTY_RESIDENT_MB"))   // SMASH_PROFILE=memory: 64
             return static_cast<size_t>(std::atol(e)) << 20;
         long pages = sysconf(_SC_PHYS_PAGES);
         long psz = sysconf(_SC_PAGESIZE);
@@ -433,6 +433,9 @@ class alignas(64) Slab {
 public:
     static void advanceTick() { shared_.slab_tick.fetch_add(1, std::memory_order_relaxed); }
     static size_t residentEmptyBytes() { return shared_.resident_empty_bytes.load(std::memory_order_relaxed); }
+    // The cap those bytes are held under (SMASH_EMPTY_RESIDENT_MB, or the
+    // profile's, or RAM/32 clamped): for the stats line and test_profile.
+    static size_t residentEmptyCapBytes() { return residentEmptyMaxBytes(); }
 
     // Compressor tick: decommit the spans that have stayed empty for
     // kResidentEmptyTicks ticks. Cheap when nothing is resident.

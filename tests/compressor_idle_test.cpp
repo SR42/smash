@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <sched.h>
@@ -33,10 +34,14 @@ int main() {
     using numa_fn = int (*)(uint32_t, SmashNumaCompressorInfo*);
     auto numa_info = reinterpret_cast<numa_fn>(dlsym(RTLD_DEFAULT, "smash_numa_compressor_info"));
     if (!numa_info) { std::fprintf(stderr, "FAIL: smash_numa_compressor_info missing (libsmash not loaded)\n"); return 1; }
+    // Either the variable itself, or the profile that supplies it
+    // (test_profile_latency_idle).
     const char* on = std::getenv("SMASH_COMPRESSOR_IDLE");
+    const char* prof = std::getenv("SMASH_PROFILE");
     const char* mw = std::getenv("SMASH_MAX_WORKERS");
-    if (!on || on[0] != '1' || !mw || std::atoi(mw) != 4) {
-        std::fprintf(stderr, "FAIL: needs SMASH_COMPRESSOR_IDLE=1 and SMASH_MAX_WORKERS=4\n");
+    const bool asked = (on && on[0] == '1') || (!on && prof && std::strcmp(prof, "latency") == 0);
+    if (!asked || !mw || std::atoi(mw) != 4) {
+        std::fprintf(stderr, "FAIL: needs SMASH_COMPRESSOR_IDLE=1 (or SMASH_PROFILE=latency) and SMASH_MAX_WORKERS=4\n");
         return 1;
     }
     void* p = std::malloc(4u << 20);

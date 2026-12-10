@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 311 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 323 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -134,6 +134,16 @@ From upstream (#90, #93). Small `malloc`/`free`/`calloc`/`realloc` are served by
 - **Background threads** park on futexes (`util/park.h`: compressor helpers on `helper_go_`, decommit queues on their `wake` word, page locks), `__ulock_wait` on macOS. Upstream's `Waker` (a condition variable) for the same polling loops is superseded: a condition variable cannot serve the page locks, which park from the fault handler. A `Spinlock` waiter sleeps on the lock word after about 20 µs of spinning and `unlock()` wakes one sleeper; it used to spin and `sched_yield()` for as long as the hold lasted (`test_spinlock_park`).
 
 Measured upstream on x86-64 (Xeon 8175M) and Graviton3, glibc 2.35, against upstream's own base: faster than glibc on every microbenchmark (malloc+free pairs 0.78×/0.86×, 16 KiB–1 MiB churn 0.22×/0.09×), g++ -O2 at parity, Python churn 0.67×/0.64×.
+
+## Operability: profile, exit report, metrics, launcher
+
+From upstream #117; the counters behind it are this branch's.
+
+- **`SMASH_PROFILE=latency|balanced|memory`** (`kProfileSettings` in `config.h`): a reader of a variable a profile covers calls `envOrProfile()` instead of `getenv()`; a variable that is set always wins, and `balanced`, unset and an unknown name supply nothing. Three rows here: the cold timeout (30 / 10 / 2 s, applied in `coldTicksSetting()` when neither `SMASH_COLD_TIMEOUT_SEC` nor `SMASH_COLD_TICKS` is set), `SMASH_COMPRESSOR_IDLE` (latency) and `SMASH_EMPTY_RESIDENT_MB` (memory: 64). Upstream's fourth, `SMASH_PROMPT_TRIM_MB`, is a variable this branch does not have, and its rule that a profile's timeout keeps the ROI gate on is moot: no timeout switches the gate off here. Reasoning and measurements: [agents/config.md](agents/config.md).
+- **`SMASH_REPORT=1|path`**: `CompressorThread::writeReport()` from an atexit handler registered before the `stop()` handler (LIFO, so it runs once the threads are joined). **`SMASH_METRICS_FILE=path`**: `writeMetricsFile()` from the coordinator after a tick once `SMASH_METRICS_INTERVAL_SEC` has passed, and once more in `stop()`; temp file and `rename`, buffer from BootstrapAlloc, metric names as upstream's.
+- **Both read the counters the stats line already keeps** (`pc_.cp_stored`, `cp_gate_fail`, the fault counts, and the handler times per kind, `ft_*`: the decompression histogram is the `kFaultCompressed` one, log2 buckets in µs), never a second count of the same event: upstream's `util/run_stats.h` times every fault again and counts every compression again. What was missing is in this branch's `run_stats.h` and `pc_`: bytes in and out of stored compressions, the compressor threads' CPU (each thread adds what it used since it last published, at the end of a phase), and an RSS sample per tick **taken only when a report or a metrics file was asked for**. The page counts come from the live bitmap (`snapshotPages`), the blob bytes from the stores; upstream walks every committed page. A fork child's numbers start at the fork (`runStatsResetForFork`, `test_report_fork`).
+- A program that closes stderr while it exits (every GNU coreutils program: `close_stdout`) prints no report with `SMASH_REPORT=1`; the handler runs after that. Give a path. In a run shorter than one tick the report says `tracking=unprobed`: the tracker is chosen at the first tick.
+- **`bin/smash.in` → `build/bin/smash`** (`configure_file`): `run`, `version`, `doctor`, `stats <pid>`. `install()` puts it in `${prefix}/bin` and libsmash in `${prefix}/lib`, component `smash` (packaging relies on these paths). `doctor` on this branch names the write tracker a process gets (a 2 s probe reporting to a file) where upstream's reports its userfaultfd mode.
 
 ## Syscall & Buffered I/O Compatibility
 
@@ -299,6 +309,7 @@ gh release create vX.Y.Z-alpha --target master --prerelease \
 
 Full list of constants and environment variables: [agents/config.md](agents/config.md). The ones that matter most:
 
+- `SMASH_PROFILE=latency|balanced|memory`: defaults for the cold timeout, the compressor's scheduling class and the empty-span budget; a variable that is set wins. `SMASH_REPORT=1|path`, `SMASH_METRICS_FILE=path`, `SMASH_METRICS_INTERVAL_SEC=N`: exit report and Prometheus metrics file (`%p` = pid). See "Operability" above.
 - `SMASH_LARGE_ONLY=1`: production-supported mode; allocations ≤ 16 KiB pass through to system malloc.
 - `SMASH_DEFER_MADVISE=1` (default ON): load-bearing for correctness; do not disable in production.
 - `SMASH_VM_GIB=N` (default 16): compressible arena size. Costs address space, not memory; size it above the live set or large blocks silently fall back to uncompressed mappings.

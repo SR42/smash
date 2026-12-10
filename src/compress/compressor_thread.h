@@ -60,6 +60,7 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <sys/file.h>         // flock — cross-process profile-merge lock
 #include <sys/resource.h>     // getrusage (SMASH_PRESSURE_LOG)
 #include "../util/pressure_stats.h"
+#include "../util/run_stats.h"    // SMASH_REPORT / SMASH_METRICS_FILE
 #if defined(__linux__)
 #include <sys/uio.h>          // process_vm_readv
 #include <fcntl.h>
@@ -835,6 +836,10 @@ class CompressorThread {
         std::atomic<uint64_t> p2_at_floor{0}, p2_escalated{0}, p2_eligible{0},
                               p2_hint_skip{0}, p2_routed{0};
         std::atomic<uint64_t> cp_attempts{0}, cp_stored{0}, cp_gate_fail{0};
+        // Page bytes of the compressions that were stored, and the blob bytes
+        // they produced (0 for a page stored as the all-zero mark): what
+        // SMASH_REPORT and the metrics file print as the run's ratio.
+        std::atomic<uint64_t> cp_in_bytes{0}, cp_out_bytes{0};
         // Compressions declined by the ROI model before any codec ran, and
         // pages it would have declined that went to the codec as a probe.
         // cp_roi_zero: pages the bucket's statistics declined that went on
@@ -1881,6 +1886,8 @@ public:
         helpers_pending_.store(0, std::memory_order_relaxed);
         helpers_exit_.store(false, std::memory_order_release);
         current_phase_ = 0;
+        // The child's SMASH_REPORT and metrics describe the child only.
+        runStatsResetForFork();
 #if defined(__linux__)
         // Node group threads are gone too. Their memory and stores, holding
         // the blobs of compressed node pages, carry over, and start() creates
@@ -4839,6 +4846,8 @@ private:
             compressed_[page_idx].set(stored, comp_size, alloc_size, algo);
         }
         pc_.cp_stored.fetch_add(1, std::memory_order_relaxed);
+        pc_.cp_in_bytes.fetch_add(kPageSize, std::memory_order_relaxed);
+        pcAdd(pc_.cp_out_bytes, zero_page ? 0 : alloc_size);
         tick_compressed_.fetch_add(1, std::memory_order_relaxed);
         if (page_tier_) {
             page_tier_[page_idx] = is_fast_tier ? kTierFast : kTierDeep;
@@ -5463,6 +5472,7 @@ private:
             const uint64_t c0 = pstats::threadCpuNs();
             ~BusyTimer() { acc.fetch_add(pstats::threadCpuNs() - c0, std::memory_order_relaxed); }
         } busy{tick_busy_ns_};
+        rstats::CpuScope cpu_published;   // SMASH_REPORT's compressor CPU
         auto& w = worker(worker_id);
         auto& eligible = worker_pages_eligible_[worker_id];
         auto& compressed = worker_pages_compressed_[worker_id];
@@ -6033,6 +6043,7 @@ private:
     void executeNodePhase(NodeWorker& nw, int phase) {
         PhaseClocks clocks(pc_, phase);
         PressurePhaseTimer ptimer(true);
+        rstats::CpuScope cpu_published;
         NodeGroup& g = *nw.group;
         CompressWorker& worker = *nw.worker;
         const int node = static_cast<int>(g.node);
@@ -9759,7 +9770,7 @@ private:
     static void maybeIdleSched() {
 #ifdef __linux__
         static const bool idle = [] {
-            const char* e = std::getenv("SMASH_COMPRESSOR_IDLE");
+            const char* e = envOrProfile("SMASH_COMPRESSOR_IDLE");   // SMASH_PROFILE=latency sets it
             return e && e[0] == '1';
         }();
         if (idle) {
@@ -9826,6 +9837,7 @@ private:
                 self->pressure_.coord_cpu_ns += pstats::threadCpuNs() - pst_c0;
                 self->pressureSample();
             }
+            self->runStatsTick();
             {
                 const auto ms = static_cast<uint64_t>(std::chrono::duration_cast<
                     std::chrono::milliseconds>(std::chrono::steady_clock::now() - tick_t0).count());
@@ -10484,6 +10496,19 @@ public:
         if (stats_env && stats_env[0] == '1') {
             std::atexit([]() {
                 if (s_stats_instance_) sigusr1Handler(0);
+            });
+        }
+
+        // SMASH_REPORT: registered before the stop() handler below so that,
+        // atexit being LIFO, the report runs after the compressor threads
+        // are joined and their counters have settled. Registered once: a
+        // fork child inherits the registration and calls start() again.
+        runStatsInit();
+        s_report_instance_ = this;
+        if (cfg_report_ && !s_report_registered_) {
+            s_report_registered_ = true;
+            std::atexit([]() {
+                if (s_report_instance_) s_report_instance_->writeReport();
             });
         }
 
@@ -11253,6 +11278,412 @@ public:
         }
     }
 
+    // ── SMASH_REPORT / SMASH_METRICS_FILE (from upstream #117) ────────────
+    // SMASH_REPORT=1 (stderr) or =path: a summary at normal exit.
+    // SMASH_METRICS_FILE=path: Prometheus text exposition, rewritten
+    // atomically (temp + rename) every SMASH_METRICS_INTERVAL_SEC (default
+    // 10) by the coordinator thread, for node_exporter's textfile collector.
+    // In both paths "%p" expands to the pid. No network listener on purpose.
+    //
+    // Upstream keeps separate always-on counters for these (and times every
+    // fault a second time for them); here they read what the stats line
+    // already counts: pc_.cp_stored / cp_gate_fail, the fault counts and the
+    // handler times per kind (ft_*), the stores' blob bytes. New for them:
+    // the bytes in and out of stored compressions, the compressor threads'
+    // CPU time, and an RSS sample per tick taken only when one of the two is
+    // on (util/run_stats.h). The page counts come from the live bitmap, not
+    // from a walk of every committed page.
+    const char* cfg_report_ = nullptr;        // SMASH_REPORT
+    const char* cfg_metrics_path_ = nullptr;  // SMASH_METRICS_FILE
+    uint64_t cfg_metrics_interval_ns_ = 10ull * 1000000000ull;
+    uint64_t metrics_last_ns_ = 0;
+    char* metrics_buf_ = nullptr;             // BootstrapAlloc, kMetricsBufSize
+    static constexpr size_t kMetricsBufSize = 16384;
+    static inline CompressorThread* s_report_instance_ = nullptr;
+    static inline bool s_report_registered_ = false;
+
+    void runStatsInit() {
+        const char* r = std::getenv("SMASH_REPORT");
+        cfg_report_ = (r && *r && std::strcmp(r, "0") != 0) ? r : nullptr;
+        const char* m = std::getenv("SMASH_METRICS_FILE");
+        cfg_metrics_path_ = (m && *m) ? m : nullptr;
+        if (const char* iv = std::getenv("SMASH_METRICS_INTERVAL_SEC")) {
+            double sec = std::atof(iv);
+            if (!(sec >= 1)) sec = 1;
+            if (sec > 86400) sec = 86400;
+            cfg_metrics_interval_ns_ = static_cast<uint64_t>(sec * 1e9);
+        }
+        if (cfg_metrics_path_ && !metrics_buf_)
+            metrics_buf_ = static_cast<char*>(
+                BootstrapAlloc::instance().allocate(kMetricsBufSize, 64));
+        if (rstats::g.start_ns.load(std::memory_order_relaxed) == 0)
+            rstats::g.start_ns.store(rstats::monoNs(), std::memory_order_relaxed);
+        const char* prof = std::getenv("SMASH_PROFILE");
+        if (prof && std::strcmp(prof, "balanced") != 0 &&
+            getSmashProfile() == SmashProfile::Balanced) {
+            char b[160];
+            int n = smash::safe_snprintf(b, sizeof(b),
+                "[smash] SMASH_PROFILE=%.40s is not latency|balanced|memory; using balanced\n", prof);
+            if (n > 0) (void)!write(2, b, n < (int)sizeof(b) ? (size_t)n : sizeof(b) - 1);
+        }
+    }
+
+    // In a fork child: what the report and the metrics print starts again.
+    // Of the pipeline counters only the ones those two read; nothing but
+    // the stats line reads them otherwise.
+    void runStatsResetForFork() {
+        rstats::resetForFork();
+        auto z = [](std::atomic<uint64_t>& a) { a.store(0, std::memory_order_relaxed); };
+        z(pc_.cp_stored); z(pc_.cp_gate_fail); z(pc_.cp_roi_skip);
+        z(pc_.cp_in_bytes); z(pc_.cp_out_bytes);
+        z(pc_.f_monitor); z(pc_.f_shadow); z(pc_.f_compressed); z(pc_.f_active);
+        for (int k = 0; k < PipelineCounters::kFaultKinds; ++k) {
+            z(pc_.ft_count[k]); z(pc_.ft_ns[k]); z(pc_.ft_max_ns[k]);
+            for (auto& h : pc_.ft_hist[k]) z(h);
+        }
+        metrics_last_ns_ = 0;
+    }
+
+    bool runStatsOn() const { return cfg_report_ || cfg_metrics_path_; }
+
+    // Coordinator thread, once per tick.
+    void runStatsTick() {
+        rstats::publishThreadCpu();
+        if (!runStatsOn()) return;
+        rstats::sampleRss(residentKb());
+        if (cfg_metrics_path_ && metrics_buf_) {
+            const uint64_t now = rstats::monoNs();
+            if (metrics_last_ns_ == 0 || now - metrics_last_ns_ >= cfg_metrics_interval_ns_) {
+                metrics_last_ns_ = now;
+                writeMetricsFile();
+            }
+        }
+    }
+
+    struct PageSnapshot {
+        size_t managed = 0, compressed = 0, shadow = 0;
+        uint64_t stored_bytes = 0;  // blob bytes live in the stores
+    };
+    // Counted from the live bitmap (the pages that are not EMPTY), so the
+    // cost follows what is in use, not the arena's high-water mark; the blob
+    // bytes are the stores' own count, with no per-page read.
+    PageSnapshot snapshotPages() const {
+        PageSnapshot s;
+        if (!states_ || !vm_) return s;
+        forEachLivePageAll([&](size_t i) {
+            const PageState st = states_->get(i);
+            if (st == PageState::EMPTY) return;   // freed since the word was read
+            ++s.managed;
+            if (st == PageState::COMPRESSED) ++s.compressed;
+            else if (st == PageState::COMPRESSED_SHADOW) ++s.shadow;
+        });
+        size_t live = 0, held = 0, regions = 0, draining = 0;
+        blobUsage(&live, &held, &regions, &draining);
+        s.stored_bytes = live;
+        return s;
+    }
+
+    static uint64_t peakRssKb() {
+        struct rusage ru{};
+        if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#ifdef __APPLE__
+        uint64_t kb = static_cast<uint64_t>(ru.ru_maxrss) / 1024;  // bytes
+#else
+        uint64_t kb = static_cast<uint64_t>(ru.ru_maxrss);         // KiB
+#endif
+        // Linux updates hiwater_rss lazily, so ru_maxrss can trail both the
+        // tick samples and the current RSS; take the largest.
+        uint64_t best = rstats::g.rss_peak_kb.load(std::memory_order_relaxed);
+        if (kb > best) best = kb;
+        const uint64_t cur = residentKb();
+        return cur > best ? cur : best;
+    }
+
+    const char* modeName() const {
+        if (isCompressOnlyMode()) return "compress_only";
+        return isLargeOnlyMode() ? "large_only" : "full";
+    }
+    static double coldTimeoutSec() {
+        return static_cast<double>(ROIConfig::instance().cold_ticks_floor) *
+               kCompressIntervalMs / 1000.0;
+    }
+
+    // The faults that restored a page from its blob, as counted by the
+    // handler's timer (FaultTimer, kind kFaultCompressed: from entry, lock
+    // wait included, to return, prefetch included).
+    struct FaultTimes {
+        uint64_t hist[PipelineCounters::kFaultBuckets];
+        uint64_t count = 0, ns = 0;
+    };
+    FaultTimes decompressFaultTimes() const {
+        FaultTimes t;
+        for (int b = 0; b < PipelineCounters::kFaultBuckets; ++b) {
+            t.hist[b] = pc_.ft_hist[kFaultCompressed][b].load(std::memory_order_relaxed);
+            t.count += t.hist[b];
+        }
+        t.ns = pc_.ft_ns[kFaultCompressed].load(std::memory_order_relaxed);
+        return t;
+    }
+    // Faults handled without a decompression: a write to a watched page, to
+    // a shadow page, or one that found the page writable again.
+    uint64_t trackingFaults() const {
+        return pc_.f_monitor.load(std::memory_order_relaxed) +
+               pc_.f_shadow.load(std::memory_order_relaxed) +
+               pc_.f_active.load(std::memory_order_relaxed);
+    }
+
+    // Expand "%p" to the pid. Returns false if it does not fit.
+    static bool expandPidPath(const char* in, char* out, size_t cap) {
+        size_t o = 0;
+        for (const char* c = in; *c; ++c) {
+            if (c[0] == '%' && c[1] == 'p') {
+                int n = smash::safe_snprintf(out + o, cap - o, "%d", (int)getpid());
+                if (n < 0 || o + static_cast<size_t>(n) >= cap) return false;
+                o += static_cast<size_t>(n);
+                ++c;
+            } else {
+                if (o + 1 >= cap) return false;
+                out[o++] = *c;
+            }
+        }
+        out[o] = 0;
+        return true;
+    }
+
+    static void writeAll(int fd, const char* p, size_t n) {
+        while (n > 0) {
+            ssize_t w = write(fd, p, n);
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; return; }
+            p += w; n -= static_cast<size_t>(w);
+        }
+    }
+
+    // Prometheus text exposition format 0.0.4. All values are read with
+    // relaxed loads; a scrape may see counters from slightly different
+    // instants, which Prometheus tolerates. The metric names are upstream's.
+    size_t formatMetrics(char* buf, size_t cap) const {
+        size_t n = 0;
+        auto put = [&](const char* fmt, auto... args) {
+            if (n >= cap) return;
+            int k = smash::safe_snprintf(buf + n, cap - n, fmt, args...);
+            if (k > 0) n += static_cast<size_t>(k) < cap - n ? static_cast<size_t>(k) : cap - n;
+        };
+        auto metric = [&](const char* name, const char* type, const char* help) {
+            put("# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
+        };
+        auto& g = rstats::g;
+        auto ld = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+        const PageSnapshot ps = snapshotPages();
+        const uint64_t now = rstats::monoNs();
+        const uint64_t start = ld(g.start_ns);
+
+        metric("smash_info", "gauge", "smash build and effective configuration (value is always 1).");
+        put("smash_info{version=\"%s\",profile=\"%s\",mode=\"%s\",tracking=\"%s\",pid=\"%d\"} 1\n",
+            SMASH_VERSION_STRING, smashProfileName(getSmashProfile()), modeName(),
+            trackerName(), (int)getpid());
+        metric("smash_config_cold_timeout_seconds", "gauge", "Idle time before a page may be compressed.");
+        put("smash_config_cold_timeout_seconds %.3f\n", coldTimeoutSec());
+        metric("smash_config_roi_threshold", "gauge", "ROI cutoff (byte-seconds saved per us of codec CPU).");
+        put("smash_config_roi_threshold %u\n", (unsigned)ROIConfig::instance().roi_threshold);
+        metric("smash_config_large_only", "gauge", "1 if SMASH_LARGE_ONLY=1.");
+        put("smash_config_large_only %d\n", isLargeOnlyMode() ? 1 : 0);
+        metric("smash_uptime_seconds", "gauge", "Seconds since the compressor started.");
+        put("smash_uptime_seconds %.3f\n", start && now > start ? (now - start) / 1e9 : 0.0);
+
+        metric("smash_resident_bytes", "gauge", "Process resident set size at the last compressor tick.");
+        put("smash_resident_bytes %llu\n", (unsigned long long)(ld(g.rss_last_kb) * 1024));
+        metric("smash_resident_peak_bytes", "gauge", "Peak resident set size of the process.");
+        put("smash_resident_peak_bytes %llu\n", (unsigned long long)(peakRssKb() * 1024));
+        metric("smash_managed_bytes", "gauge", "Bytes of non-empty pages smash tracks.");
+        put("smash_managed_bytes %llu\n", (unsigned long long)(ps.managed * kPageSize));
+        metric("smash_compressed_pages", "gauge", "Pages currently compressed (memory released).");
+        put("smash_compressed_pages %zu\n", ps.compressed);
+        metric("smash_shadow_pages", "gauge", "Pages compressed but not yet released (deferred reclaim).");
+        put("smash_shadow_pages %zu\n", ps.shadow);
+        metric("smash_compressed_bytes", "gauge", "Uncompressed size of the currently compressed pages.");
+        put("smash_compressed_bytes %llu\n", (unsigned long long)(ps.compressed * kPageSize));
+        metric("smash_store_bytes", "gauge", "Bytes of compressed blobs held in the store.");
+        put("smash_store_bytes %llu\n", (unsigned long long)ps.stored_bytes);
+
+        metric("smash_compressions_total", "counter", "Pages compressed and kept.");
+        put("smash_compressions_total %llu\n", (unsigned long long)ld(pc_.cp_stored));
+        metric("smash_compress_input_bytes_total", "counter", "Page bytes compressed and kept.");
+        put("smash_compress_input_bytes_total %llu\n", (unsigned long long)ld(pc_.cp_in_bytes));
+        metric("smash_compress_output_bytes_total", "counter", "Blob bytes produced by kept compressions.");
+        put("smash_compress_output_bytes_total %llu\n", (unsigned long long)ld(pc_.cp_out_bytes));
+        metric("smash_compress_rejected_total", "counter", "Pages compressed but discarded by the ratio gate.");
+        put("smash_compress_rejected_total %llu\n", (unsigned long long)ld(pc_.cp_gate_fail));
+        metric("smash_tracking_faults_total", "counter", "Faults handled without decompression (tracking, first touch).");
+        put("smash_tracking_faults_total %llu\n", (unsigned long long)trackingFaults());
+        metric("smash_compressor_cpu_seconds_total", "counter", "CPU time of the compressor threads.");
+        put("smash_compressor_cpu_seconds_total %.6f\n", ld(g.compressor_cpu_ns) / 1e9);
+
+        // The handler's histogram is log2 in microseconds: bucket b ends
+        // below 2^(b+1) us, the last is open-ended.
+        static constexpr const char* kLe[] = {
+            "2e-06", "4e-06", "8e-06", "1.6e-05", "3.2e-05", "6.4e-05", "0.000128",
+            "0.000256", "0.000512", "0.001024", "0.002048", "0.004096", "0.008192",
+            "0.016384", "0.032768"};
+        static_assert(sizeof(kLe) / sizeof(kLe[0]) == PipelineCounters::kFaultBuckets - 1,
+                      "one bound per bucket but the open-ended one");
+        metric("smash_fault_service_seconds", "histogram",
+               "Time to service a fault on a compressed page (lock wait, decompress, restore, prefetch).");
+        const FaultTimes ft = decompressFaultTimes();
+        uint64_t acc = 0;
+        for (int b = 0; b < PipelineCounters::kFaultBuckets - 1; ++b) {
+            acc += ft.hist[b];
+            put("smash_fault_service_seconds_bucket{le=\"%s\"} %llu\n", kLe[b], (unsigned long long)acc);
+        }
+        put("smash_fault_service_seconds_bucket{le=\"+Inf\"} %llu\n", (unsigned long long)ft.count);
+        put("smash_fault_service_seconds_sum %.9f\n", ft.ns / 1e9);
+        put("smash_fault_service_seconds_count %llu\n", (unsigned long long)ft.count);
+        return n;
+    }
+
+    void writeMetricsFile() {
+        if (!cfg_metrics_path_ || !metrics_buf_) return;
+        char path[1024], tmp[1100];
+        if (!expandPidPath(cfg_metrics_path_, path, sizeof(path))) return;
+        if (smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp))
+            return;
+        const size_t len = formatMetrics(metrics_buf_, kMetricsBufSize);
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        writeAll(fd, metrics_buf_, len);
+        close(fd);
+        if (rename(tmp, path) != 0) unlink(tmp);
+    }
+
+    static void fmtBytes(char* out, size_t cap, uint64_t b) {
+        if (b >= (1ull << 30))
+            smash::safe_snprintf(out, cap, "%.2f GiB", b / 1073741824.0);
+        else if (b >= (1ull << 20))
+            smash::safe_snprintf(out, cap, "%.1f MiB", b / 1048576.0);
+        else
+            smash::safe_snprintf(out, cap, "%.1f KiB", b / 1024.0);
+    }
+
+    // Exit report. Runs from atexit on the exiting thread, after stop() has
+    // joined the compressor threads. No malloc: stack buffers + write(2).
+    void writeReport() {
+        if (!cfg_report_) return;
+        int fd = 2;
+        bool close_fd = false;
+        if (std::strcmp(cfg_report_, "1") != 0 && std::strcmp(cfg_report_, "stderr") != 0) {
+            char path[1024];
+            if (!expandPidPath(cfg_report_, path, sizeof(path))) return;
+            fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd < 0) return;
+            close_fd = true;
+        }
+        auto& g = rstats::g;
+        auto ld = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+        const PageSnapshot ps = snapshotPages();
+        const uint64_t now = rstats::monoNs(), start = ld(g.start_ns);
+        const double ran = start && now > start ? (now - start) / 1e9 : 0.0;
+        const double cold = coldTimeoutSec();
+        const uint64_t cur_kb = residentKb();
+        uint64_t peak_kb = peakRssKb();
+        if (cur_kb > peak_kb) peak_kb = cur_kb;   // read a moment apart
+        const uint64_t drop_kb = ld(g.rss_drop_kb), drop_peak_kb = ld(g.rss_drop_peak_kb);
+        const uint64_t ncomp = ld(pc_.cp_stored), in_b = ld(pc_.cp_in_bytes),
+                       out_b = ld(pc_.cp_out_bytes), rej = ld(pc_.cp_gate_fail),
+                       declined = ld(pc_.cp_roi_skip);
+        const FaultTimes ft = decompressFaultTimes();
+        const int pid = (int)getpid();
+
+        char out[4096];
+        size_t n = 0;
+        auto put = [&](const char* fmt, auto... args) {
+            if (n >= sizeof(out)) return;
+            int k = smash::safe_snprintf(out + n, sizeof(out) - n, fmt, args...);
+            if (k > 0) n += static_cast<size_t>(k) < sizeof(out) - n ? static_cast<size_t>(k) : sizeof(out) - n;
+        };
+        char a[32], b[32], c[32];
+        put("[smash report] pid=%d ran %.1f s  profile=%s mode=%s tracking=%s cold-timeout=%.0f s\n",
+            pid, ran, smashProfileName(getSmashProfile()), modeName(), trackerName(), cold);
+        fmtBytes(a, sizeof(a), peak_kb * 1024);
+        fmtBytes(c, sizeof(c), cur_kb * 1024);
+        put("[smash report]   RSS: peak %s, at exit %s\n", a, c);
+        if (drop_kb && drop_peak_kb) {
+            fmtBytes(a, sizeof(a), drop_peak_kb * 1024);
+            fmtBytes(b, sizeof(b), drop_kb * 1024);
+            put("[smash report]   deepest drop: %s -> %s (%.0f%% below the peak up to then; sampled once a second)\n",
+                a, b, 100.0 * (1.0 - static_cast<double>(drop_kb) / static_cast<double>(drop_peak_kb)));
+        }
+        fmtBytes(a, sizeof(a), ps.managed * kPageSize);
+        put("[smash report]   managed by smash: %s (%zu pages)\n", a, ps.managed);
+        fmtBytes(a, sizeof(a), ps.compressed * kPageSize);
+        fmtBytes(b, sizeof(b), ps.stored_bytes);
+        put("[smash report]   compressed now: %zu pages (%s) released, %zu awaiting release; blobs %s",
+            ps.compressed, a, ps.shadow, b);
+        if (ps.stored_bytes > 0)
+            put(" (%.1fx)", static_cast<double>((ps.compressed + ps.shadow) * kPageSize) /
+                                static_cast<double>(ps.stored_bytes));
+        put("\n");
+        fmtBytes(a, sizeof(a), in_b);
+        fmtBytes(b, sizeof(b), out_b);
+        put("[smash report]   compressed over the run: %llu pages, %s -> %s",
+            (unsigned long long)ncomp, a, b);
+        if (out_b) put(" (%.1fx)", static_cast<double>(in_b) / out_b);
+        put("; %llu pages compressed too poorly to keep\n", (unsigned long long)rej);
+        if (ft.count) {
+            const uint32_t p50 = rstats::log2QuantileUs(ft.hist, PipelineCounters::kFaultBuckets, 0.50),
+                           p99 = rstats::log2QuantileUs(ft.hist, PipelineCounters::kFaultBuckets, 0.99);
+            const unsigned top = 1u << (PipelineCounters::kFaultBuckets - 1);   // us
+            char p50s[24], p99s[24];
+            if (p50 == UINT32_MAX) smash::safe_snprintf(p50s, sizeof(p50s), "> %u us", top);
+            else smash::safe_snprintf(p50s, sizeof(p50s), "<= %u us", p50);
+            if (p99 == UINT32_MAX) smash::safe_snprintf(p99s, sizeof(p99s), "> %u us", top);
+            else smash::safe_snprintf(p99s, sizeof(p99s), "<= %u us", p99);
+            put("[smash report]   decompression faults: %llu, service time p50 %s, p99 %s, mean %.1f us\n",
+                (unsigned long long)ft.count, p50s, p99s,
+                ft.ns / 1000.0 / static_cast<double>(ft.count));
+        } else {
+            put("[smash report]   decompression faults: 0\n");
+        }
+        put("[smash report]   tracking faults (no decompression): %llu\n",
+            (unsigned long long)trackingFaults());
+        put("[smash report]   compressor CPU: %.2f s\n", ld(g.compressor_cpu_ns) / 1e9);
+
+        // Why nothing was compressed, most specific cause first.
+        if (ncomp == 0) {
+            if (ps.managed == 0 && isLargeOnlyMode()) {
+                put("[smash report]   hint: nothing was compressed because smash managed no pages: with "
+                    "SMASH_LARGE_ONLY=1 only allocations of %zu bytes or more "
+                    "(SMASH_LARGE_ALLOC_VM_THRESHOLD) go through smash, and this program made none that "
+                    "stayed live. Run without SMASH_LARGE_ONLY to manage small objects too.\n",
+                    largeAllocVmThreshold());
+            } else if (cfg_defer_phases_ms_ > 0 && ran * 1000.0 < cfg_defer_phases_ms_ + cold * 1000.0) {
+                put("[smash report]   hint: nothing was compressed because SMASH_DEFER_PHASES_MS=%d holds "
+                    "compression off at startup and the process ran only %.1f s.\n",
+                    cfg_defer_phases_ms_, ran);
+            } else if (ran < cold + 2.0) {
+                put("[smash report]   hint: nothing was compressed because the process ran %.1f s and smash "
+                    "compresses a page only after it has been idle for %.0f s (SMASH_COLD_TIMEOUT_SEC). That "
+                    "is intended for long-running services; for a quick test set SMASH_COLD_TIMEOUT_SEC=1 or "
+                    "keep the program running past the timeout.\n", ran, cold);
+            } else if (rej > 0) {
+                put("[smash report]   hint: nothing was kept compressed: %llu idle pages were tried but did "
+                    "not shrink below %.0f%% of their size (incompressible data).\n",
+                    (unsigned long long)rej, ROIConfig::instance().min_compress_ratio * 100.0);
+            } else if (declined > 0) {
+                put("[smash report]   hint: nothing was compressed because the cost model declined %llu idle "
+                    "pages: what their size class had compressed to before did not pay for the time they "
+                    "had been idle (SMASH_ROI_THRESHOLD; 0 switches the model off).\n",
+                    (unsigned long long)declined);
+            } else if (ps.managed * kPageSize < (size_t{1} << 20)) {
+                put("[smash report]   hint: nothing was compressed; smash manages under 1 MiB in this "
+                    "process, so there was little to compress.\n");
+            } else {
+                put("[smash report]   hint: nothing was compressed because no page stayed idle for %.0f s "
+                    "(the working set stayed hot; SMASH_PROFILE=memory compresses sooner).\n", cold);
+            }
+        }
+        writeAll(fd, out, n);
+        if (close_fd) close(fd);
+    }
+
     void stop() {
         pressureDump();
         // Shutdown tracing for debugging (SMASH_SHUTDOWN_TRACE=1)
@@ -11308,6 +11739,7 @@ public:
         // spill file was unlinked at creation).
         // P3: write the profile file so future runs benefit from this
         // run's per-bucket ratio + cost observations.
+        writeMetricsFile();   // last snapshot: threads joined, counters settled
         trace_msg("saving profile...");
         saveProfileFile();
         trace_msg("profile saved");

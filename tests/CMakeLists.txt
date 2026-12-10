@@ -599,6 +599,79 @@ add_test(
     -P ${CMAKE_CURRENT_SOURCE_DIR}/calibration_file_test.cmake
 )
 set_tests_properties(test_calibration_file PROPERTIES TIMEOUT 60)
+
+# SMASH_PROFILE resolution (from upstream #117): one binary, run per
+# environment; argv carries the expected cold floor (ticks), the ROI
+# threshold, SMASH_COMPRESSOR_IDLE and SMASH_EMPTY_RESIDENT_MB ("-" = not
+# set). balanced must equal unset, and a variable that is set beats the
+# profile. Upstream's rows also carry SMASH_PROMPT_TRIM_MB and whether the
+# timeout counts as an override that bypasses the ROI gate; this branch has
+# neither.
+add_executable(test_profile test_profile.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(test_profile PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_profile PRIVATE alloc8::headers lz4_static libzstd_static)
+function(add_profile_test name env)
+  add_test(NAME ${name} COMMAND test_profile ${ARGN})
+  set_tests_properties(${name} PROPERTIES ENVIRONMENT "SMASH_CALIBRATE=never;${env}")
+endfunction()
+add_profile_test(test_profile_unset "SMASH_PROFILE_UNUSED=1" 10 1024 - -)
+add_profile_test(test_profile_balanced "SMASH_PROFILE=balanced" 10 1024 - -)
+add_profile_test(test_profile_latency "SMASH_PROFILE=latency" 30 1024 1 -)
+add_profile_test(test_profile_memory "SMASH_PROFILE=memory" 2 1024 - 64)
+add_profile_test(test_profile_explicit_wins
+  "SMASH_PROFILE=memory;SMASH_COLD_TIMEOUT_SEC=5;SMASH_ROI_THRESHOLD=777;SMASH_EMPTY_RESIDENT_MB=0"
+  5 777 - 0)
+add_profile_test(test_profile_cold_ticks_wins "SMASH_PROFILE=latency;SMASH_COLD_TICKS=3" 3 1024 1 -)
+
+# SMASH_REPORT + SMASH_METRICS_FILE end to end, both modes (from upstream
+# #117): report_test compresses, faults back and exits; check_report.sh
+# asserts on the report (compressions, faults, latency quantiles) and on the
+# Prometheus file (well-formed, histogram consistent, written atomically).
+add_executable(report_test report_test.cpp)
+set_target_properties(report_test PROPERTIES CXX_STANDARD 20)
+foreach(lo 0 1)
+  set(_name test_report)
+  if(lo)
+    set(_name test_report_large_only)
+  endif()
+  add_test(NAME ${_name}
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_report.sh
+      $<TARGET_FILE:smash> $<TARGET_FILE:report_test> ${lo}
+      ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 90)
+endforeach()
+
+# A fork child's report starts at the fork, and stop() writes the metrics
+# file a last time (this branch): the parent's compressions, faults and
+# uptime are not the child's; with an hour between writes, compressions in
+# the parent's file are the last write's.
+if(NOT APPLE)
+  add_executable(report_fork_test report_fork_test.cpp)
+  target_link_libraries(report_fork_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_report_fork
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_report_fork.sh
+      $<TARGET_FILE:smash> $<TARGET_FILE:report_fork_test>
+      ${CMAKE_CURRENT_BINARY_DIR}/test_report_fork.d)
+  set_tests_properties(test_report_fork PROPERTIES TIMEOUT 90)
+endif()
+
+# bin/smash launcher, both modes (from upstream #117): library discovery
+# relative to the script, preload, --report/--large-only/--profile, `smash
+# stats` refusal and --stats-signal delivery, and the macOS SIP warning.
+add_executable(launcher_test launcher_test.cpp)
+set_target_properties(launcher_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(launcher_test PRIVATE ${CMAKE_DL_LIBS})
+foreach(lo 0 1)
+  set(_name test_launcher)
+  if(lo)
+    set(_name test_launcher_large_only)
+  endif()
+  add_test(NAME ${_name}
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_launcher.sh
+      ${CMAKE_BINARY_DIR}/bin/smash $<TARGET_FILE:launcher_test> ${lo}
+      ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 60)
+endforeach()
 # SMASH_DEBUG periodic stats from the coordinator thread (small stack).
 add_executable(debug_stats_payload debug_stats_payload.cpp)
 if(APPLE)
@@ -1085,6 +1158,12 @@ if(NOT APPLE)
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COMPRESSOR_IDLE=1"
     "SMASH_MAX_WORKERS=4" $<TARGET_FILE:compressor_idle_test>)
   set_tests_properties(test_compressor_idle PROPERTIES TIMEOUT 60)
+  # The same check with the variable left unset and the latency profile
+  # supplying it: the reader has to ask the profile (envOrProfile).
+  add_test(NAME test_profile_latency_idle COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_PROFILE=latency"
+    "SMASH_MAX_WORKERS=4" $<TARGET_FILE:compressor_idle_test>)
+  set_tests_properties(test_profile_latency_idle PROPERTIES TIMEOUT 60)
 
   # The VMA budget charges a run of compressed pages once (upstream #100):
   # a contiguous 64 MiB block under the PROT_READ tracker and a budget of

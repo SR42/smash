@@ -393,6 +393,86 @@ inline constexpr double kMinCompressRatio = 0.75;
 // with no warning. Larger settings are clamped to this, with a warning.
 inline constexpr int kMaxColdTicks = 254;
 
+// Release version; CMake passes the project version for libsmash builds.
+#ifndef SMASH_VERSION_STRING
+#define SMASH_VERSION_STRING "0.1.0"
+#endif
+
+// ── SMASH_PROFILE: one knob over the expert knobs (from upstream #117) ──────
+// SMASH_PROFILE=latency|balanced|memory supplies defaults for a few expert
+// variables. A variable that is set in the environment always wins over the
+// profile; `balanced` (and unset, and an unknown name, which start() warns
+// about) supplies nothing, so it is exactly the built-in defaults. A reader
+// of a variable a profile covers calls envOrProfile() instead of getenv(); it
+// never allocates. The values and the reasoning behind them are in
+// agents/env-vars.md.
+enum class SmashProfile : int { Balanced = 0, Latency = 1, Memory = 2 };
+
+inline SmashProfile parseSmashProfile(const char* v) {
+    if (!v) return SmashProfile::Balanced;
+    if (strcmp(v, "latency") == 0) return SmashProfile::Latency;
+    if (strcmp(v, "memory") == 0) return SmashProfile::Memory;
+    return SmashProfile::Balanced;
+}
+
+inline SmashProfile getSmashProfile() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) [[unlikely]] {
+        v = static_cast<int>(parseSmashProfile(getenv("SMASH_PROFILE")));
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return static_cast<SmashProfile>(v);
+}
+
+inline const char* smashProfileName(SmashProfile p) {
+    switch (p) {
+    case SmashProfile::Latency: return "latency";
+    case SmashProfile::Memory: return "memory";
+    default: return "balanced";
+    }
+}
+
+// One row per variable a profile covers; nullptr = the built-in default.
+// Upstream's table has a fourth row, SMASH_PROMPT_TRIM_MB (memory: 8), a
+// variable this branch does not have.
+struct ProfileSetting {
+    const char* name;
+    const char* latency;
+    const char* memory;
+};
+inline constexpr ProfileSetting kProfileSettings[] = {
+    // Idle seconds before a page may be compressed (built-in: 10).
+    {"SMASH_COLD_TIMEOUT_SEC", "30", "2"},
+    // Resident empty-span budget, MB (built-in: RAM/32 clamped to 64..1024).
+    {"SMASH_EMPTY_RESIDENT_MB", nullptr, "64"},
+    // Compressor threads at SCHED_IDLE (Linux; built-in: normal priority).
+    {"SMASH_COMPRESSOR_IDLE", "1", nullptr},
+};
+
+// The profile's value for `name`, or nullptr if the profile leaves it alone.
+inline const char* profileDefault(SmashProfile p, const char* name) {
+    if (p == SmashProfile::Balanced) return nullptr;
+    for (const auto& s : kProfileSettings) {
+        if (strcmp(s.name, name) != 0) continue;
+        return p == SmashProfile::Latency ? s.latency : s.memory;
+    }
+    return nullptr;
+}
+
+// getenv(name) if set, else the active profile's value (or nullptr).
+inline const char* envOrProfile(const char* name) {
+    if (const char* v = getenv(name)) return v;
+    return profileDefault(getSmashProfile(), name);
+}
+
+// The profile's cold timeout in seconds, when neither SMASH_COLD_TIMEOUT_SEC
+// nor the lower-level SMASH_COLD_TICKS is set (either one beats the profile).
+inline const char* profileColdTimeout() {
+    if (getenv("SMASH_COLD_TIMEOUT_SEC") || getenv("SMASH_COLD_TICKS")) return nullptr;
+    return profileDefault(getSmashProfile(), "SMASH_COLD_TIMEOUT_SEC");
+}
+
 struct ColdTicksSetting {
     int ticks = kColdTicksDefault;
     bool overridden = false;   // set from the environment
@@ -435,13 +515,19 @@ inline ColdTicksSetting parseColdTicks(const char* sec_env, const char* ticks_en
 }
 
 // Runtime cold timeout: SMASH_COLD_TIMEOUT_SEC (or SMASH_COLD_TICKS)
-// overrides kColdTicksDefault. This is the primary time-space tradeoff dial.
+// overrides kColdTicksDefault, and so does SMASH_PROFILE when neither is set. This is the primary time-space tradeoff dial.
 // Lower values compress sooner (more space savings, more decompression faults
 // on re-access). Higher values are conservative (less savings, fewer faults).
 // Read once; a warning about the setting goes to stderr the first time.
 inline const ColdTicksSetting& coldTicksSetting() {
     static const ColdTicksSetting setting = [] {
         ColdTicksSetting r = parseColdTicks(getenv("SMASH_COLD_TIMEOUT_SEC"), getenv("SMASH_COLD_TICKS"));
+        // A profile moves the floor the way the built-in default does:
+        // nothing was set in the environment.
+        if (const char* prof = profileColdTimeout()) {
+            r = parseColdTicks(prof, nullptr);
+            r.overridden = false;
+        }
         if (r.warning[0]) {
             char line[320];
             const int n = std::snprintf(line, sizeof line, "[smash WARN] %s\n", r.warning);
