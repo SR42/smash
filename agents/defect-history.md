@@ -910,6 +910,18 @@ with and without them; resolution runs in a priority-50 constructor, before
 there is a second thread): they take the constructor off the wrapper's lazy
 resolve, and keep a later caller from reading the pointers half filled in.
 
+## The bucket-stats dump overflowed the coordinator's stack (fixed 2026-12-10, upstream #113)
+
+`dumpBucketStats` built its summary on the stack, one 32-byte entry per
+bucket of every arena: about 240 KB. From SIGUSR2 on an application thread
+that fits. The periodic line of `SMASH_DEBUG=1` runs on the coordinator,
+whose stack is 128 KiB of its own, so with `SMASH_BUCKET_STATS=1` the first
+line killed the process (SIGSEGV here, SIGBUS on macOS where upstream found
+it; on this branch with 36 size classes as with 52). Upstream's fix, taken
+as it is: the table is static, the function is out of line and cold (inlined
+into the handler, its frame was the handler's), and a try-lock drops a dump
+that arrives while another is using the table. `test_debug_stats`.
+
 ## The lazy-resolve guard was process-wide (fixed 2026-10-29)
 
 Every wrapper `dlsym`s its real target on first use behind a guard against
