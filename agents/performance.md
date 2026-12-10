@@ -1168,3 +1168,70 @@ Compare the runs themselves, twelve or more per build, never the medians.
 What picks the speed was not established (the four threads share one call
 site and so one slab per class either way; thread and memory placement on
 the four NUMA nodes of the dev box is the first thing to look at).
+The page lock in the release path is what picks it: see the next section.
+
+## A free does not lock pages that are still ACTIVE (2026-12-10, upstream #102)
+
+`releaseCompressedPages` took every page's lock, cleared about fifteen
+per-page entries and unlocked, for each page of every span or block given
+back. A page that is still ACTIVE owns no blob and is now claimed with a CAS
+ACTIVE -> EMPTY and no lock; its entries are cleared only where they are set.
+What that requires of the compressor and of the restore paths is in
+[conventions.md](conventions.md). `SMASH_LOCKED_RELEASE=1` is the old walk.
+
+`bench_alloc_speed --threads 4 --bench threadtest`, 14 runs each, interleaved,
+M ops/s, sorted:
+
+| Library | runs |
+|---|---|
+| commit before | 63 64 64 64 64 65 77 79 84 86 86 87 87 88 |
+| this change | 96 98 98 99 99 99 99 100 100 100 100 100 100 100 |
+| this change, `SMASH_LOCKED_RELEASE=1` | 64 65 65 65 78 80 85 87 87 88 88 88 88 89 |
+| upstream #101 (f9bc562) | 57 58 60 61 65 74 74 75 75 75 84 84 85 85 |
+| upstream #102 (b365593) | 83 84 85 86 87 87 87 87 87 87 88 88 88 88 |
+
+So the two speeds of the section above were the locked release: one library
+has them with the switch and not without. Upstream explains them by where
+ASLR puts things; that was not looked into here. The rest, medians, commit
+before -> this change:
+
+| Benchmark | |
+|---|---|
+| 2 MiB malloc+free | 11.3 -> 9.1 us (11.9 / 12.0 -> 9.5 / 9.6 in a second round, each source in two layouts) |
+| larson, 4 threads, 12 runs | 107-132 -> 122-136 M ops/s |
+| malloc(64)+free | 7.17 -> 7.25 ns, and 7.17 -> 7.18 with every function aligned to 64 bytes |
+| mixed small sizes | 34.1 -> 33.1 ns |
+| 320 KiB churn | 37.9 -> 37.4 ns |
+| cold restore, write-hot, bench_sqlite | unchanged (7.88 -> 7.87 us/page, 55.5 -> 55.0 M ops/s, 69.7 -> 69.7 % RSS reduction) |
+
+### 64 KiB churn has two speeds too, by code placement
+
+The same comparison read 35.0 -> 37.5 ns for `malloc(64 KiB)` + `free`, in
+three rounds of 11 runs. That path (the `LargeBlockCache`) never reaches the
+release, and the functions on it are instruction for instruction the same in
+both libraries, except `PageMap::set`, where the compiler inlined a cold
+allocation it had left out of line (the unit grew). Inert padding in the text
+section moves the result both ways:
+
+| Library | ns |
+|---|---|
+| commit before | 35.6 |
+| commit before, 800 / 848 bytes of padding ahead of the entries | 37.1 / 37.3 |
+| this change | 38.8 |
+| this change, 1 byte / 3248 bytes of padding | 34.6 / 35.6 |
+| commit before / this change, `-falign-functions=64` | 33.5 / 36.4 |
+
+So it is about 35 or about 37.5 ns per build, and which one is not decided by
+the source. **What decides it was not established.** It is not the alignment of
+any function on the path (the table of their addresses in ten builds separates
+nothing, and the two 64-aligned builds differ), not the two fields the change
+added (padding the old library by the same 8 bytes: 34.5; moving them into
+existing padding: 37.6), and not misses: `perf stat` shows the same branch and
+L1 misses and 3.89 against 3.59 instructions per cycle. The samples of the
+slow build pile up in `LargeAlloc::allocate` at the unlocked load of the
+bucket's count, which the previous `free` stored a few hundred instructions
+earlier, so a predictor keyed on instruction addresses is the first suspect.
+Until that is known, **a 64 KiB churn difference under 10 % between two builds
+means nothing without a padded build of each**: add a `used`, `noinline`
+function of `.fill N,1,0x90` after the includes of `smash_heap.cpp` and
+measure two or three values of N.

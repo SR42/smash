@@ -152,6 +152,14 @@ public:
         return ok;
     }
 
+    // transition() for a change that set() would report to the pressure log
+    // (into COMPRESSING, into EMPTY).
+    bool transitionLogged(size_t page_idx, PageState expected, PageState desired) {
+        if (!transition(page_idx, expected, desired)) return false;
+        if (pstats::g_stamp) [[unlikely]] pstatsHook(page_idx, desired);
+        return true;
+    }
+
     size_t numPages() const { return num_pages_; }
 
 private:

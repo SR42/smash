@@ -1098,6 +1098,21 @@ if(NOT APPLE)
     $<TARGET_FILE:migrate_hint_test> probe)
   set_tests_properties(test_migrate_hint test_migrate_hint_probe PROPERTIES TIMEOUT 180)
 
+  # A free does not take the page locks of pages that are still ACTIVE, and
+  # the compressor does not compress a page freed under it (upstream #102).
+  if(NOT APPLE)
+    add_executable(release_lockfree_test release_lockfree_test.cpp)
+    target_link_libraries(release_lockfree_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME test_release_lockfree COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=100"
+      $<TARGET_FILE:release_lockfree_test> held)
+    add_test(NAME test_release_lockfree_claim COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_READ_CHECK=0" "SMASH_TEST_CLAIM_DELAY_US=200000"
+      $<TARGET_FILE:release_lockfree_test> claim)
+    set_tests_properties(test_release_lockfree test_release_lockfree_claim PROPERTIES TIMEOUT 120)
+  endif()
+
   # The placement policies of SMASH_AGE_ORDER (upstream #100). `off` is the
   # same run without a policy: the control that shows the freed slots are
   # otherwise handed out again.

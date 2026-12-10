@@ -682,8 +682,9 @@ class CompressorThread {
             if (!has(held, q - base)) continue;
             // Only a page whose stretch was made writable changes state.
             if (has(done, q - base) && states_->get(q) == PageState::ACTIVE_MONITORING) {
-                states_->set(q, PageState::ACTIVE);
+                // ACTIVE last: see releaseCompressedPages.
                 group_unwatched_[q] = 1;
+                states_->set(q, PageState::ACTIVE);
                 ++restored;
             }
             locks_->unlock(q);
@@ -2033,6 +2034,12 @@ private:
     // tick's count, the most any tick compressed, and the eligible pages the
     // budget turned away (they stay cold and are offered next tick).
     uint64_t cfg_tick_page_budget_ = 0;
+    // SMASH_LOCKED_RELEASE=1: releaseCompressedPages takes every page's lock,
+    // as it did (for measuring, and should the lock-free path be suspected).
+    bool lockfree_release_ = true;
+    // SMASH_TEST_CLAIM_DELAY_US=N (tests): compressPage sleeps N microseconds
+    // holding the lock of a page it has found ACTIVE and not yet claimed.
+    unsigned test_claim_delay_us_ = 0;
     std::atomic<uint64_t> tick_reserved_{0};     // budget slots taken this tick
     std::atomic<uint64_t> tick_compressed_{0};   // pages stored this tick
     std::atomic<uint64_t> tick_compressed_max_{0};
@@ -4056,6 +4063,9 @@ private:
             locks_->unlock(page_idx);
             return false;
         }
+        // SMASH_TEST_CLAIM_DELAY_US (tests): hold the lock on a page that is
+        // still ACTIVE, which is when a release may take it (below).
+        if (test_claim_delay_us_) [[unlikely]] usleep(test_claim_delay_us_);
         // SMASH_TICK_PAGE_BUDGET: a slot is reserved before the work (a
         // check-then-compress let concurrent workers overshoot by one each);
         // past the budget the page stays as it is, cold streak intact, and is
@@ -4067,8 +4077,16 @@ private:
             return false;
         }
 
-        // Mark as compressing
-        states_->set(page_idx, PageState::COMPRESSING);
+        // Claim the page. A CAS, not the store it was: releaseCompressedPages()
+        // takes a page that is still ACTIVE without this lock (ACTIVE ->
+        // EMPTY), so leaving ACTIVE has to be atomic for one side to win. A
+        // store here marked a page COMPRESSING that had just been freed, and
+        // went on to compress it (upstream #102).
+        if (!states_->transitionLogged(page_idx, st, PageState::COMPRESSING)) {
+            if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
+            locks_->unlock(page_idx);
+            return false;
+        }
 
         // ROI-based compression decision (replaces fixed shouldSkip + selectAlgorithm).
         // Stats are per (arena_id, size_class) so the ROI model sees the
@@ -5204,9 +5222,10 @@ private:
 
                 // Restore to active
                 pstats::onExit(adj, pstats::kPrefetch);
-                states_->set(adj, PageState::ACTIVE);
+                // ACTIVE last: see releaseCompressedPages.
                 cold_count_[adj] = refaultColdStart();
                 noteRestored(adj);
+                states_->set(adj, PageState::ACTIVE);
             }
 
             locks_->unlock(adj);
@@ -8298,13 +8317,13 @@ private:
                 if (shadow_tick_) shadow_tick_[k] = 0;
                 if (page_tier_) page_tier_[k] = kTierNone;
                 cold_count_[k] = refaultColdStart();
-                states_->set(k, PageState::ACTIVE);
                 noteRestored(k);
+                states_->set(k, PageState::ACTIVE);   // last: see releaseCompressedPages
             } else if (st == PageState::ACTIVE_MONITORING) {
                 // Made writable with no write seen: like a group restore's
                 // neighbours, its cold count must not grow while unwatched.
-                states_->set(k, PageState::ACTIVE);
                 if (group_unwatched_) group_unwatched_[k] = 1;
+                states_->set(k, PageState::ACTIVE);
             }
             locks_->unlock(k);
         }
@@ -10287,6 +10306,10 @@ public:
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
+        v = std::getenv("SMASH_LOCKED_RELEASE");
+        lockfree_release_ = !(v && v[0] == '1');
+        v = std::getenv("SMASH_TEST_CLAIM_DELAY_US");
+        test_claim_delay_us_ = v ? static_cast<unsigned>(std::max(0, std::atoi(v))) : 0;
         v = std::getenv("SMASH_READ_CHECK");
         read_check_ = !(v && std::atoi(v) == 0);
         v = std::getenv("SMASH_READ_CHECK_TICKS");
@@ -11300,8 +11323,8 @@ public:
             if (page_tier_) page_tier_[q] = kTierNone;
             cold_count_[q] = 0;
             notePageNode(q);
-            states_->set(q, PageState::ACTIVE);
             noteRestored(q);
+            states_->set(q, PageState::ACTIVE);   // last: see releaseCompressedPages
         }
         compress_fail_count_[i] = 0;   // access → verdict stale
         // The faulting page carries the unit's thrash signal, as a faulting
@@ -11475,10 +11498,10 @@ public:
                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         dec_t1 - dec_t0).count()), std::memory_order_relaxed);
             }
-            states_->set(page_idx, PageState::ACTIVE);
             cold_count_[page_idx] = refaultColdStart();
             noteRestored(page_idx);
             compress_fail_count_[page_idx] = 0;  // access → verdict stale
+            states_->set(page_idx, PageState::ACTIVE);   // last: see releaseCompressedPages
             locks_->unlock(page_idx);
             if (pst_t0) [[unlikely]]
                 pstats::g.fault_ns.fetch_add(pstats::monoNs() - pst_t0,
@@ -11771,6 +11794,42 @@ public:
             .fetch_add(num_pages, std::memory_order_relaxed);
         bool reusable = true;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
+            // A page that is still ACTIVE owns no blob, and nothing about it
+            // needs its lock: every way a compressor thread takes a page out
+            // of ACTIVE is a CAS (compressPage's claim, the read check's and
+            // Phase 3's arming), so ACTIVE -> EMPTY here decides the race,
+            // and whoever loses leaves the page alone. Taking the lock for
+            // every page of every retired span was most of what the release
+            // cost, and a free waited for whoever held one (from upstream
+            // #102). The counters are cleared only where they are set: an
+            // untouched page's entries are zero pages that stay untouched.
+            // What this asks of a lock holder: the store of ACTIVE is the
+            // last thing it does to a page that may be someone else's (a
+            // prefetched neighbour, the rest of a unit, a group or a run),
+            // since the page can be freed and handed out again from then on.
+            if (lockfree_release_ && states_->transitionLogged(i, PageState::ACTIVE, PageState::EMPTY)) {
+                if (deferred_pending_ && deferred_pending_[i].load(std::memory_order_relaxed) &&
+                    deferred_pending_[i].exchange(false, std::memory_order_acq_rel))
+                    deferred_pending_n_.fetch_sub(1, std::memory_order_relaxed);
+                if (shadow_tick_ && shadow_tick_[i]) shadow_tick_[i] = 0;
+                if (rearm_exp_) {
+                    if (rearm_exp_[i]) rearm_exp_[i] = 0;
+                    if (rearm_wait_[i]) rearm_wait_[i] = 0;
+                }
+                if (group_unwatched_ && group_unwatched_[i]) group_unwatched_[i] = 0;
+                if (page_node_ && page_node_[i]) page_node_[i] = 0;
+                if (blob_node_ && blob_node_[i]) blob_node_[i] = 0;
+                if (cold_count_[i]) cold_count_[i] = 0;
+                if (recompress_count_[i]) recompress_count_[i] = 0;
+                if (settle_ticks_[i]) settle_ticks_[i] = 0;
+                if (page_bucket_[i]) page_bucket_[i] = 0;
+                (void)states_->takeAllocReopened(i);
+                if (compress_fail_count_[i]) compress_fail_count_[i] = 0;
+                if (own_read_ && own_read_[i]) own_read_[i] = 0;
+                if (accessed_[i].load(std::memory_order_relaxed))
+                    accessed_[i].store(false, std::memory_order_relaxed);
+                continue;
+            }
             locks_->lock(i);
             // Clear deferred-madvise pending BEFORE the state transitions
             // away from COMPRESSED. Sweeper double-checks state under the
