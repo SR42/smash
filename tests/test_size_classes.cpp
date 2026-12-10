@@ -67,10 +67,82 @@ static void testSpanInfo() {
         const auto& info = kSizeClasses[i];
         CHECK(info.pages >= 1, "class %d has 0 pages", i);
         CHECK(info.objects >= 1, "class %d has 0 objects", i);
-        CHECK(info.pages <= static_cast<uint32_t>(kMaxSpanPages),
-              "class %d has %u pages > max %d", i, info.pages, kMaxSpanPages);
+        CHECK(info.pages <= kLongestSpanPages,
+              "class %d has %u pages > max %u", i, info.pages, kLongestSpanPages);
         CHECK(info.objects == (info.pages * kPageSize) / info.size,
               "class %d object count mismatch", i);
+    }
+}
+
+// Above 1 KiB a block is rounded up by less than an eighth of its size
+// (8 classes per doubling, upstream #106; it was a quarter at 4), and
+// SQLite's in-memory page takes the 4608 class.
+static void testRoundingAboveOneKiB() {
+    size_t worst = 0, worst_size = 0;
+    for (size_t size = 1025; size <= kMaxSmallSize; ++size) {
+        const size_t cls = classSize(sizeToClass(size));
+        if ((cls - size) * 8 >= size && worst == 0) { worst = cls - size; worst_size = size; }
+    }
+    CHECK(worst == 0, "size %zu is rounded up by %zu bytes, an eighth of it or more",
+          worst_size, worst);
+    CHECK(classSize(sizeToClass(4400)) == 4608, "4400 B takes the %u class, not 4608",
+          classSize(sizeToClass(4400)));
+}
+
+// The span of a capped class (see the note above kLongestSpanPages): it is
+// longer than kMaxSpanPages only where that many pages hold fewer than
+// kLongSpanMinObjects objects or leave more than 1/kLongSpanWasteDiv unused;
+// where it may be longer, no length up to kLongestSpanPages leaves a smaller
+// share unused; and it never holds fewer objects than kMaxSpanPages pages do.
+static void testCappedSpanLengths() {
+    int lengthened = 0;
+    for (int i = 0; i < kNumClasses; ++i) {
+        const auto& info = kSizeClasses[i];
+        const uint64_t short_bytes = static_cast<uint64_t>(kMaxSpanPages) * kPageSize;
+        if (static_cast<uint64_t>(kTargetObjectsPerSpan) * info.size <= short_bytes) {
+            CHECK(info.pages <= static_cast<uint32_t>(kMaxSpanPages),
+                  "class %d (%u B) is not capped and has %u pages", i, info.size, info.pages);
+            continue;
+        }
+        const uint64_t short_objects = short_bytes / info.size;
+        const uint64_t short_waste = short_bytes % info.size;
+        const bool may = short_objects < kLongSpanMinObjects ||
+                         short_waste * kLongSpanWasteDiv > short_bytes;
+        const uint64_t bytes = static_cast<uint64_t>(info.pages) * kPageSize;
+        const uint64_t waste = bytes % info.size;
+        CHECK(info.pages >= static_cast<uint32_t>(kMaxSpanPages),
+              "class %d (%u B): a capped span of %u pages, shorter than %d",
+              i, info.size, info.pages, kMaxSpanPages);
+        CHECK(info.objects >= short_objects, "class %d (%u B): %u objects in %u pages, %llu in %d",
+              i, info.size, info.objects, info.pages, (unsigned long long)short_objects, kMaxSpanPages);
+        if (!may) {
+            CHECK(info.pages == static_cast<uint32_t>(kMaxSpanPages),
+                  "class %d (%u B): %u pages, though %d hold %llu objects and leave %llu B",
+                  i, info.size, info.pages, kMaxSpanPages,
+                  (unsigned long long)short_objects, (unsigned long long)short_waste);
+            continue;
+        }
+        if (info.pages > static_cast<uint32_t>(kMaxSpanPages)) ++lengthened;
+        for (uint32_t p = kMaxSpanPages; p <= kLongestSpanPages; ++p) {
+            const uint64_t b = static_cast<uint64_t>(p) * kPageSize;
+            const uint64_t w = b % info.size;
+            CHECK(w * bytes >= waste * b,
+                  "class %d (%u B): %u pages leave %llu B, but %u pages would leave %llu B",
+                  i, info.size, info.pages, (unsigned long long)waste, p, (unsigned long long)w);
+        }
+    }
+    if (kPageSize == 4096) {
+        CHECK(lengthened == 19, "%d classes have a span longer than %d pages (want 19)", lengthened, kMaxSpanPages);
+        auto span = [](size_t size) -> const SizeClassInfo& { return kSizeClasses[sizeToClass(size)]; };
+        CHECK(span(4608).pages == 9 && span(4608).objects == 8, "4608 B: %u pages, %u objects (want 9, 8)",
+              span(4608).pages, span(4608).objects);
+        CHECK(span(5120).pages == 10 && span(5120).objects == 8, "5120 B: %u pages, %u objects (want 10, 8)",
+              span(5120).pages, span(5120).objects);
+        CHECK(span(15360).pages == 15 && span(15360).objects == 4, "15360 B: %u pages, %u objects (want 15, 4)",
+              span(15360).pages, span(15360).objects);
+        CHECK(span(640).pages == 8 && span(2048).pages == 8 && span(16384).pages == 8,
+              "640, 2048 and 16384 B keep 8 pages: %u, %u, %u",
+              span(640).pages, span(2048).pages, span(16384).pages);
     }
 }
 
@@ -79,6 +151,8 @@ int main() {
     testSizeToClass();
     testClassSizes();
     testSpanInfo();
+    testRoundingAboveOneKiB();
+    testCappedSpanLengths();
 
     if (failures == 0) {
         fprintf(stderr, "size_classes: all tests passed\n");

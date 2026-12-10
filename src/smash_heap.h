@@ -638,7 +638,24 @@ class SmashHeap {
     //   arenas [0, N)   — hot sub-arenas (default routing)
     //   arenas [N, 2N)  — cold sub-arenas (underfilled), only when
     //                     SMASH_COLD_ARENA_FEEDBACK is on
-    Slab slabs_[kTotalArenas * kNumClasses];
+    // Room for every arena the build allows (kTotalArenas), as raw storage:
+    // only the slabs of the arenas this process uses (getTotalArenas(), 16 on
+    // an 8-CPU host) are constructed, by the constructor below, and the rest
+    // of the table stays the untouched zero pages of the heap's static
+    // buffer. As a `Slab slabs_[]` member all of it was constructed, which
+    // writes it: 1.2 MiB resident in every process at 36 classes, 1.7 MiB at
+    // 52. Nothing may walk the table past getTotalArenas() slabs.
+    alignas(Slab) unsigned char slab_storage_[sizeof(Slab) * kTotalArenas * kNumClasses];
+    Slab* slabs() { return std::launder(reinterpret_cast<Slab*>(slab_storage_)); }
+public:
+    // For smash_slab_table_info (tests/slab_table_test.cpp).
+    void slabTableInfo(uintptr_t* addr, uint64_t* bytes, uint64_t* used_bytes) {
+        *addr = reinterpret_cast<uintptr_t>(slab_storage_);
+        *bytes = sizeof(slab_storage_);
+        *used_bytes = isCompressOnlyMode() ? 0
+            : sizeof(Slab) * static_cast<uint64_t>(getTotalArenas()) * kNumClasses;
+    }
+private:
 
     // A3 (SMASH_COLD_ARENA_FEEDBACK), read once: the routing below checks it
     // on every small allocation.
@@ -862,7 +879,7 @@ class SmashHeap {
         return hash;
     }
 
-    Slab& slab(uint8_t arena, uint8_t sc) { return slabs_[arena * kNumClasses + sc]; }
+    Slab& slab(uint8_t arena, uint8_t sc) { return slabs()[arena * kNumClasses + sc]; }
 
     static inline SmashHeap* s_fault_heap_ = nullptr;
 
@@ -950,7 +967,8 @@ class SmashHeap {
     }
 
     void reclaimPass() {
-        for (Slab& s : slabs_) s.reclaimEmptySpans();
+        const int total = getTotalArenas() * kNumClasses;
+        for (int i = 0; i < total; ++i) slabs()[i].reclaimEmptySpans();
         // Mid-size chunks hold arena pages the same way, and a workload that
         // allocates a batch of mid-size blocks and frees them all would
         // otherwise keep the arena forever while big allocations spill into
@@ -1448,7 +1466,7 @@ public:
         if (isCompressOnlyMode()) return;
         ThreadCachePool::instance().forkLocks(set);
         const int total = getTotalArenas() * kNumClasses;
-        if (all) for (int i = 0; i < total; ++i) slabs_[i].forkLocks(set);
+        if (all) for (int i = 0; i < total; ++i) slabs()[i].forkLocks(set);
         mid_alloc_.forkLocks(set);
         if (all) large_alloc_.forkLocks(set);
         for (unsigned i = 0; i < kSpanFreeShards; ++i) set.add(spanFreeList(i).lock);
@@ -1646,7 +1664,7 @@ public:
                     // batch, not for the rest of the purge.
                     const std::atomic<bool>& fork_pause = h->compressor_.forkPauseFlag();
                     const int total = getTotalArenas() * kNumClasses;
-                    for (int i = 0; i < total; ++i) h->slabs_[i].purgeResidentEmpty(&fork_pause);
+                    for (int i = 0; i < total; ++i) h->slabs()[i].purgeResidentEmpty(&fork_pause);
                 });
             }
 
@@ -1667,14 +1685,15 @@ public:
                         cap = kMaxSlotsPerPage;
                     }
                     for (int i = 0; i < kNumClasses; ++i) {
-                        slabs_[a * kNumClasses + i].init(
+                        new (&slabs()[a * kNumClasses + i]) Slab();
+                        slabs()[a * kNumClasses + i].init(
                             static_cast<uint8_t>(i), &page_map_,
                             &vm_region_, &page_states_,
                             releaseHook, this,
                             static_cast<uint8_t>(a), cap,
                             compressor_.coldCounts());
                         if constexpr (kAdaptiveCap) {
-                            slabs_[a * kNumClasses + i].setCapFn(
+                            slabs()[a * kNumClasses + i].setCapFn(
                                 adaptiveCapQuery, this);
                         }
                     }
@@ -1727,11 +1746,13 @@ public:
                 } else {
                     cap = kMaxSlotsPerPage;
                 }
-                for (int i = 0; i < kNumClasses; ++i)
-                    slabs_[a * kNumClasses + i].init(
+                for (int i = 0; i < kNumClasses; ++i) {
+                    new (&slabs()[a * kNumClasses + i]) Slab();
+                    slabs()[a * kNumClasses + i].init(
                         static_cast<uint8_t>(i), &page_map_,
                         nullptr, nullptr, nullptr, nullptr,
                         static_cast<uint8_t>(a), cap);
+                }
             }
         }
 
@@ -1789,7 +1810,7 @@ public:
         // pool: a later free() on this thread (another TLS destructor) would
         // otherwise push into a cache another thread then owns.
         g_fast_tc = nullptr;
-        if (s_self_) tc->drainAll(s_self_->slabs_, &s_self_->page_map_);
+        if (s_self_) tc->drainAll(s_self_->slabs(), &s_self_->page_map_);
         returnThreadCache(tc);
         slot = nullptr;
     }
@@ -2084,7 +2105,7 @@ public:
         }
         ThreadCache* tc = currentThreadCache();
         if (!tc) [[unlikely]] return freeSlow(ptr);
-        if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs_, &page_map_); tc->deallocate(sc, arena, ptr); }
+        if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs(), &page_map_); tc->deallocate(sc, arena, ptr); }
     }
 
     // Cold path: full free() semantics for every mode. Never inlined.
@@ -2134,7 +2155,7 @@ public:
                     return;
                 }
                 if (!tc->deallocate(sp->size_class, sp->arena_id, ptr)) {
-                    tc->drain(sp->size_class, sp->arena_id, slabs_, &page_map_);
+                    tc->drain(sp->size_class, sp->arena_id, slabs(), &page_map_);
                     tc->deallocate(sp->size_class, sp->arena_id, ptr);
                 }
                 return;
@@ -2211,7 +2232,7 @@ public:
         }
         ThreadCache* tc = getOrCreateThreadCache();
         if (!tc) [[unlikely]] { slab(arena, sc).deallocate(span, ptr); return; }
-        if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs_, &page_map_); tc->deallocate(sc, arena, ptr); }
+        if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs(), &page_map_); tc->deallocate(sc, arena, ptr); }
     }
 
     void* memalign(size_t alignment, size_t size) {
@@ -2831,7 +2852,7 @@ public:
         ThreadCache*& tc = currentThreadCache();
         g_fast_tc = nullptr;   // before the cache goes back to the pool
         if (tc) {
-            tc->drainAll(slabs_, &page_map_);
+            tc->drainAll(slabs(), &page_map_);
             returnThreadCache(tc);
             tc = nullptr;
             // Disarm the TLS destructor: it must not pool the same cache twice.

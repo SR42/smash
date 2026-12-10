@@ -1,14 +1,19 @@
 // smash/src/core/size_classes.h - Size class table and fast mapping
 //
-// ~36 size classes with sub-linear spacing:
+// 52 size classes with sub-linear spacing:
 //   step 16:   16 .. 128     (8 classes)
 //   step 32:   160 .. 256    (4 classes)
 //   step 64:   320 .. 512    (4 classes)
 //   step 128:  640 .. 1024   (4 classes)
-//   step 256:  1280 .. 2048  (4 classes)
-//   step 512:  2560 .. 4096  (4 classes)
-//   step 1024: 5120 .. 8192  (4 classes)
-//   step 2048: 10240 .. 16384 (4 classes)
+//   step 128:  1152 .. 2048  (8 classes)
+//   step 256:  2304 .. 4096  (8 classes)
+//   step 512:  4608 .. 8192  (8 classes)
+//   step 1024: 9216 .. 16384 (8 classes)
+// Above 1 KiB the classes are 8 per doubling (from upstream #106; worst-case
+// rounding 12.5 %, 25 % at the 4 per doubling they were). The coarse spacing
+// cost SQLite a quarter: its in-memory pages are about 4.37 KB, which
+// rounded to 5120 and packed 6 to a 32 KiB span (5461 B each); they take the
+// 4608 class now, 7 to a span.
 #pragma once
 
 #include "smash/config.h"
@@ -24,6 +29,39 @@ struct SizeClassInfo {
     uint32_t objects;    // objects per span
 };
 
+// Span lengths of the capped classes (those whose objects are too large for
+// kMaxSpanPages pages to hold kTargetObjectsPerSpan of them: above 512 B at
+// 4 KiB pages). Such a span was always kMaxSpanPages long. That leaves up to
+// one object's size unused behind the last object (5120 B: 6 objects and
+// 2 KiB, 6 %; resident, since the page is shared with the last object), and
+// it gives the large classes very few objects per span (3 of 10240 B), where
+// every few allocations take a span from the slab's lists and give it back.
+//
+// A span may therefore be up to kLongestSpanPages long, when kMaxSpanPages
+// pages hold fewer than kLongSpanMinObjects objects or leave more than
+// 1/kLongSpanWasteDiv of the span unused. At 4 KiB pages every class then
+// ends on a page boundary but 4096 B and below with under 4 % left over
+// (640-2304 B, 3584 B), which keep their 8 pages.
+//
+// Upstream #106 chooses between kMaxSpanPages/2 and kMaxSpanPages instead:
+// shorter spans, fewer objects in each. Measured here on the 52 classes
+// (4 threads, medians of 10; SQLite peak RSS; RSS of a 200 MiB fill over
+// the bytes asked for):
+//
+//                           8 pages   upstream 4-8   8-15, this rule   8-15, all
+//   threadtest, M ops/s       114        111             144             145
+//   larson, M ops/s           129        111             133             124
+//   SQLite peak, MB           198        198             195             195
+//   2500 B blocks            +10.2 %    +3.5 %          +3.2 %          +3.2 %
+//   15000 B blocks           +10.2 %   +10.2 %          +3.1 %          +3.1 %
+//
+// (threadtest 98, larson 133 and SQLite 230 MB at the 36 classes before.)
+// Lengthening the spans of the classes that do not need it cost larson 8 %
+// and bought nothing, which is why the rule has its two conditions.
+inline constexpr uint32_t kLongestSpanPages = 2 * kMaxSpanPages - 1;
+inline constexpr uint32_t kLongSpanMinObjects = 8;
+inline constexpr uint32_t kLongSpanWasteDiv = 25;
+
 namespace detail {
 
 constexpr uint32_t kClassSizes[kNumClasses] = {
@@ -31,17 +69,38 @@ constexpr uint32_t kClassSizes[kNumClasses] = {
     160,   192,   224,   256,                                // step 32
     320,   384,   448,   512,                                // step 64
     640,   768,   896,   1024,                               // step 128
-    1280,  1536,  1792,  2048,                               // step 256
-    2560,  3072,  3584,  4096,                               // step 512
-    5120,  6144,  7168,  8192,                               // step 1024
-    10240, 12288, 14336, 16384,                              // step 2048
+    1152,  1280,  1408,  1536,  1664,  1792,  1920,  2048,   // step 128
+    2304,  2560,  2816,  3072,  3328,  3584,  3840,  4096,   // step 256
+    4608,  5120,  5632,  6144,  6656,  7168,  7680,  8192,   // step 512
+    9216,  10240, 11264, 12288, 13312, 14336, 15360, 16384,  // step 1024
 };
 
 constexpr SizeClassInfo computeClassInfo(uint32_t size) {
     uint32_t target_bytes = kTargetObjectsPerSpan * size;
     uint32_t pages = (target_bytes + kPageSize - 1) / kPageSize;
     if (pages < 1) pages = 1;
-    if (pages > static_cast<uint32_t>(kMaxSpanPages)) pages = kMaxSpanPages;
+    if (pages > static_cast<uint32_t>(kMaxSpanPages)) {
+        // A capped class: kMaxSpanPages pages do not hold the target number
+        // of objects. Its span is kMaxSpanPages long, or up to
+        // kLongestSpanPages where that pays (see the note above the
+        // constant): the length with the smallest share left over behind the
+        // last object, the shortest on a tie.
+        uint32_t best = kMaxSpanPages;
+        uint32_t best_waste = (best * static_cast<uint32_t>(kPageSize)) % size;
+        const uint32_t short_bytes = best * static_cast<uint32_t>(kPageSize);
+        const bool lengthen = short_bytes / size < kLongSpanMinObjects ||
+            static_cast<uint64_t>(best_waste) * kLongSpanWasteDiv > short_bytes;
+        for (uint32_t p = kMaxSpanPages + 1; lengthen && p <= kLongestSpanPages; ++p) {
+            const uint32_t bytes = p * static_cast<uint32_t>(kPageSize);
+            const uint32_t waste = bytes % size;
+            // waste / bytes < best_waste / (best pages)
+            if (static_cast<uint64_t>(waste) * best * kPageSize <
+                static_cast<uint64_t>(best_waste) * bytes) {
+                best = p; best_waste = waste;
+            }
+        }
+        pages = best;
+    }
     uint32_t objects = (pages * kPageSize) / size;
     return {size, pages, objects};
 }
@@ -94,9 +153,9 @@ inline uint8_t sizeToClass(size_t size) {
         int bits = 63 - __builtin_clzll(size - 1);   // floor(log2(size-1))
         int group = bits - 10;                         // 0..3
         size_t groupBase = 1ULL << bits;               // 1024, 2048, 4096, 8192
-        // step = groupBase / 4 (256, 512, 1024, 2048): a shift, not a div.
-        int sub = static_cast<int>((size - groupBase - 1) >> (bits - 2));
-        return static_cast<uint8_t>(20 + group * 4 + sub);
+        // step = groupBase / 8 (128, 256, 512, 1024): a shift, not a div.
+        int sub = static_cast<int>((size - groupBase - 1) >> (bits - 3));
+        return static_cast<uint8_t>(20 + group * 8 + sub);
     }
     return kNumClasses;
 }

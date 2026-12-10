@@ -1114,6 +1114,25 @@ if(NOT APPLE)
     set_tests_properties(test_shadow_cap test_shadow_cap_control PROPERTIES TIMEOUT 200)
   endif()
 
+  # What a block of 1 KiB to 16 KiB costs: its class (8 per doubling, upstream
+  # #106) and its share of the span's left-over (span lengths of 8-15 pages).
+  if(NOT APPLE)
+    add_executable(class_rounding_test class_rounding_test.cpp)
+    target_link_libraries(class_rounding_test PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME test_class_rounding COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_NO_COMPRESSOR=1"
+      $<TARGET_FILE:class_rounding_test>)
+  endif()
+
+  # Only the slabs of the arenas in use are constructed: the rest of the slab
+  # table stays untouched zero pages (1.5 MiB of every process at 52 classes).
+  if(NOT APPLE)
+    add_executable(slab_table_test slab_table_test.cpp)
+    target_link_libraries(slab_table_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME test_slab_table_lazy COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" $<TARGET_FILE:slab_table_test>)
+  endif()
+
   # A free does not take the page locks of pages that are still ACTIVE, and
   # the compressor does not compress a page freed under it (upstream #102).
   if(NOT APPLE)
@@ -2257,6 +2276,16 @@ add_smash_mode_test(test_thread_cache_reclaim_full       thread_cache_reclaim_te
 add_smash_mode_test(test_thread_cache_reclaim_tls_only   thread_cache_reclaim_test 0 180
                     "SMASH_NO_THREAD_HOOKS=1")
 add_smash_mode_test(test_thread_cache_reclaim_large_only thread_cache_reclaim_test 1 180)
+
+# What a thread leaves in its cache goes back to the slab of its own class
+# when the thread exits: the drain turns a stack's index back into a class.
+if(NOT APPLE)
+  add_executable(thread_cache_drain_test thread_cache_drain_test.cpp)
+  target_link_libraries(thread_cache_drain_test PRIVATE ${CMAKE_DL_LIBS} pthread)
+  add_test(NAME test_thread_cache_drain_class COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" $<TARGET_FILE:thread_cache_drain_test>)
+  set_tests_properties(test_thread_cache_drain_class PROPERTIES TIMEOUT 60)
+endif()
 
 # Thread-cache lanes: 32 call sites allocate round robin, then churn; every
 # call site's objects must stay in one arena. A lane shared by two arenas (16

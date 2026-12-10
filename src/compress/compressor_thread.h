@@ -1585,7 +1585,7 @@ class CompressorThread {
         // small allocs or kNumClasses + log2(page_count) for large allocs;
         // index via statsIndex(arena, bucket).
         //
-        // kStatsBuckets of them (5632, most of a megabyte), in memory of
+        // kStatsBuckets of them (7680, 1.2 MiB), in memory of
         // their own that starts as untouched zero pages and is never
         // constructed or cleared: all zero bytes is a bucket's initial state
         // (test_compression's testBucketStatsZeroDefault), and a process
@@ -8587,8 +8587,8 @@ private:
     //   - otherwise: rank buckets by efficiency desc; admit while
     //     cumulative time_cost ≤ pct × elapsed_wall_us; reject the rest.
     //
-    // Cost: O(B log B) where B = kNumArenas * kTotalBucketsPerArena ≤ ~5600
-    // (kMaxArenas=128 × (kNumClasses=36 + kNumLargeClasses=8)). With
+    // Cost: O(B log B) where B = kNumArenas * kTotalBucketsPerArena ≤ 7680
+    // (kMaxArenas=128 × (kNumClasses=52 + kNumLargeClasses=8)). With
     // kBudgetRecomputeEveryTicks=8 (one second cadence at 1Hz tick) the
     // amortized overhead is well under 1% even on the slowest machines.
     void recomputeMarginalEfficiency() {
@@ -8607,7 +8607,7 @@ private:
         };
         // Bucket count is bounded; allocate from bootstrap once and reuse.
         // Simplest: stack-allocate up to a reasonable cap. kMaxArenas *
-        // kTotalBucketsPerArena = 128 * 44 = 5632 entries × 32 B = 176 KB
+        // kTotalBucketsPerArena = 128 * 60 = 7680 entries × 32 B = 240 KB
         // — too big for stack. Use a static-thread-local heap-bootstrapped
         // buffer since this only runs on the coordinator thread.
         static BucketAgg* aggs = nullptr;
@@ -10139,7 +10139,7 @@ public:
 
     // Sentinel size_class value marking the end of the dictionary section.
     // 255 was chosen because real size_class values are well below
-    // kTotalBucketsPerArena (≈ 44), so 255 is a safe out-of-band marker.
+    // kTotalBucketsPerArena (60), so 255 is a safe out-of-band marker.
     static constexpr uint8_t kDictSectionEnd = 255;
     // Hard cap on a single dict's serialized size. Matches kDictCapacity
     // (16 KiB), the same upper bound enforced by trainDictionary.

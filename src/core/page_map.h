@@ -141,7 +141,7 @@ public:
 
         // Radix tree: the L2 index is page_idx & (kPageMapL2Size-1); a run
         // crosses an L2 table only if it straddles a kPageMapL2Size boundary
-        // (262144 pages = 1 GiB). Spans are at most kMaxSpanPages, so this is
+        // (262144 pages = 1 GiB). Spans are at most kLongestSpanPages, so this is
         // effectively always the single-L2 fast path; the multi-L2 case is
         // handled correctly by walking table by table.
         size_t page = first_page;

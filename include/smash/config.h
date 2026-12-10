@@ -19,7 +19,7 @@ inline constexpr int kPageShift = (kPageSize == 16384) ? 14 : 12;
 
 // ── Size classes ─────────────────────────────────────────────────────────────
 inline constexpr size_t kMaxSmallSize = 16384;
-inline constexpr int kNumClasses = 36;
+inline constexpr int kNumClasses = 52;
 inline constexpr size_t kMinAlignment = 16;
 
 // SMASH_ALIGN_SLAB: serve an aligned small allocation from the slab class
@@ -318,6 +318,9 @@ inline constexpr bool kMeasureCohorts = false;
 
 // ── Spans ────────────────────────────────────────────────────────────────────
 inline constexpr int kTargetObjectsPerSpan = 64;
+// A span has the pages that hold kTargetObjectsPerSpan objects, at most
+// kMaxSpanPages; a class capped by that may take up to kLongestSpanPages
+// (core/size_classes.h, where the rule and its measurements are).
 inline constexpr int kMaxSpanPages = 8;
 
 // ── Bootstrap allocator ──────────────────────────────────────────────────────

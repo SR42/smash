@@ -8,9 +8,11 @@ Key constants in `include/smash/config.h`:
 - `kMinCompressRatio = 0.75`: Only store if compressed < 75% of original
 - `kPrefetchWindow = 2`: Pages prefetched in each direction on fault; the default for `SMASH_PREFETCH_WINDOW`
 - `kDictTrainSamples = 0`: Pages before dictionary training (disabled by default; dicts net-negative)
+- `kNumClasses = 52`: small size classes, 16 B to 16 KiB: steps of 16 B to 128 B, 4 per doubling to 1 KiB, 8 per doubling above (upstream #106; 36 before)
+- `kMaxSpanPages = 8`, `kLongestSpanPages = 15` (`size_classes.h`): a slab span has the pages that hold `kTargetObjectsPerSpan` (64) objects, at most 8; a class that is capped by that takes up to 15 where 8 pages hold fewer than 8 objects (`kLongSpanMinObjects`) or leave more than 4 % unused (`kLongSpanWasteDiv`)
 - `kNumArenas = 4`: Call-site arena count (must be power of 2)
 - `kCompressorWorkers = 2`: Initial compression worker count
-- `kMaxCompressorWorkers = 32`: the default worker pool (allocated lazily: a few KiB of state per worker plus a 0.9 MiB table of bucket stats that stays untouched zero pages until a bucket is used); the runtime cap is `SMASH_MAX_WORKERS`
+- `kMaxCompressorWorkers = 32`: the default worker pool (allocated lazily: a few KiB of state per worker plus a 1.2 MiB table of bucket stats that stays untouched zero pages until a bucket is used); the runtime cap is `SMASH_MAX_WORKERS`
 - `kCompressStoreShards = 8`: CompressStore lock shards
 - `kChunkSize = 64`: Pages per chunk for scan bitmap
 - `kLargeAllocVmThreshold = 1MB`: Only large allocs above this go in VmRegion

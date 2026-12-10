@@ -209,7 +209,7 @@ void ThreadCache::drain(uint8_t sc, uint8_t arena, Slab* all_slabs, PageMap* pag
 }
 
 void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
-    // Sweep every (lane, size class) stack, i = lane * kNumClasses + sc. The
+    // Sweep every (lane, size class) stack, i = lane * kLaneStride + sc. The
     // old loop covered only lane 0's classes (i < kNumClasses), leaking every
     // non-zero-lane pointer on thread teardown. drainRangeToSlabs re-resolves
     // each span's true arena, so passing sc alone is sufficient for correct
@@ -217,7 +217,7 @@ void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
     for (uint32_t i = 0; i < num_stacks_; ++i) {
         auto c = this->lane(i);
         if (c.count > 0) {
-            drainRangeToSlabs(c.ptrs, 0, c.count, static_cast<uint8_t>(i % kNumClasses), all_slabs, page_map);
+            drainRangeToSlabs(c.ptrs, 0, c.count, static_cast<uint8_t>(i & (kLaneStride - 1)), all_slabs, page_map);
             c.count = 0;
         }
     }
@@ -1840,6 +1840,21 @@ int smash_shadow_cap_info(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max,
     if (out_max) *out_max = m;
     if (turned_away) *turned_away = t;
     return ok ? 0 : -1;
+}
+
+// Diagnostic / test hook (not public API): where the slab table is, its size,
+// and how much of it belongs to the arenas this process uses
+// (tests/slab_table_test.cpp).
+extern "C" __attribute__((visibility("default")))
+int smash_slab_table_info(uintptr_t* addr, uint64_t* bytes, uint64_t* used_bytes) {
+    uintptr_t a = 0;
+    uint64_t b = 0, u = 0;
+    auto* heap = SmashRedirect::getHeap();
+    if (heap) heap->slabTableInfo(&a, &b, &u);
+    if (addr) *addr = a;
+    if (bytes) *bytes = b;
+    if (used_bytes) *used_bytes = u;
+    return heap ? 0 : -1;
 }
 
 // Diagnostic / test hook (not public API): SMASH_TICK_PAGE_BUDGET as read, the

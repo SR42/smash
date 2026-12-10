@@ -32,8 +32,9 @@ class alignas(64) ThreadCache {
     //   arenas   4   8  16  32  64  128
     //   depth   16  16  16   8   4    4
     //
-    // so a thread holds 256 pointers per class (72 KB) from 16 arenas up,
-    // less below (18 KB at 4 arenas, 36 KB at 8), and twice that at 128
+    // so a thread has room for 256 pointers per stack (128 KB of address
+    // space for the 64 stacks of a lane, see kLaneStride) from 16 arenas up,
+    // less below (32 KB at 4 arenas, 64 KB at 8), and twice that at 128
     // arenas, where the depth floor of 4 doubles it.
     //
     // A lane must never be shared by two arenas. refill() fills a lane from
@@ -62,10 +63,17 @@ class alignas(64) ThreadCache {
     // random replace 11.7 against 9.3 (agents/performance.md).
     //
     // Layout of one allocation (layout(), the same for every cache of the
-    // process): this 64-byte header, then lanes * kNumClasses 2-byte
+    // process): this 64-byte header, then lanes * kLaneStride 2-byte
     // counts (compact, touched on every malloc and free, so they stay in L1;
     // interleaving them with the pointers cost a miss on the count and on
-    // the slot), then lanes * kNumClasses stacks of depth pointers.
+    // the slot), then lanes * kLaneStride stacks of depth pointers.
+    //
+    // A lane has kLaneStride stacks, the class count rounded up to a power
+    // of two, so a stack's index is a shift and an add. With the 52 classes
+    // of upstream #106 as the stride it was a multiply by 52, three cycles
+    // on the way from a freed pointer to its lane's count, where 36 had
+    // been two one-cycle `lea`s: malloc(64)+free 7.2 -> 7.8 ns. The stacks
+    // of the classes that do not exist are never touched.
     //
     // SMASH_CACHE_LANES=N (build option, power of two) caps the lanes, which
     // makes arenas share them again: only for measuring that.
@@ -74,6 +82,9 @@ class alignas(64) ThreadCache {
 #else
     static constexpr uint32_t kMaxCacheLanes = kTotalArenas;
 #endif
+    static constexpr uint32_t kLaneStrideShift = 6;
+    static constexpr uint32_t kLaneStride = 1u << kLaneStrideShift;
+    static_assert(kNumClasses <= static_cast<int>(kLaneStride), "a lane has a stack per size class");
     static constexpr uint32_t kMinLaneDepthShift = 2;   // depth >= 4
     static constexpr uint32_t kMaxLaneDepthShift = 4;   // depth <= 16
     static_assert((kMaxCacheLanes & (kMaxCacheLanes - 1)) == 0, "SMASH_CACHE_LANES must be a power of 2");
@@ -98,7 +109,7 @@ public:
         uint32_t shift = kMinLaneDepthShift;
         while (shift < kMaxLaneDepthShift &&
                (size_t{2} << shift) * lanes <= static_cast<size_t>(kThreadCacheMaxPerClass)) ++shift;
-        const size_t slots = static_cast<size_t>(lanes) * kNumClasses;
+        const size_t slots = static_cast<size_t>(lanes) * kLaneStride;
         const size_t ptrs_offset = sizeof(ThreadCache) + ((slots * sizeof(uint16_t) + 63) & ~size_t{63});
         return Layout{lanes, shift, ptrs_offset, ptrs_offset + (slots << shift) * sizeof(void*)};
     }
@@ -110,7 +121,7 @@ private:
     uint32_t lane_mask_;    // lanes - 1
     uint32_t depth_;
     uint32_t depth_shift_;
-    uint32_t num_stacks_;   // lanes * kNumClasses
+    uint32_t num_stacks_;   // lanes * kLaneStride
 
     // The counts follow the header (see Layout).
     uint16_t* counts() { return reinterpret_cast<uint16_t*>(this + 1); }
@@ -124,7 +135,7 @@ private:
     uint16_t laneCount(uint32_t i) const { return counts()[i]; }
 
     uint32_t idx(uint8_t arena, uint8_t sc) const {
-        return (arena & lane_mask_) * kNumClasses + sc;
+        return ((arena & lane_mask_) << kLaneStrideShift) + sc;
     }
 
 public:
@@ -134,7 +145,7 @@ public:
         lane_mask_ = l.lanes - 1;
         depth_shift_ = l.depth_shift;
         depth_ = 1u << l.depth_shift;
-        num_stacks_ = l.lanes * kNumClasses;
+        num_stacks_ = l.lanes * kLaneStride;
         __builtin_memset(counts(), 0, num_stacks_ * sizeof(uint16_t));
     }
 
@@ -151,7 +162,7 @@ public:
     // Used only by paths that don't have arena context.
     void* allocate(uint8_t sc) {
         for (uint32_t ln = 0; ln <= lane_mask_; ++ln) {
-            auto c = lane(ln * kNumClasses + sc);
+            auto c = lane(ln * kLaneStride + sc);
             if (c.count > 0) return c.ptrs[--c.count];
         }
         return nullptr;
@@ -217,7 +228,7 @@ public:
 
     bool isEmpty(uint8_t sc) const {
         for (uint32_t ln = 0; ln <= lane_mask_; ++ln)
-            if (laneCount(ln * kNumClasses + sc) > 0) return false;
+            if (laneCount(ln * kLaneStride + sc) > 0) return false;
         return true;
     }
 

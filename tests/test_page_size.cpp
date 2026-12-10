@@ -200,16 +200,16 @@ static void testDerivedConstants() {
 
 // ── Size-class span geometry is valid at this page size ─────────────────────
 // computeClassInfo() derives pages-per-span from kPageSize and clamps to
-// kMaxSpanPages. A larger page size changes every span's object count; a
+// kMaxSpanPages (kLongestSpanPages for some of the capped classes). A larger page size changes every span's object count; a
 // class whose object no longer fits in its span silently produces a slab that
 // can hand out zero objects, so Slab::allocate() returns nullptr forever ->
 // malloc nullptr -> std::bad_alloc.
 static void testSizeClassGeometry() {
     for (int i = 0; i < kNumClasses; ++i) {
         const SizeClassInfo& info = kSizeClasses[i];
-        CHECK(info.pages >= 1 && info.pages <= static_cast<uint32_t>(kMaxSpanPages),
-              "class %d (size %u): pages=%u outside [1, %d]",
-              i, info.size, info.pages, kMaxSpanPages);
+        CHECK(info.pages >= 1 && info.pages <= kLongestSpanPages,
+              "class %d (size %u): pages=%u outside [1, %u]",
+              i, info.size, info.pages, kLongestSpanPages);
         CHECK(info.objects >= 1,
               "class %d (size %u): span of %u page(s) (%zu bytes) holds %u "
               "objects — a zero-capacity span makes Slab::allocate() return "

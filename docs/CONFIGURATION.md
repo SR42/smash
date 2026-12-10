@@ -101,7 +101,7 @@ From [`include/smash/config.h`](../include/smash/config.h):
 | `kMinCompressRatio` | 0.75 | Keep a compressed page only below this ratio |
 | `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault (`SMASH_PREFETCH_WINDOW=N` at run time; 0 = off) |
 | `kDictTrainSamples` | 0 | Pages sampled before training a dictionary (0 = off) |
-| `kNumClasses` | 36 | Small-object size classes (16 B–16 KB) |
+| `kNumClasses` | 52 | Small-object size classes (16 B–16 KB): steps of 16 B up to 128 B, then 4 per doubling up to 1 KiB and 8 per doubling above |
 | `kMaxArenas` | 128 | Upper bound on call-site arenas |
 | `kMaxCompressorWorkers` | 32 | Size of the compressor's worker pool; the run-time cap is `SMASH_MAX_WORKERS` (default `clamp(nproc/4, 8, 32)`) |
 | `kCompressStoreShards` | 8 | Lock shards in the compressed-page store |

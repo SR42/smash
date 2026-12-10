@@ -1293,3 +1293,91 @@ because the unit had grown), and the per-step benchmarks are what watches for
 it here: **when larson or threadtest drops after a change that touches no
 allocation path, look for `Spinlock::lock`/`unlock` or `pageIndex` in
 `nm` or in the profile before anything else.**
+
+## Finer size classes, and how long a span should be (2026-12-10, upstream #106)
+
+Upstream #106 has two parts: 8 size classes per doubling above 1 KiB instead
+of 4 (36 -> 52 classes), and span lengths for the capped classes (those whose
+objects are too large for 8 pages to hold 64) chosen between 4 and 8 pages for
+the least space left over behind the last object. Measured apart here, dev
+box, medians of 10 (larson and threadtest from `bench_alloc_speed`, 2 s runs;
+SQLite from `bench_sqlite`, 5 runs):
+
+| | threadtest 4 thr | larson 4 thr | larson 8 thr | SQLite peak RSS |
+|---|---|---|---|---|
+| 36 classes (before) | 98 M ops/s | 133 | 252 | 230 MB |
+| 52 classes, capped spans 8 pages | 114 | 129 | 246 | 198 |
+| 52 classes, upstream's 4-8 pages | 111 | **111** | **210** | 198 |
+| 36 classes, upstream's 4-8 pages | 94 | 101 | | 216 |
+| 52 classes, 8-15 pages for every capped class | 145 | 124 | 238 | 195 |
+| 52 classes, 8-15 pages above 4096 B only | 144 | 135 | | |
+| **52 classes, the rule taken** | **144** | **133** | **257** | **195** |
+
+The classes are the gain upstream describes: SQLite's 4.4 KB pages take the
+4608 class instead of 5120 (peak 230 -> 198 MB, RSS while serving 156 -> 143,
+throughput 107.1k -> 110.4k ops/s), and threadtest, whose sizes run to 16 KiB,
+touches less memory.
+
+The shorter spans are a loss here. With the classes already finer they give
+SQLite nothing, and a span with fewer objects is taken from the slab's lists
+and given back more often: larson -14 % at 4 threads and -15 % at 8 (upstream
+measured it unchanged; its larson was not the build's fastest path there, the
+lock-free release of #102 is what made span turnover visible here). What they
+save is real where it applies: a block of 5000 B costs 10.2 % over its size
+in an 8-page span (6 objects and 2 KiB, on a page the last object shares, so
+resident) and 3.5 % in a 5-page one.
+
+Longer spans save the same and hold more: 5120 B in 10 pages is 8 objects and
+nothing left. Three findings decided the rule (`kLongestSpanPages` in
+`size_classes.h`):
+
+- **Objects per span is what the large classes lack.** 8 to 15 pages for the
+  classes above 4096 B took threadtest from 114 to 144 M ops/s (185 -> 272 at
+  8 threads): with 2 to 7 objects in a span, every few allocations are a
+  span leaving the slab's lists and coming back.
+- **Longer spans cost larson where the span already holds enough**: for the
+  classes of 4096 B and below, 124 M ops/s against 135, and nothing gained on
+  threadtest. Why was not established (a producer and a consumer meet in the
+  same span's bitmap more often when the span holds more, perhaps). So a span
+  is lengthened only when 8 pages hold fewer than 8 objects or leave more
+  than 4 % unused; at 4 KiB pages that is 2560, 2816, 3072, 3328 and 3840 B
+  below 4096 B, and every class above but 8192 and 16384 B.
+- **On a tie the shorter span.** 8192 B has nothing left over at any length.
+
+Resident cost of 200 MiB of blocks of one size, over the bytes asked for
+(compressor off): 2500 B +10.2 % with 8 pages, +3.5 % upstream's, +3.2 % the
+rule's; 3300 B +11.3 / +4.6 / +1.6; 5000 B +10.2 / +3.5 / +3.2; 6600 B +9.7 /
++4.6 / +1.6; 15000 B +10.2 / +10.2 / +3.1. `test_class_rounding` holds three
+of these.
+
+Two costs of the larger class count that upstream's change carries and this
+branch does not:
+
+- **A multiply on the free path.** A thread cache stack's index was
+  `lane * kNumClasses + class`: two one-cycle `lea`s for 36, an `imul` by 52
+  (3 cycles) after. It is on the way from a freed pointer to its lane's count,
+  which the next malloc of that class reads: malloc(64)+free 7.16 -> 7.77 ns.
+  A lane has 64 stacks now (`kLaneStride`), the index is a shift and an add,
+  and the pair is 7.1-7.2 ns. The stacks of the 12 classes that do not exist
+  are never touched (131 KB of address space per thread at 16 arenas instead
+  of 104).
+- **The slab table was written at start.** A `Slab` per arena and class for
+  the 128 arenas the build allows was constructed whole, 1.2 MiB of every
+  process's RSS and 1.7 MiB with 52 classes: idle RSS 8.6 -> 9.1 MB. Only the
+  slabs of the arenas in use are constructed now (16 on this host, 208 KiB):
+  7.7 MB (`test_slab_table_lazy`).
+
+The rest of the set against the commit before, 9 runs: malloc(64)+free 7.12
+-> 7.16 ns, mixed small 34.1 -> 33.8, 64 KiB churn 34.9 -> 34.4, 320 KiB 34.7
+-> 34.8, 2 MiB 9.59 -> 9.61 us, process spawn 6.25 -> 5.93 ms, threadtest at
+8 threads 163 -> 266 M ops/s. SQLite's cold-read median went from 13.3 to
+2.6 us, with every variant of the 52 classes (not looked into). Redis: end
+RSS 160 -> 159 MB with overwrites on a hot 5 % of keys, 206 -> 175 MB uniform
+(3 runs each, 169-204). `rss_reduction_pct` on SQLite reads lower, 69.7 ->
+65.5 %: the same floor (69.7 -> 67.3 MB) under a smaller peak.
+
+One of the variant builds (52 classes, 8-page spans: a constant table apart
+from the others) ran malloc(64)+free at 8.6-8.7 ns in two separate runs
+against 7.1 for its siblings: the fast path's sensitivity to placement again
+("The lean entries' alignment"), not looked into since that variant is not
+the one taken.
