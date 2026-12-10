@@ -482,6 +482,13 @@ With a 30 s timeout nothing goes cold by itself, so a compressed page was hinted
 
 19 mutants, each failing at least one of the four (results in the commit message of the port). Not covered: the hints under `idle`/`yt` and with `SMASH_THP_UNIT` (root; `hintRestore`'s unit path has never run), a cold mark on a page that is compressed before its scan (only a race sets one; the scan clears it), `SMASH_WATCH_GROUP_PAGES` (a hinted page takes its group's lowest count like any other), a hint that could not be restored quietly at the VMA cap (falls back to a touch), pages outside the arena.
 
+## The first soft-dirty scan (2026-12-10)
+
+The write tracker is chosen at the first tick that finds pages in the arena, and the soft-dirty probe (`softDirtyWorks`) clears the process's soft-dirty bits to see a clear work. The scan that follows read every page written until then as unwritten: its idle count started at 1 where a page written a tick later starts at 0, so what a process wrote in its first second and never again was compressed a tick short of the cold timeout. The first read after the probe now takes a page that is in memory or in swap (pagemap bits 63 and 62) for written. Found while porting upstream #125, where the wrong count made a page a fill page that had gone a tick unwritten (see "Eager fill").
+
+- `test_softdirty_first_scan` (Linux; `softdirty_first_scan_test.cpp`, large-only, so that nothing is in the arena before the test's blocks) — a thread is started, 8 MiB is allocated and written at once and 8 MiB allocated and left alone, and the test waits for the next tick (`smash_tick_cost_info`). The written pages have an idle count of 0 and the others 1 (`smash_page_info`): a page that is not in memory was not written. **Before the fix the written pages read 1** (2048 of 2048). Skips when a tick began during the write, or the tracker is not soft-dirty.
+- **Not covered**: the userfaultfd tracker, which is registered at its probe and knows nothing of earlier writes either; a fork child's first scan.
+
 ## The tick's cadence (2026-12-10, from upstream #126)
 
 The coordinator sleeps 10 ms at a time between ticks (a shutdown is answered at once) and the interval now ends at a time on the monotonic clock. It was a count of a hundred sleeps, so a tick was as late as all of them together.

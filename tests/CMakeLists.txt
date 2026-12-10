@@ -1117,6 +1117,17 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_tick_cadence_idle PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
+# The first soft-dirty scan after the tracker's probe (whose clear took the
+# soft-dirty bit of every page written until then) reads a page that is in
+# memory as written. See agents/tests.md.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(softdirty_first_scan_test softdirty_first_scan_test.cpp)
+  set_target_properties(softdirty_first_scan_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(softdirty_first_scan_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_softdirty_first_scan softdirty_first_scan_test
+    ENV "SMASH_LARGE_ONLY=1")
+endif()
+
 # vm.max_map_count regression guard (#94): with the process held 12K VMAs
 # below the cap (the test uses them up itself; no root), a teardown-like
 # stride walk over 128 MiB of compressed large blocks must neither hang nor

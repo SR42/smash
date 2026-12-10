@@ -1126,6 +1126,8 @@ class CompressorThread {
     // Cost: ~8 bytes per page in pagemap read at tick start, all-process
     // soft-dirty wipe at tick end (kernel does it lazily by zapping PTEs).
     [[maybe_unused]] int clear_refs_fd_ = -1;
+    // Set by the probe's clear, for the first read after it (readSoftDirty).
+    [[maybe_unused]] bool sd_seed_present_ = false;
     [[maybe_unused]] int pagemap_fd_ = -1;
 
     // Which kernel mechanism tells phase 1 that a page was written; chosen
@@ -6819,6 +6821,7 @@ private:
         volatile char* p = static_cast<volatile char*>(m);
         p[0] = 1;
         clearSoftDirty();
+        sd_seed_present_ = true;   // the bits of everything written so far are gone
         const int after_clear = bit();
         p[0] = 2;
         const int after_write = bit();
@@ -8692,6 +8695,13 @@ private:
         const size_t contig_pages = vm_->contigPages();
         constexpr size_t kBatchPages = 4096;  // 32 KiB pagemap reads
         uint64_t buf[kBatchPages];
+        // The first read after the probe (softDirtyWorks), whose clear took
+        // the bit of every page written until then: a page that is in
+        // memory or in swap (bits 63, 62) has been written, and that is all
+        // there is to know. Read as unwritten, a page written in the
+        // process's first second had its idle count a tick ahead for good.
+        const uint64_t dirty = sd_seed_present_ ? (1ULL << 55) | (1ULL << 63) | (1ULL << 62)
+                                                : (1ULL << 55);
 
         // Phase 1: Contiguous arena pages (can read in bulk)
         size_t contig_end = (end < contig_pages) ? end : contig_pages;
@@ -8709,7 +8719,7 @@ private:
             if (got <= 0) break;
             size_t got_pages = static_cast<size_t>(got) / sizeof(uint64_t);
             for (size_t k = 0; k < got_pages; ++k) {
-                if (buf[k] & (1ULL << 55)) {
+                if (buf[k] & dirty) {
                     accessed_[i + k].store(true, std::memory_order_relaxed);
                 }
             }
@@ -8738,7 +8748,7 @@ private:
                     sizeof(uint64_t);
                 uint64_t entry = 0;
                 ssize_t got = pread(pagemap_fd_, &entry, sizeof(entry), pfn_off);
-                if (got == sizeof(entry) && (entry & (1ULL << 55))) {
+                if (got == sizeof(entry) && (entry & dirty)) {
                     accessed_[i].store(true, std::memory_order_relaxed);
                 }
             }
@@ -9611,6 +9621,7 @@ private:
         const WriteTracker tracker = writeTracker();
         if (tracker == WriteTracker::kSoftDirty) {
             readSoftDirty(0, committed);
+            sd_seed_present_ = false;
         } else if (tracker == WriteTracker::kUffd) {
             readUffdWritten(0, committed);
         }
