@@ -37,6 +37,7 @@
 //      landing on a page a fault has just restored): 300 of them, each a
 //      mapping of its own, more than the sweep reads from the kernel's map
 //      in one go.
+#include "clobber_env.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -224,6 +225,7 @@ bool waitFor(const char* what, int sec, bool (*pred)(const Status&)) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    clobberEnvIfAsked();   // TEST_CLOBBER_ENV=1: the *_clobbered_env tests
     const std::string run = argc > 1 ? argv[1] : "api";
     // The extra runs use the API as their trigger.
     const std::string mech = (run == "signal" || run == "file") ? run : "api";

@@ -119,7 +119,8 @@ At start smash looks for a memory limit on the process's cgroup and its ancestor
 | `SMASH_CGROUP_PSI_PCT=N` | 10 | The cgroup's PSI memory `some avg10`, in percent, that counts as critical whatever the headroom. |
 | `SMASH_CGROUP_WARM=0` | on | Do not keep the compressed data's pages young (under 25 % headroom smash reads one byte of each such page that is in memory, once a second, so that reclaim takes other pages). |
 | `SMASH_CGROUP_SWAPIN=0` | on | Do not ask swapped-out pages of compressed data back (`MADV_WILLNEED`) while there is room. |
-| `SMASH_CGROUP_SKIP_SWAPPED=0` | on | Compress pages the kernel has swapped out like any other. |
+| `SMASH_CGROUP_SKIP_SWAPPED=0\|1\|2` | 2 | Pages the kernel has swapped out: `2` leaves them alone whenever a limit is found, `1` only while memory is short, `0` compresses them like any other. |
+| `SMASH_CGROUP_WARM_MS=N` | 0 (off) | While memory is short, also keep the compressed data's pages young every N ms between ticks. For a container with swap that runs at its limit; costs up to a tenth of a CPU while it acts. |
 | `SMASH_CGROUP_ROOT=dir` | unset | Take `dir` as the process's cgroup directory (tests). |
 
 ## Diagnostics
@@ -165,7 +166,7 @@ From [`include/smash/config.h`](../include/smash/config.h):
 | `kMinCompressRatio` | 0.75 | Keep a compressed page only below this ratio |
 | `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault (`SMASH_PREFETCH_WINDOW=N` at run time; 0 = off) |
 | `kDictTrainSamples` | 0 | Pages sampled before training a dictionary (0 = off) |
-| `kNumClasses` | 52 | Small-object size classes (16 B–16 KB): steps of 16 B up to 128 B, then 4 per doubling up to 1 KiB and 8 per doubling above |
+| `kNumClasses` | 52 | Small-object size classes (16 B–16 KB): steps of 16 B up to 128 B, then 4 per doubling up to 1 KiB and 8 per doubling above. Built with `-DSMASH_FINE_1K_CLASSES=ON`: 60, with 16 per doubling between 1 and 2 KiB |
 | `kMaxArenas` | 128 | Upper bound on call-site arenas |
 | `kMaxCompressorWorkers` | 32 | Size of the compressor's worker pool; the run-time cap is `SMASH_MAX_WORKERS` (default `clamp(nproc/4, 8, 32)`) |
 | `kCompressStoreShards` | 8 | Lock shards in the compressed-page store |

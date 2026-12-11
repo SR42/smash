@@ -2021,6 +2021,17 @@ int smash_cgroup_info(int* level, long long* headroom_bytes, uint64_t counters[4
     return ok ? 0 : -1;
 }
 
+// Test hook (not public API): keep-warm passes made between ticks
+// (SMASH_CGROUP_WARM_MS; tests/cgroup_policy_test.cpp). -1: the policy is off.
+extern "C" __attribute__((visibility("default")))
+int smash_cgroup_warm_info(uint64_t* sub_passes) {
+    smash::CompressorThread::CgroupInfo c;
+    auto* heap = SmashRedirect::getHeap();
+    const bool ok = heap && heap->cgroupInfo(&c);
+    if (sub_passes) *sub_passes = c.warm_sub_passes;
+    return ok ? 0 : -1;
+}
+
 // Diagnostic / test hook (not public API): where the slab table is, its size,
 // and how much of it belongs to the arenas this process uses
 // (tests/slab_table_test.cpp).

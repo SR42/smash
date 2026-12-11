@@ -1590,7 +1590,7 @@ class CompressorThread {
         uint8_t next = 0;
     };
 
-    static constexpr size_t kResChunk = 64;
+    static constexpr size_t kResChunk = 512;
     struct CompressWorker {
         SpanCache span_cache;
         void* lz4_state = nullptr;
@@ -10435,6 +10435,7 @@ private:
                 if (now >= deadline_ns) break;
                 const uint64_t left = deadline_ns - now;
                 usleep(static_cast<useconds_t>((left < kSleepNs ? left : kSleepNs) / 1000 + 1));
+                self->maybeSubTickWarm();   // SMASH_CGROUP_WARM_MS
                 // A kill-switch request, or a drain with pages left: now,
                 // not at the next interval.
                 if (monoNs() + kSleepNs < deadline_ns && self->killSwitchWakes()) [[unlikely]] {
@@ -10830,10 +10831,8 @@ public:
     static constexpr uint32_t kProfileFlagExternalHot = 1;
 
     static const char* profileFilePath() {
-        static const char* p = []{
-            const char* v = getenv("SMASH_PROFILE_FILE");
-            return (v && v[0]) ? v : nullptr;
-        }();
+        // A copy: the path is read again when the profile is saved at exit.
+        static const char* p = bootstrapEnv("SMASH_PROFILE_FILE");
         return p;
     }
 
@@ -11106,7 +11105,7 @@ public:
         cfg_spill_pageout_ = v && v[0] == '1';
         v = std::getenv("SMASH_SPILL_MAX_MB");
         cfg_spill_max_mb_ = v ? std::atol(v) : 1024L;
-        cfg_spill_dir_ = std::getenv("SMASH_SPILL_DIR");  // may be null
+        cfg_spill_dir_ = bootstrapEnv("SMASH_SPILL_DIR");  // may be null; a copy (bootstrapEnv)
         // The function-local statics that read the environment, initialized
         // here by calling their functions: reading the variable alone (what
         // this did) initialized none of them, and each was read at its first
@@ -11591,10 +11590,10 @@ public:
             const CgroupInfo c = self->cgroupInfo();
             n += smash::safe_snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
                 "[smash cgroup] level=%d headroom_mb=%lld pressure_ticks=%llu skipped=%llu"
-                " warm_pages=%llu readback_pages=%llu\n",
+                " warm_pages=%llu readback_pages=%llu warm_sub=%llu\n",
                 c.level, (long long)(c.headroom >> 20), (unsigned long long)c.pressure_ticks,
                 (unsigned long long)c.skipped, (unsigned long long)c.warm_pages,
-                (unsigned long long)c.readback_pages);
+                (unsigned long long)c.readback_pages, (unsigned long long)c.warm_sub_passes);
             if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
         }
         // Cast to void to silence -Wunused-result on glibc (write is
@@ -12207,7 +12206,7 @@ public:
             obs_stage_ = nullptr;   // compressPage declines every page (observe_ stays set)
             return;
         }
-        cfg_observe_report_ = std::getenv("SMASH_OBSERVE_REPORT");
+        cfg_observe_report_ = bootstrapEnv("SMASH_OBSERVE_REPORT");
         if (const char* e = std::getenv("SMASH_OBSERVE_INTERVAL")) {
             const int v = std::atoi(e);
             cfg_observe_interval_ = v < 0 ? 0 : v;
@@ -12818,16 +12817,29 @@ private:
     std::atomic<uint64_t> cg_swapin_pages_{0};
     int cfg_cgroup_ = -1;                    // SMASH_CGROUP: -1 on when capped, 0 off, 1 on and say so
     const char* cfg_cgroup_root_ = nullptr;  // SMASH_CGROUP_ROOT: the cgroup's directory (tests)
-    bool cfg_cgroup_skip_swapped_ = true;    // SMASH_CGROUP_SKIP_SWAPPED=0
+    // SMASH_CGROUP_WARM_MS=N: at a pressure level, the stores are kept warm
+    // every N ms between ticks too (from upstream #135; maybeSubTickWarm).
+    // Off unless set: upstream's default is 20. A level is the steady state
+    // of a container whose page cache fills its limit, and there this costs
+    // up to a tenth of a CPU for as long as the process runs, whether or not
+    // the container has swap for a store page to go to.
+    uint32_t cfg_cgroup_warm_ms_ = 0;
+    bool cg_warm_between_ = false;           // this tick's decision
+    uint64_t cg_warm_next_ns_ = 0;           // no pass between ticks before this
+    std::atomic<uint64_t> cg_warm_sub_passes_{0};
     bool cfg_cgroup_warm_ = true;            // SMASH_CGROUP_WARM=0
     bool cfg_cgroup_swapin_ = true;          // SMASH_CGROUP_SWAPIN=0
 
     void cgroupInit() {
         const char* v = std::getenv("SMASH_CGROUP");
         cfg_cgroup_ = !v || !*v ? -1 : (v[0] == '0' ? 0 : 1);
-        cfg_cgroup_root_ = std::getenv("SMASH_CGROUP_ROOT");
+        cfg_cgroup_root_ = bootstrapEnv("SMASH_CGROUP_ROOT");
         v = std::getenv("SMASH_CGROUP_SKIP_SWAPPED");
-        cfg_cgroup_skip_swapped_ = !(v && v[0] == '0');
+        // 0 never / 1 at a pressure level / 2 whenever a limit is found.
+        if (v && v[0] >= '0' && v[0] <= '2' && !v[1])
+            cg_params_.skip_swapped = static_cast<uint8_t>(v[0] - '0');
+        v = std::getenv("SMASH_CGROUP_WARM_MS");
+        if (v && *v) cfg_cgroup_warm_ms_ = std::atoi(v) > 0 ? static_cast<uint32_t>(std::atoi(v)) : 0;
         v = std::getenv("SMASH_CGROUP_WARM");
         cfg_cgroup_warm_ = !(v && v[0] == '0');
         v = std::getenv("SMASH_CGROUP_SWAPIN");
@@ -12843,6 +12855,8 @@ private:
         cg_active_ = cfg_cgroup_ != 0 && cg_mon_.init(cfg_cgroup_root_);
         cg_level_ = cgroup::Pressure::kNone;
         cg_hold_ = 0;
+        cg_warm_between_ = false;
+        cg_warm_next_ns_ = 0;
         cg_skip_nonresident_.store(false, std::memory_order_relaxed);
         cg_level_pub_.store(cg_active_ ? 0 : -1, std::memory_order_relaxed);
         if (cfg_cgroup_ == 1) {
@@ -12863,8 +12877,9 @@ private:
         cg_level_ = d.level;
         cg_level_pub_.store(static_cast<int>(d.level), std::memory_order_relaxed);
         cg_headroom_pub_.store(cg_last_.headroom, std::memory_order_relaxed);
-        cg_skip_nonresident_.store(d.skip_nonresident && cfg_cgroup_skip_swapped_, std::memory_order_relaxed);
+        cg_skip_nonresident_.store(d.skip_nonresident, std::memory_order_relaxed);
         if (d.level != cgroup::Pressure::kNone) cg_pressure_ticks_.fetch_add(1, std::memory_order_relaxed);
+        cg_warm_between_ = d.warm_between_ticks && cfg_cgroup_warm_;
         if (!d.keep_warm || !cfg_cgroup_warm_) return;
         // Room above half the warm threshold may be spent on reading back
         // store pages the kernel swapped out earlier: half of it, so that
@@ -12875,24 +12890,62 @@ private:
             const int64_t spare = cg_last_.headroom - warm_at / 2;
             if (spare > 0) budget = static_cast<size_t>(spare / 2) / kPageSize;
         }
-        size_t warm = 0, asked = 0;
+        size_t asked = 0;
+        cg_warm_pages_.fetch_add(warmStores(budget, &asked), std::memory_order_relaxed);
+        cg_swapin_pages_.fetch_add(asked, std::memory_order_relaxed);
+    }
+
+    // keepWarm over every store: the shared one and each node's. Returns the
+    // pages read; *asked: the store pages asked back, of at most `budget`.
+    size_t warmStores(size_t budget, size_t* asked) {
+        size_t warm = 0;
+        *asked = 0;
         auto one = [&](CompressStore* st) {
             if (!st) return;
             size_t a = 0;
-            warm += st->keepWarm(budget > asked ? budget - asked : 0, &a);
-            asked += a;
+            warm += st->keepWarm(budget > *asked ? budget - *asked : 0, &a);
+            *asked += a;
         };
         one(store_);
 #if defined(__linux__)
         for (uint32_t n = 0; n < vm::kMaxNumaNodes; ++n)
             if (NodeGroup* g = __atomic_load_n(&node_groups_[n], __ATOMIC_ACQUIRE)) one(g->store);
 #endif
-        cg_warm_pages_.fetch_add(warm, std::memory_order_relaxed);
-        cg_swapin_pages_.fetch_add(asked, std::memory_order_relaxed);
+        return warm;
+    }
+
+    // SMASH_CGROUP_WARM_MS=N (from upstream #135): at a pressure level the
+    // stores' resident pages are read every N ms between ticks as well. A
+    // cgroup at its limit has its reclaimer go round the whole LRU in well
+    // under a second, so the young bit a tick sets is gone long before the
+    // next one. Called from the coordinator's sleep; resident pages only,
+    // nothing is asked back (that is the tick's, within its budget), and
+    // like everything of the policy nothing while the switch is off.
+    //
+    // This branch's: a pass is followed by a pause of nine times what it
+    // took, so the coordinator spends at most a tenth of its time here
+    // whatever the stores' size (a pass is a mincore and a read per store
+    // page), and every store is covered, the nodes' too.
+    void maybeSubTickWarm() {
+        if (!cg_warm_between_ || cfg_cgroup_warm_ms_ == 0) [[likely]] return;
+        if (!cg_active_ || ks_disabled_.load(std::memory_order_relaxed)) return;
+        if (paused_.load(std::memory_order_relaxed)) return;
+        const uint64_t t0 = monoNs();
+        if (t0 < cg_warm_next_ns_) return;
+        size_t asked = 0;
+        cg_warm_pages_.fetch_add(warmStores(0, &asked), std::memory_order_relaxed);
+        cg_warm_sub_passes_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t t1 = monoNs();
+        const uint64_t period = static_cast<uint64_t>(cfg_cgroup_warm_ms_) * 1000000ull;
+        const uint64_t pause = (t1 - t0) * 9;
+        cg_warm_next_ns_ = t0 + period > t1 + pause ? t0 + period : t1 + pause;
     }
 
     // Is page i in memory? mincore over a kResChunk-page window of the
-    // arena, kept per worker for the tick: one call per window. A page
+    // arena, kept per worker for the tick: one call per window (512 pages:
+    // skipping whenever a limit is found asks about every absent page every
+    // tick, and at 64 pages a window the calls for a block never written
+    // cost 6.5 ms a tick per GiB, 2.4 now). A page
     // outside the arena is asked for alone. A mincore that fails says
     // "resident": only a page the kernel has said is out is skipped.
     bool pageResident([[maybe_unused]] size_t i, [[maybe_unused]] CompressWorker& worker) {
@@ -12924,6 +12977,7 @@ public:
         int level = -1;                 // -1 policy off, else cgroup::Pressure
         int64_t headroom = 0;           // bytes, as of the last tick
         uint64_t pressure_ticks = 0, skipped = 0, warm_pages = 0, readback_pages = 0;
+        uint64_t warm_sub_passes = 0;   // keep-warm passes between ticks (SMASH_CGROUP_WARM_MS)
     };
     CgroupInfo cgroupInfo() const {
         CgroupInfo c;
@@ -12933,6 +12987,7 @@ public:
         c.skipped = cg_skipped_nonresident_.load(std::memory_order_relaxed);
         c.warm_pages = cg_warm_pages_.load(std::memory_order_relaxed);
         c.readback_pages = cg_swapin_pages_.load(std::memory_order_relaxed);
+        c.warm_sub_passes = cg_warm_sub_passes_.load(std::memory_order_relaxed);
         return c;
     }
 private:
@@ -13003,8 +13058,7 @@ private:
         cfg_start_disabled_ = v && v[0] == '1';
         v = std::getenv("SMASH_TEST_DECOMP_SHORT");
         cfg_test_decomp_short_ = v && v[0] == '1';
-        v = std::getenv("SMASH_CONTROL_FILE");
-        cfg_control_file_ = (v && *v) ? v : nullptr;
+        cfg_control_file_ = bootstrapEnv("SMASH_CONTROL_FILE");
     }
 
     static void ksDisableSignalHandler(int) { safety::post(safety::kDisable, safety::kReasonSignal); }
@@ -13503,10 +13557,11 @@ private:
 
 public:
     void runStatsInit() {
-        const char* r = std::getenv("SMASH_REPORT");
-        cfg_report_ = (r && *r && std::strcmp(r, "0") != 0) ? r : nullptr;
-        const char* m = std::getenv("SMASH_METRICS_FILE");
-        cfg_metrics_path_ = (m && *m) ? m : nullptr;
+        // Copies, not getenv's pointers: the application may write over its
+        // original environment block before these are used (bootstrapEnv).
+        const char* r = bootstrapEnv("SMASH_REPORT");
+        cfg_report_ = (r && std::strcmp(r, "0") != 0) ? r : nullptr;
+        cfg_metrics_path_ = bootstrapEnv("SMASH_METRICS_FILE");
         if (const char* rp = std::getenv("SMASH_METRICS_RSS_PARTS")) cfg_metrics_rss_parts_ = std::atoi(rp) != 0;
         if (const char* iv = std::getenv("SMASH_METRICS_INTERVAL_SEC")) {
             double sec = std::atof(iv);

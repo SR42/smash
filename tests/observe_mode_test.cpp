@@ -34,6 +34,7 @@
 //     with every read. With read tracking they must not count as cold;
 //   - 8 MiB of random bytes is counted as rejected by the ratio gate.
 
+#include "clobber_env.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -145,6 +146,7 @@ long long statField(const std::string& line, const char* key) {
 }  // namespace
 
 int main() {
+    clobberEnvIfAsked();   // TEST_CLOBBER_ENV=1: the *_clobbered_env tests
     const char* report = getenv("SMASH_OBSERVE_REPORT");
     const char* mode = getenv("SMASH_MODE");
     if (!report || !mode || strcmp(mode, "observe") != 0) {

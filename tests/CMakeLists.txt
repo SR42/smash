@@ -804,6 +804,10 @@ function(add_observe_mode_test test_name large_only)
 endfunction()
 add_observe_mode_test(test_observe_full 0)
 add_observe_mode_test(test_observe_large_only 1)
+# The same after the program has moved its environment and written over the
+# old one, as one that sets its process title does (clobber_env.h): the JSON
+# report must still go to SMASH_OBSERVE_REPORT's path.
+add_observe_mode_test(test_observe_clobbered_env 1 "TEST_CLOBBER_ENV=1")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The same under PROT_READ write tracking (what a kernel without soft-dirty
   # gets: a watched page stays watched and nothing is made PROT_NONE), and
@@ -854,6 +858,27 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# The report and the metrics file after the program has moved its environment
+# and written over the old one (from upstream #135: what setting the process
+# title does in redis, where the metrics file went to ".tmp.<pid>" in the
+# working directory). Both must still land at the paths configured.
+add_test(NAME test_report_clobbered_env
+  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_report.sh
+    $<TARGET_FILE:smash> $<TARGET_FILE:report_test> 0
+    ${CMAKE_CURRENT_BINARY_DIR}/test_report_clobbered_env.d)
+set_tests_properties(test_report_clobbered_env PROPERTIES TIMEOUT 90
+  ENVIRONMENT TEST_CLOBBER_ENV=1)
+# SMASH_PROFILE_FILE under the same treatment (this branch's: upstream #135
+# left this path a pointer into the environment). The profile is saved at
+# exit, long after the program wrote over the block the path was read from.
+if(NOT APPLE)
+  add_test(NAME test_profile_save_clobbered_env
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_profile_save.sh
+      $<TARGET_FILE:smash> $<TARGET_FILE:report_test>
+      ${CMAKE_CURRENT_BINARY_DIR}/test_profile_save_clobbered_env.d)
+  set_tests_properties(test_profile_save_clobbered_env PROPERTIES TIMEOUT 90)
+endif()
+
 # SMASH_CGROUP: a container's memory limit (from upstream #121). The unit
 # test: the parsers, the decision, and the monitor on a fake pod/container
 # tree.
@@ -897,6 +922,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_cgroup_policy_test(test_cgroup_window 1 1 window)
   set_property(TEST test_cgroup_window APPEND PROPERTY
     ENVIRONMENT "SMASH_LARGE_ALLOC_VM_THRESHOLD=65536")
+  # From upstream #135. With half the limit free: pages that are not in
+  # memory are left alone all the same (the default), and with
+  # SMASH_CGROUP_SKIP_SWAPPED=1 they are taken (the control).
+  add_cgroup_policy_test(test_cgroup_skip_always 1 1 skip-always)
+  add_cgroup_policy_test(test_cgroup_skip_pressure 1 1 skip-pressure)
+  set_property(TEST test_cgroup_skip_pressure APPEND PROPERTY
+    ENVIRONMENT "SMASH_CGROUP_SKIP_SWAPPED=1")
+  # SMASH_CGROUP_WARM_MS: the stores are kept warm between ticks at a
+  # pressure level and only there; not without the variable; and
+  # SMASH_CGROUP_WARM=0 switches both off.
+  add_cgroup_policy_test(test_cgroup_warm_subtick 1 1 subtick)
+  set_property(TEST test_cgroup_warm_subtick APPEND PROPERTY
+    ENVIRONMENT "SMASH_CGROUP_WARM_MS=20")
+  add_cgroup_policy_test(test_cgroup_warm_tick_only 1 1 nosub)
+  add_cgroup_policy_test(test_cgroup_warm_off 1 1 nowarm)
+  set_property(TEST test_cgroup_warm_off APPEND PROPERTY
+    ENVIRONMENT "SMASH_CGROUP_WARM=0;SMASH_CGROUP_WARM_MS=20")
 endif()
 
 # smash_hint_cold / smash_hint_hot / smash_get_stats, both modes (from
@@ -1026,6 +1068,15 @@ foreach(lo 0 1)
           "SMASH_DISABLE_SIGNAL=SIGUSR1" "SMASH_ENABLE_SIGNAL=SIGUSR2"
           "SMASH_CONTROL_FILE=${CMAKE_CURRENT_BINARY_DIR}/kill_switch_${mech}${_sfx}.ctl")
   endforeach()
+  # The control file, polled for the whole run, after the program has moved
+  # and overwritten its environment (clobber_env.h).
+  if(NOT lo)
+    smash_add_preload_test(test_kill_switch_file_clobbered_env kill_switch_test
+      ARGS file
+      ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+          "SMASH_DISABLE_SIGNAL=SIGUSR1" "SMASH_ENABLE_SIGNAL=SIGUSR2" "TEST_CLOBBER_ENV=1"
+          "SMASH_CONTROL_FILE=${CMAKE_CURRENT_BINARY_DIR}/kill_switch_file_clobbered_env.ctl")
+  endif()
   # The storm is a read of every page each 150 ms. SMASH_READ_CHECK=0 (this
   # branch): with the read check a page that is read is never compressed, so
   # there is no storm for the watchdog or the budget to act on.

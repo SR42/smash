@@ -132,7 +132,15 @@ static void testCappedSpanLengths() {
         }
     }
     if (kPageSize == 4096) {
-        CHECK(lengthened == 19, "%d classes have a span longer than %d pages (want 19)", lengthened, kMaxSpanPages);
+        // With SMASH_FINE_1K_CLASSES one of the eight added classes is
+        // lengthened too: 1728 B leaves 1664 B of 8 pages (5 %), 128 B of 11.
+        const int want = SMASH_FINE_1K_CLASSES ? 20 : 19;
+        CHECK(lengthened == want, "%d classes have a span longer than %d pages (want %d)", lengthened, kMaxSpanPages, want);
+#if SMASH_FINE_1K_CLASSES
+        CHECK(kSizeClasses[sizeToClass(1728)].size == 1728 && kSizeClasses[sizeToClass(1728)].pages == 11,
+              "1728 B: class of %u B, %u pages (want 1728, 11)",
+              kSizeClasses[sizeToClass(1728)].size, kSizeClasses[sizeToClass(1728)].pages);
+#endif
         auto span = [](size_t size) -> const SizeClassInfo& { return kSizeClasses[sizeToClass(size)]; };
         CHECK(span(4608).pages == 9 && span(4608).objects == 8, "4608 B: %u pages, %u objects (want 9, 8)",
               span(4608).pages, span(4608).objects);
@@ -146,6 +154,16 @@ static void testCappedSpanLengths() {
     }
 }
 
+// A 1 KiB payload with a short header (Redis's 1030 B strings): 1152 B with
+// 8 classes per doubling, 1088 B with SMASH_FINE_1K_CLASSES (from upstream
+// #135).
+static void testOneKibPlusHeader() {
+    const uint32_t want = SMASH_FINE_1K_CLASSES ? 1088 : 1152;
+    CHECK(classSize(sizeToClass(1030)) == want, "1030 B -> %u, want %u",
+          classSize(sizeToClass(1030)), want);
+    CHECK(classSize(sizeToClass(2049)) == 2304, "2049 B -> %u", classSize(sizeToClass(2049)));
+}
+
 // Minimal test runner
 int main() {
     testSizeToClass();
@@ -153,6 +171,7 @@ int main() {
     testSpanInfo();
     testRoundingAboveOneKiB();
     testCappedSpanLengths();
+    testOneKibPlusHeader();
 
     if (failures == 0) {
         fprintf(stderr, "size_classes: all tests passed\n");

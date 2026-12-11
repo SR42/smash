@@ -432,6 +432,16 @@ else()
   message(STATUS "Thread hooks enabled")
 endif()
 
+# Size classes: 16 per doubling between 1 and 2 KiB (step 64) instead of 8
+# (step 128), 60 classes for 52 (from upstream #135). A 1 KiB payload with a
+# short header (Redis's 1 KiB values are 1030-byte strings) then takes 1088
+# bytes, not 1152. A definition for every target: the tests include the
+# size-class headers directly.
+option(SMASH_FINE_1K_CLASSES "16 size classes per doubling in 1-2 KiB" OFF)
+if(SMASH_FINE_1K_CLASSES)
+  add_compile_definitions(SMASH_FINE_1K_CLASSES=1)
+endif()
+
 add_library(smash SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp

@@ -11,6 +11,7 @@
 // interval and exits normally so the atexit report runs. The checker script
 // asserts on the report and the metrics file; this program only checks data.
 
+#include "clobber_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@ static long compressedBytesFromMetrics() {
 }
 
 int main() {
+    clobberEnvIfAsked();   // TEST_CLOBBER_ENV=1: the *_clobbered_env tests
     constexpr size_t kLarge = 2u << 20, kNumLarge = 16;
     constexpr size_t kSmall = 4096, kNumSmall = 256;
     unsigned char* large[kNumLarge];

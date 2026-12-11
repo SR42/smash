@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #ifdef __linux__
@@ -286,6 +287,24 @@ public:
         return false;
     }
 };
+
+// getenv(name) copied into bootstrap memory; nullptr if unset or empty
+// (from upstream #135). For every environment string smash keeps past its
+// start: getenv returns a pointer into the process's original environment
+// block, and a program that sets its process title (redis, nginx, postgres)
+// moves `environ` away and then writes the title over that block. A kept
+// pointer then reads as "" or as a piece of the title: under redis-server the
+// metrics file was written to ".tmp.<pid>" in the working directory and
+// never renamed.
+inline const char* bootstrapEnv(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return nullptr;
+    const size_t n = std::strlen(v) + 1;
+    char* c = static_cast<char*>(BootstrapAlloc::instance().allocate(n, 1));
+    if (!c) return nullptr;
+    std::memcpy(c, v, n);
+    return c;
+}
 
 // How far into its mapping the next large bootstrapArray starts: a whole
 // number of cache lines, a different one for each of 64 arrays in a row.

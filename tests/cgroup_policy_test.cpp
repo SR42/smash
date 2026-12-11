@@ -18,7 +18,7 @@
 //
 // "window" (test_cgroup_window, Linux; SMASH_LARGE_ALLOC_VM_THRESHOLD=64 KiB):
 // a page that was skipped is compressed once it is in memory. One 64 KiB
-// block inside one 64-page window of the arena, never written: skipped for
+// block inside one 512-page window of the arena, never written: skipped for
 // several ticks. Then it is written, and must be compressed while the level
 // still holds. The compressor keeps what mincore said about a window for the
 // rest of the tick; kept longer, a heap this small would never be asked
@@ -41,6 +41,25 @@
 //     the level has decayed to none (10 samples) store pages that are out
 //     are asked back: the read-back counter moves, and the page is still
 //     not read.
+//
+// "skip-always" and "skip-pressure" (test_cgroup_skip_always, the default,
+// and test_cgroup_skip_pressure, SMASH_CGROUP_SKIP_SWAPPED=1; Linux; from
+// upstream #135): the same two blocks with half the limit free, so at level
+// none. By default a page that is not in memory is left alone whenever a
+// limit is found; with =1 only at a pressure level, so here the block never
+// written is taken like any idle page. The second is the control: it shows
+// the scenario is one where the rule decides.
+//
+// "subtick" (test_cgroup_warm_subtick, SMASH_CGROUP_WARM_MS=20; from
+// upstream #135): at the critical level the stores are kept warm between
+// ticks too, many times a second; with 20 % headroom (level none, the
+// store still kept warm) once a tick and not in between. And not while the
+// kill switch is off: the switch is thrown in between, and no pass may be
+// made from the inert state on.
+// "nosub" (test_cgroup_warm_tick_only): without the variable, never between
+// ticks. "nowarm" (test_cgroup_warm_off, SMASH_CGROUP_WARM=0 beside
+// SMASH_CGROUP_WARM_MS=20): not at all.
+//
 // Dropping a store page destroys the blobs on it, so this mode never reads
 // its data again and leaves with _exit. What it cannot show is a page
 // coming back from swap (MADV_WILLNEED does nothing for a dropped page):
@@ -388,6 +407,201 @@ int nonresident(const char* root) {
     fflush(stderr);
     _exit(bad ? 1 : 0);
 }
+
+// A third of every 4 KiB random: blobs of some 1.5 KiB, many store pages.
+void fillMixed(unsigned char* p, size_t n, size_t seed) {
+    fill(p, n, seed);
+    uint64_t x = 88172645463325252ull + seed;
+    for (size_t off = 0; off < n; off += 4096)
+        for (size_t j = 0; j < 1408; ++j) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            p[off + j] = static_cast<unsigned char>(x);
+        }
+}
+bool waitLevel(int want, int tenths) {
+    for (int t = 0; t < tenths; ++t) {
+        if (cg().level == want) return true;
+        usleep(100 * 1000);
+    }
+    return cg().level == want;
+}
+
+// Pages that are not in memory, with half the limit free.
+int skipMode(const char* root, bool always) {
+    const char* name = always ? "skip-always" : "skip-pressure";
+    if (!writeFile(std::string(root) + "/memory.current", "52428800\n")) {
+        fprintf(stderr, "FAIL: cannot rewrite %s/memory.current\n", root);
+        return 1;
+    }
+    // The fixture's directory is at the critical level, and a level holds
+    // for 10 samples after its last trigger.
+    if (!waitLevel(0, 400)) { fprintf(stderr, "FAIL: level %d with half the limit free, want 0\n", cg().level); return 1; }
+    const uint64_t skipped0 = cg().c[1];
+    constexpr size_t kSet = 16u << 20;
+    unsigned char* out = static_cast<unsigned char*>(malloc(kSet));   // never written
+    unsigned char* in = static_cast<unsigned char*>(malloc(kSet));    // written
+    if (!out || !in) return 1;
+    fillMixed(in, kSet, 9);
+    unsigned char* o0 = reinterpret_cast<unsigned char*>((reinterpret_cast<uintptr_t>(out) + g_page - 1) & ~(g_page - 1));
+    const size_t olen = (kSet - static_cast<size_t>(o0 - out)) & ~(g_page - 1);
+    Pages po = pages(o0, olen);
+    if (po.resident_state != po.n) {
+        fprintf(stderr, "FAIL: the block is not in the arena, or its pages are not ACTIVE (%zu of %zu)\n",
+                po.resident_state, po.n);
+        return 1;
+    }
+    if (po.in_core != 0) {
+        fprintf(stderr, "SKIP: %zu of %zu pages of a block never written are in memory\n", po.in_core, po.n);
+        return 77;
+    }
+    Pages pi;
+    for (int t = 0; t < 300; ++t) {
+        usleep(100 * 1000);
+        pi = pages(in, kSet);
+        po = pages(o0, olen);
+        if (pi.compressed == pi.n && (always || po.compressed == po.n)) break;
+    }
+    if (always) sleep(3);   // ticks in which the other block could be taken
+    po = pages(o0, olen);
+    const Cg c = cg();
+    const uint64_t skipped = c.c[1] - skipped0;
+    fprintf(stderr, "cgroup_policy_test %s: level=%d; written: %zu of %zu compressed; never written: "
+                    "%zu compressed, %zu in memory; skipped=%llu\n",
+            name, c.level, pi.compressed, pi.n, po.compressed, po.in_core, (unsigned long long)skipped);
+    int bad = 0;
+    if (c.level != 0) { fprintf(stderr, "FAIL: level %d, want 0\n", c.level); ++bad; }
+    if (pi.compressed != pi.n) {
+        fprintf(stderr, "FAIL: %zu of %zu idle pages that were in memory are compressed\n", pi.compressed, pi.n);
+        ++bad;
+    }
+    if (always) {
+        if (po.resident_state != po.n) {
+            fprintf(stderr, "FAIL: %zu pages that were not in memory were compressed\n", po.n - po.resident_state);
+            ++bad;
+        }
+        if (po.in_core != 0) { fprintf(stderr, "FAIL: %zu pages that were not in memory were brought in\n", po.in_core); ++bad; }
+        if (skipped == 0) { fprintf(stderr, "FAIL: the skipped counter did not move\n"); ++bad; }
+    } else {
+        if (po.compressed != po.n) {
+            fprintf(stderr, "FAIL: SMASH_CGROUP_SKIP_SWAPPED=1 at level none: %zu of %zu absent pages were taken\n",
+                    po.compressed, po.n);
+            ++bad;
+        }
+        if (skipped != 0) { fprintf(stderr, "FAIL: %llu pages skipped at level none\n", (unsigned long long)skipped); ++bad; }
+    }
+    for (size_t off = 0; off < olen; off += g_page)
+        if (o0[off] != 0) { fprintf(stderr, "FAIL: a byte never written reads %d\n", o0[off]); ++bad; break; }
+    if (!bad) fprintf(stderr, "cgroup_policy_test %s: PASS\n", name);
+    return bad ? 1 : 0;
+}
+
+// Keeping the store warm between ticks. kind: 0 SMASH_CGROUP_WARM_MS set,
+// 1 not set, 2 SMASH_CGROUP_WARM=0.
+int subtick(const char* root, int kind) {
+    using WarmFn = int (*)(uint64_t*);
+    const auto warm_info = reinterpret_cast<WarmFn>(dlsym(RTLD_DEFAULT, "smash_cgroup_warm_info"));
+    if (!warm_info) { fprintf(stderr, "FAIL: libsmash lacks smash_cgroup_warm_info\n"); return 1; }
+    constexpr size_t kSet = 16u << 20;
+    unsigned char* in = static_cast<unsigned char*>(malloc(kSet));
+    if (!in) return 1;
+    fillMixed(in, kSet, 3);
+    Pages pi;
+    for (int t = 0; t < 300; ++t) {
+        usleep(100 * 1000);
+        pi = pages(in, kSet);
+        if (pi.compressed == pi.n) break;
+    }
+    if (pi.compressed != pi.n) {
+        fprintf(stderr, "FAIL: %zu of %zu idle pages compressed after 30 s\n", pi.compressed, pi.n);
+        return 1;
+    }
+    auto subs = [&] { uint64_t v = 0; warm_info(&v); return v; };
+    int bad = 0;
+    Cg c0 = cg();
+    uint64_t s0 = subs();
+    sleep(3);
+    Cg c1 = cg();
+    uint64_t s1 = subs();
+    fprintf(stderr, "cgroup_policy_test subtick(%d): critical, 3 s: %llu passes between ticks, %llu pages read, level=%d\n",
+            kind, (unsigned long long)(s1 - s0), (unsigned long long)(c1.c[2] - c0.c[2]), c1.level);
+    if (c1.level != 2) { fprintf(stderr, "FAIL: level %d, want 2\n", c1.level); ++bad; }
+    if (kind == 2) {
+        if (s1 != 0 || c1.c[2] != 0) { fprintf(stderr, "FAIL: SMASH_CGROUP_WARM=0, and the store was read\n"); ++bad; }
+    } else if (kind == 1) {
+        if (s1 != 0) { fprintf(stderr, "FAIL: passes between ticks without SMASH_CGROUP_WARM_MS\n"); ++bad; }
+        if (c1.c[2] == c0.c[2]) { fprintf(stderr, "FAIL: nothing kept warm in 3 ticks\n"); ++bad; }
+    } else {
+        // 20 ms apart is 150 in 3 s; the coordinator sleeps in 10 ms steps,
+        // and the host may be busy. Once a tick would be 3.
+        if (s1 - s0 < 30) { fprintf(stderr, "FAIL: %llu passes between ticks in 3 s, want 30 or more\n", (unsigned long long)(s1 - s0)); ++bad; }
+        // 16 MiB at some 1.5 KiB a page is a store of 1500 pages, and the
+        // three ticks read 4500 by themselves: a pass must read its share.
+        if (c1.c[2] - c0.c[2] < (s1 - s0) * 512) {
+            fprintf(stderr, "FAIL: %llu passes read %llu pages of a store of some 1500\n",
+                    (unsigned long long)(s1 - s0), (unsigned long long)(c1.c[2] - c0.c[2]));
+            ++bad;
+        }
+        if (c1.c[3] != 0) { fprintf(stderr, "FAIL: store pages asked back at the critical level\n"); ++bad; }
+    }
+    if (kind != 0 || bad) {
+        if (!bad) fprintf(stderr, "cgroup_policy_test subtick(%d): PASS\n", kind);
+        return bad ? 1 : 0;
+    }
+    // The kill switch: off means nothing of the policy runs, between ticks
+    // either. The level is still critical (the directory has not changed).
+    {
+        using Toggle = int (*)();
+        const auto off = reinterpret_cast<Toggle>(dlsym(RTLD_DEFAULT, "smash_disable"));
+        const auto on = reinterpret_cast<Toggle>(dlsym(RTLD_DEFAULT, "smash_enable"));
+        if (!off || !on) { fprintf(stderr, "FAIL: libsmash lacks smash_disable/smash_enable\n"); return 1; }
+        off();
+        for (int t = 0; t < 100; ++t) {
+            usleep(100 * 1000);
+            pi = pages(in, kSet);
+            if (pi.compressed == 0 && pi.shadow == 0) break;
+        }
+        usleep(300 * 1000);   // the drain is done; a pass in flight is over
+        s0 = subs();
+        sleep(2);
+        s1 = subs();
+        fprintf(stderr, "cgroup_policy_test subtick: switch off, 2 s: %llu passes between ticks, %zu pages compressed\n",
+                (unsigned long long)(s1 - s0), pi.compressed);
+        if (pi.compressed != 0) { fprintf(stderr, "FAIL: %zu pages still compressed 10 s after smash_disable\n", pi.compressed); ++bad; }
+        if (s1 != s0) { fprintf(stderr, "FAIL: %llu passes between ticks while the kill switch is off\n", (unsigned long long)(s1 - s0)); ++bad; }
+        on();
+        for (int t = 0; t < 300; ++t) {
+            usleep(100 * 1000);
+            pi = pages(in, kSet);
+            if (pi.compressed == pi.n) break;
+        }
+        if (pi.compressed != pi.n) { fprintf(stderr, "FAIL: %zu of %zu pages compressed 30 s after smash_enable\n", pi.compressed, pi.n); ++bad; }
+        s0 = subs();
+        sleep(1);
+        if (subs() == s0) { fprintf(stderr, "FAIL: no pass between ticks after smash_enable, at the critical level\n"); ++bad; }
+        if (bad) return 1;
+    }
+    // 20 % under the limit: no pressure level once the hold is over, and
+    // the store is still kept warm (under 25 %), by the tick alone.
+    if (!writeFile(std::string(root) + "/memory.current", "83886080\n")) {
+        fprintf(stderr, "FAIL: cannot rewrite %s/memory.current\n", root);
+        return 1;
+    }
+    if (!waitLevel(0, 400)) { fprintf(stderr, "FAIL: level %d with 20 %% headroom, want 0\n", cg().level); return 1; }
+    sleep(2);   // a pass in flight when the level changed
+    c0 = cg();
+    s0 = subs();
+    sleep(4);
+    c1 = cg();
+    s1 = subs();
+    pi = pages(in, kSet);
+    fprintf(stderr, "cgroup_policy_test subtick: level none, 4 s: %llu passes between ticks, %llu pages read\n",
+            (unsigned long long)(s1 - s0), (unsigned long long)(c1.c[2] - c0.c[2]));
+    if (s1 != s0) { fprintf(stderr, "FAIL: %llu passes between ticks at level none\n", (unsigned long long)(s1 - s0)); ++bad; }
+    if (c1.c[2] == c0.c[2]) { fprintf(stderr, "FAIL: the tick kept nothing warm with 20 %% headroom\n"); ++bad; }
+    if (pi.compressed != pi.n) { fprintf(stderr, "FAIL: the block did not stay compressed (%zu of %zu)\n", pi.compressed, pi.n); ++bad; }
+    if (!bad) fprintf(stderr, "cgroup_policy_test subtick: PASS\n");
+    return bad ? 1 : 0;
+}
 #endif
 
 }  // namespace
@@ -450,5 +664,13 @@ int main(int argc, char** argv) {
         return 77;
 #endif
     }
+#ifdef __linux__
+    if (argc > 1 && !strcmp(argv[1], "skip-always")) return skipMode(root, true);
+    if (argc > 1 && !strcmp(argv[1], "skip-pressure")) return skipMode(root, false);
+    if (argc > 1 && !strcmp(argv[1], "subtick")) return subtick(root, 0);
+    if (argc > 1 && !strcmp(argv[1], "nosub")) return subtick(root, 1);
+    if (argc > 1 && !strcmp(argv[1], "nowarm")) return subtick(root, 2);
+#endif
+    if (argc > 1) { fprintf(stderr, "FAIL: unknown mode %s\n", argv[1]); return 1; }
     return basic(mode);
 }

@@ -19,7 +19,12 @@ inline constexpr int kPageShift = (kPageSize == 16384) ? 14 : 12;
 
 // ── Size classes ─────────────────────────────────────────────────────────────
 inline constexpr size_t kMaxSmallSize = 16384;
-inline constexpr int kNumClasses = 52;
+#ifndef SMASH_FINE_1K_CLASSES
+#define SMASH_FINE_1K_CLASSES 0
+#endif
+// SMASH_FINE_1K_CLASSES=1 (build option, from upstream #135): 16 classes per
+// doubling between 1 and 2 KiB, where there are 8.
+inline constexpr int kNumClasses = SMASH_FINE_1K_CLASSES ? 60 : 52;
 inline constexpr size_t kMinAlignment = 16;
 
 // SMASH_ALIGN_SLAB: serve an aligned small allocation from the slab class
