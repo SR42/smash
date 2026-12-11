@@ -329,6 +329,14 @@ inline constexpr uint8_t kWipeOnFork = 2;  // MADV_WIPEONFORK, until MADV_KEEPON
 inline constexpr uint8_t kDontFork = 4;    // MADV_DONTFORK, until MADV_DOFORK
 inline constexpr uint8_t kGuard = 8;       // MADV_GUARD_INSTALL, until MADV_GUARD_REMOVE
 inline constexpr uint8_t kUffd = 16;       // UFFDIO_REGISTER, until UFFDIO_UNREGISTER
+// The word a page's hold is kept in: the reasons above in its low byte,
+// then how many threads are blocked on a pthread or semaphore object on
+// the page (pinWaitPage), and in the top byte the fork generation that
+// count was taken in.
+inline constexpr uint32_t kReasons = 0xff;
+inline constexpr uint32_t kWaitOne = 1u << 8;
+inline constexpr uint32_t kWaitMask = 0xffffu << 8;
+inline constexpr unsigned kGenShift = 24;
 }  // namespace hold
 
 class CompressorThread {
@@ -422,9 +430,29 @@ class CompressorThread {
     // kernel's that a compressed page breaks (holdRange; the bits are
     // hold::k*). Never compressed while a bit is set; cleared when the page
     // is freed. Zero pages nobody reads until the first hold (hold_on_).
-    uint8_t* hold_ = nullptr;
+    // Above the bits, the count of threads waiting on the page (wait pins,
+    // pinWaitPage): held like any other while the count is this process's.
+    uint32_t* hold_ = nullptr;
+    uint32_t hold_gen_ = 0;             // 0..255, one more in a fork child
     std::atomic<bool> hold_on_{false};
+    // A reason bit has been set (holdRange): what a free looks at. Not
+    // hold_on_, which the first thread to wait on a heap object sets in
+    // most programs with threads, and a free has nothing to do for a count.
+    std::atomic<bool> hold_bits_on_{false};
     std::atomic<size_t> held_pages_{0};
+    bool waitPinnedWord(uint32_t w) const {
+        return (w & hold::kWaitMask) != 0 && (w >> hold::kGenShift) == hold_gen_;
+    }
+    // Is page i held (a reason bit, or a waiter of this process)? Callers
+    // have looked at hold_on_.
+    bool held(size_t i) const {
+        const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        return w != 0 && ((w & hold::kReasons) != 0 || waitPinnedWord(w));
+    }
+    bool waitPinned(size_t i) const {
+        const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        return w != 0 && waitPinnedWord(w);
+    }
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
     // init(), since it is used on the fault path.
@@ -1929,6 +1957,7 @@ public:
     // Without this, the singleton's startCompression() CAS fails (because
     // compression_started_ is true) and the child runs with no compressor.
     void resetForFork() {
+        hold_gen_ = (hold_gen_ + 1) & 0xff;   // the parent's waiters are not here (pinWaitPage)
         running_.store(false, std::memory_order_release);
         // A start() on another thread at the fork does not exist here.
         starting_.store(0, std::memory_order_release);
@@ -3296,7 +3325,7 @@ private:
         for (size_t q = b; q < b + kUnitPages; ++q) {
             if (q == environ_page_idx_ || states_->get(q) != PageState::ACTIVE || cold_count_[q] < floor)
                 return false;
-            if (hold_on_.load(std::memory_order_relaxed) && __atomic_load_n(&hold_[q], __ATOMIC_RELAXED))
+            if (hold_on_.load(std::memory_order_relaxed) && held(q))
                 return false;   // a held page: the unit stays as it is (compressPage refuses it too)
             uint32_t pf = floor, ef = floor;
             if (const int skip = phase2Floors(q, worker, floor, backoff_enabled, pf, ef)) {
@@ -3589,7 +3618,7 @@ private:
                 return;
             // Held by a call of the application's (holdRange): not armed,
             // not watched, not compressed.
-            if (holds && __atomic_load_n(&hold_[i], __ATOMIC_RELAXED)) [[unlikely]] return;
+            if (holds && held(i)) [[unlikely]] return;
             // Observe mode: compressed already, as far as a run goes; it
             // would be COMPRESSED until an access, so no second snapshot.
             if (obs_stage_ && obs_stage_[i].load(std::memory_order_relaxed) != kObsNone) return;
@@ -3930,6 +3959,19 @@ private:
                 SyscallTimer t(pc_.sc_p2_mprotect_us);
                 vm::protectPages(base, (k - seg) * kPageSize, true, false);  // PROT_READ
             }
+            // Made with no page lock held, like the reclaim phase's
+            // look-ahead: a page a waiter has pinned and taken out of
+            // shadow since it was compressed is writable again
+            // (pinWaitPage; the kernel may have to write its futex word).
+            if (hold_on_.load(std::memory_order_relaxed)) {
+                for (size_t q = seg; q < k; ++q) {
+                    if (!waitPinned(pg[q])) continue;
+                    locks_->lock(pg[q]);
+                    if (states_->get(pg[q]) == PageState::ACTIVE)
+                        if (void* aq = vm_->pageAddress(pg[q])) (void)makeResidentPageWritable(pg[q], aq);
+                    locks_->unlock(pg[q]);
+                }
+            }
             seg = k;
         }
     }
@@ -4042,6 +4084,21 @@ private:
     void armReadBatch(const size_t* pages, size_t n) {
         if (n == 0 || observe_) return;   // observe mode never makes a page PROT_NONE
         for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
+        // The claims, one barrier, then the holds: a page that became held
+        // since Phase 2 looked is given back (a waiter's pin: pinWaitPage
+        // has the other half).
+        bool ok[kReadArmBatch];
+        for (size_t k = 0; k < n; ++k)
+            ok[k] = vm_->pageAddress(pages[k]) != nullptr &&
+                    states_->transition(pages[k], PageState::ACTIVE, PageState::ACTIVE_MONITORING);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (hold_on_.load(std::memory_order_relaxed)) {
+            for (size_t k = 0; k < n; ++k) {
+                if (!ok[k] || !held(pages[k])) continue;
+                states_->transition(pages[k], PageState::ACTIVE_MONITORING, PageState::ACTIVE);
+                ok[k] = false;
+            }
+        }
         size_t seg = 0;
         bool open = false;
         uintptr_t expect = 0;
@@ -4061,13 +4118,11 @@ private:
         };
         for (size_t k = 0; k < n; ++k) {
             const auto addr = reinterpret_cast<uintptr_t>(vm_->pageAddress(pages[k]));
-            const bool ok = addr != 0 &&
-                states_->transition(pages[k], PageState::ACTIVE, PageState::ACTIVE_MONITORING);
-            if (open && (!ok || addr != expect || pages[k] != pages[k - 1] + 1)) {
+            if (open && (!ok[k] || addr != expect || pages[k] != pages[k - 1] + 1)) {
                 arm(seg, k);
                 open = false;
             }
-            if (!ok) continue;
+            if (!ok[k]) continue;
             if (!open) { seg = k; open = true; }
             expect = addr + kPageSize;
         }
@@ -4136,7 +4191,8 @@ private:
         if (observe_) return;             // observe mode never makes a page PROT_NONE
         if (!chargeVmaBudget(2)) return;  // VMA budget spent: stay PROT_READ
         locks_->lock(page_idx);
-        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING) {
+        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING &&
+            !(hold_on_.load(std::memory_order_relaxed) && held(page_idx))) {   // see armReadBatch
             void* page_addr = vm_->pageAddress(page_idx);
             pc_.p2_mprotect.fetch_add(1, std::memory_order_relaxed);
             SyscallTimer t(pc_.sc_p2_mprotect_us);
@@ -4204,6 +4260,10 @@ private:
     void flushPhase3Run(size_t run_start, size_t run_end, uint64_t* syscalls = nullptr) {
         if (run_end <= run_start) return;
         bool any_ok = false;
+        // After phase3Range's claims of the run, before the look at the
+        // counts below (pinWaitPage).
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const bool pins = hold_on_.load(std::memory_order_relaxed);
         auto armSegment = [&](size_t a, size_t b) {
             void* base = vm_->pageAddress(a);
             if (!base) return;
@@ -4218,6 +4278,19 @@ private:
             }
             if (armed) {
                 any_ok = true;
+                // The pages' locks were not held across the mprotect: a
+                // waiter's pin taken since the look below found the page
+                // writable and left it so (pinWaitPage).
+                if (pins) {
+                    for (size_t k = a; k < b; ++k) {
+                        if (!waitPinned(k)) continue;
+                        locks_->lock(k);
+                        if (void* pa = vm_->pageAddress(k); pa && makeResidentPageWritable(k, pa) &&
+                            states_->get(k) == PageState::ACTIVE_MONITORING)
+                            states_->set(k, PageState::ACTIVE);
+                        locks_->unlock(k);
+                    }
+                }
                 return;
             }
             // Budget spent, or mprotect failed (ENOMEM near vm.max_map_count):
@@ -4233,7 +4306,13 @@ private:
         uintptr_t expect = 0;
         for (size_t k = run_start; k < run_end; ++k) {
             locks_->lock(k);
-            const bool ok = states_->get(k) == PageState::ACTIVE_MONITORING;
+            bool ok = states_->get(k) == PageState::ACTIVE_MONITORING;
+            if (ok && pins && waitPinned(k)) {
+                // A thread waits on the page: it stays writable, the kernel
+                // may write a futex word (a PI lock) as well as read it.
+                states_->set(k, PageState::ACTIVE);
+                ok = false;
+            }
             locks_->unlock(k);
             const auto addr = reinterpret_cast<uintptr_t>(vm_->pageAddress(k));
             if (seg != ~size_t{0} && (!ok || addr == 0 || addr != expect)) {
@@ -4440,6 +4519,7 @@ private:
     void escalateBatch(const size_t* pages, size_t n) {
         if (n == 0 || observe_) return;   // observe mode never makes a page PROT_NONE
         for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
+        const bool holds = hold_on_.load(std::memory_order_relaxed);   // see armReadBatch
         size_t seg = 0;
         bool open = false;
         uintptr_t expect = 0;
@@ -4452,7 +4532,8 @@ private:
             vm::protectPages(base, (b - a) * kPageSize, false, false);  // PROT_NONE
         };
         for (size_t k = 0; k < n; ++k) {
-            const bool ok = states_->get(pages[k]) == PageState::ACTIVE_MONITORING;
+            const bool ok = states_->get(pages[k]) == PageState::ACTIVE_MONITORING &&
+                            !(holds && held(pages[k]));
             const auto addr = reinterpret_cast<uintptr_t>(vm_->pageAddress(pages[k]));
             if (open && (!ok || addr == 0 || addr != expect || pages[k] != pages[k - 1] + 1)) {
                 arm(seg, k);
@@ -4543,8 +4624,7 @@ private:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if ((hint_on_.load(std::memory_order_relaxed) &&
              __atomic_load_n(&hint_cold_[page_idx], __ATOMIC_RELAXED) == kHintHot) ||
-            (hold_on_.load(std::memory_order_relaxed) &&
-             __atomic_load_n(&hold_[page_idx], __ATOMIC_RELAXED))) [[unlikely]] {
+            (hold_on_.load(std::memory_order_relaxed) && held(page_idx))) [[unlikely]] {
             if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
             cold_count_[page_idx] = 0;
             states_->set(page_idx, back);
@@ -6910,6 +6990,13 @@ private:
                     locks_->unlock(i);
                     continue;
                 }
+                // Held since it was compressed: whoever holds it is about
+                // to take the copy away (hintRestore), so no frame is
+                // dropped for it to bring back.
+                if (hold_on_.load(std::memory_order_relaxed) && held(i)) [[unlikely]] {
+                    locks_->unlock(i);
+                    continue;
+                }
 
                 // Set PROT_READ to catch any concurrent writes during
                 // verification. A write between now and PROT_NONE would
@@ -6970,6 +7057,18 @@ private:
                         continue;
                     }
                     armed_hi = i + n;
+                    // The pages ahead were armed without their locks. One
+                    // that a waiter has pinned and taken out of shadow in
+                    // between is made writable again (pinWaitPage).
+                    if (n > 1 && hold_on_.load(std::memory_order_relaxed)) {
+                        for (size_t q = i + 1; q < i + n; ++q) {
+                            if (!waitPinned(q)) continue;
+                            locks_->lock(q);
+                            if (states_->get(q) == PageState::ACTIVE)
+                                if (void* aq = vm_->pageAddress(q)) (void)makeResidentPageWritable(q, aq);
+                            locks_->unlock(q);
+                        }
+                    }
                 }
 
                 // If the state was changed by a concurrent fault handler
@@ -10640,6 +10739,13 @@ public:
     // Test hook (test_compression's testReclaimRange): Phase B over one page
     // range, as one worker runs it, ignoring the reclaim delay.
     void reclaimShadowRangeForTest(size_t start, size_t end) { reclaimShadowRange(start, end, 0); }
+    // Test hooks: the paths that protect a page that is ACTIVE or watched,
+    // one at a time (testWaitPins).
+    bool readCheckArraysForTest() const { return read_armed_ && arm_cc_; }
+    void armReadBatchForTest(const size_t* pages, size_t n) { armReadBatch(pages, n); }
+    void escalateForTest(size_t i) { escalateToDeepMonitoring(i); }
+    void escalateBatchForTest(const size_t* pages, size_t n) { escalateBatch(pages, n); }
+    void flushPhase3RunForTest(size_t a, size_t b) { flushPhase3Run(a, b); }
     // Test hook (test_compression's testNominalTicks): is page `i` watched for
     // reads by a verified idle mark (escalateToDeepMonitoring)? It is then
     // PROT_READ, not PROT_NONE.
@@ -10676,7 +10782,7 @@ public:
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
         cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         hint_cold_ = bootstrapArray<uint8_t>(max_pages);
-        hold_ = bootstrapArray<uint8_t>(max_pages);
+        hold_ = bootstrapArray<uint32_t>(max_pages);
         // Migration hints: untouched zero pages until something asks.
         restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
@@ -14805,11 +14911,12 @@ public:
         if (hi <= b || lo >= e) return;
         const uintptr_t a = lo <= b ? b : lo & ~pm;
         const uintptr_t end = hi >= e ? e : (hi + pm) & ~pm;
+        if (!hold_bits_on_.load(std::memory_order_relaxed)) hold_bits_on_.store(true, std::memory_order_seq_cst);
         if (!hold_on_.load(std::memory_order_relaxed)) hold_on_.store(true, std::memory_order_seq_cst);
         for (uintptr_t p = a; p < end; p += kPageSize) {
             const size_t i = (p - b) / kPageSize;
             if (states_->get(i) == PageState::EMPTY) continue;
-            if (__atomic_fetch_or(&hold_[i], bits, __ATOMIC_RELAXED) == 0)
+            if ((__atomic_fetch_or(&hold_[i], uint32_t{bits}, __ATOMIC_RELAXED) & hold::kReasons) == 0)
                 held_pages_.fetch_add(1, std::memory_order_relaxed);
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -14825,9 +14932,9 @@ public:
         const uintptr_t end = hi >= e ? e : (hi + pm) & ~pm;
         for (uintptr_t p = a; p < end; p += kPageSize) {
             const size_t i = (p - b) / kPageSize;
-            const uint8_t h = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+            const uint32_t h = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
             if (!(h & bits)) continue;
-            if (__atomic_and_fetch(&hold_[i], static_cast<uint8_t>(~bits), __ATOMIC_RELAXED) == 0)
+            if ((__atomic_and_fetch(&hold_[i], ~uint32_t{bits}, __ATOMIC_RELAXED) & hold::kReasons) == 0)
                 held_pages_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
@@ -14863,7 +14970,9 @@ public:
         u = {};
     }
     void dropHold(size_t i, HoldUndo& u) {
-        const uint8_t h = __atomic_exchange_n(&hold_[i], uint8_t{0}, __ATOMIC_RELAXED);
+        // (A waiter's count stays: its thread takes it back, block or no block.)
+        const uint8_t h = static_cast<uint8_t>(
+            __atomic_fetch_and(&hold_[i], ~hold::kReasons, __ATOMIC_RELAXED) & hold::kReasons);
         if (!h) return;
         held_pages_.fetch_sub(1, std::memory_order_relaxed);
         if (!(h & (hold::kDontFork | hold::kWipeOnFork | hold::kGuard))) return;
@@ -14871,6 +14980,93 @@ public:
         if (!u.n) u.lo = i;
         ++u.n;
         u.bits |= h;
+    }
+
+    // ── Wait pins (interface from upstream #146) ────────────────────────
+    // A thread blocked in a futex wait runs nothing, and when the wait is
+    // interrupted (a handled signal, a group stop, a ptrace attach) the
+    // kernel starts it again by itself and reads the futex word again, in
+    // kernel mode. On a page that is PROT_NONE that read fails, no signal
+    // is raised for smash's handler to answer, the futex call returns
+    // EFAULT and glibc aborts ("The futex facility returned an unexpected
+    // error code"); a PI futex needs the word writable too. The wrappers of
+    // the pthread and semaphore waits (linux_syscall_wrappers.cpp,
+    // waitpin::Guard) pin the pages of the object for as long as the wait
+    // lasts.
+    //
+    // A pin is a hold that is counted: compressPage, Phase 2 and a unit
+    // refuse the page as they refuse any held page. What a hold does not
+    // need and a pin does is to keep the page out of every watch that
+    // protects it. The protocol is the hot mark's: the count, a full
+    // barrier, then the state here; the state (every way out of ACTIVE is a
+    // CAS), a full barrier, then the count on the other side (compressPage,
+    // armReadBatch, flushPhase3Run, which also looks once more after its
+    // mprotect, made with no page lock held). So either that side sees the
+    // count and leaves the page alone, or this one sees a page that is not
+    // ACTIVE and waits for the page's lock (pinSettle): what is compressed
+    // comes back as for a hot hint, and a write (an atomic add of zero)
+    // takes any protection through the fault handler. A page seen ACTIVE
+    // needs nothing: a protection left on it from before is taken off by
+    // the waiter's own look at the futex word, in user mode, which every
+    // wait begins with. (With the count taken under the page's lock instead
+    // a mutex four threads fight over measured the same, 60.5 against 61.7 M
+    // lock/unlock pairs a second: what a contended lock pays is the
+    // wrapper's try, see there.)
+    //
+    // Arena pages and tracked external ones. A fork child starts another
+    // generation: the counts of the parent's waiters, which the child has
+    // no threads to take back, mean nothing there.
+    // False: not a live page of smash's, nothing to take back.
+    bool pinWaitPage(uintptr_t addr, size_t& idx_out) {
+        if (!vm_ || !states_ || !locks_ || !hold_ || !vm_->contains(addr)) return false;
+        const size_t i = vm_->pageIndex(addr);
+        if (i >= vm_->totalPages()) return false;
+        if (!hold_on_.load(std::memory_order_relaxed)) [[unlikely]]
+            hold_on_.store(true, std::memory_order_seq_cst);
+        uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        for (;;) {
+            const uint32_t n = waitPinnedWord(w) ? (w & hold::kWaitMask) : 0;
+            if (n == hold::kWaitMask) return false;   // 65535 waiters: theirs keep the page
+            const uint32_t nw = (w & hold::kReasons) | (n + hold::kWaitOne) | (hold_gen_ << hold::kGenShift);
+            if (__atomic_compare_exchange_n(&hold_[i], &w, nw, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                break;
+        }
+#if !defined(__x86_64__)
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // (x86: the locked exchange is one)
+#endif
+        idx_out = i;
+        if (states_->get(i) == PageState::ACTIVE) [[likely]] return true;
+        return pinSettle(i, addr);
+    }
+    __attribute__((noinline)) bool pinSettle(size_t i, uintptr_t addr) {
+        locks_->lock(i);                  // whoever is changing the page has finished
+        const PageState st = states_->get(i);
+        locks_->unlock(i);
+        if (st == PageState::EMPTY) {
+            unpinWaitPage(i);
+            return false;
+        }
+        // Quietly: the thread has just used the object, so the page is
+        // compressed only if that raced with the compressor.
+        if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW) (void)hintRestore(i);
+        vm::touchByteWritable(addr);
+        return true;
+    }
+    void unpinWaitPage(size_t i) {
+        if (!vm_ || !hold_ || i >= vm_->totalPages()) return;
+        uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        while (waitPinnedWord(w)) {
+            uint32_t nw = w - hold::kWaitOne;
+            if (!(nw & hold::kWaitMask)) nw &= hold::kReasons;
+            if (__atomic_compare_exchange_n(&hold_[i], &w, nw, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                break;
+        }
+    }
+    // Test hook: threads waiting on page i now.
+    uint32_t waitPins(size_t i) const {
+        if (!hold_ || i >= vm_->totalPages()) return 0;
+        const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        return waitPinnedWord(w) ? (w & hold::kWaitMask) >> 8 : 0;
     }
 
     // smash_hint_hot on a page that is compressed, in shadow, or on its way
@@ -15200,7 +15396,7 @@ public:
         // run meant to measure the allocator without the compressor.
         // g_any_page_compressed guards the fork child, whose pages may still
         // be COMPRESSED from the parent.
-        const bool holds = hold_on_.load(std::memory_order_relaxed);
+        const bool holds = hold_bits_on_.load(std::memory_order_relaxed);
         HoldUndo undo;
         if (!ever_started_.load(std::memory_order_acquire) &&
             !g_any_page_compressed.load(std::memory_order_relaxed)) {

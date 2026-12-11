@@ -80,6 +80,20 @@
     # Thread lifecycle hooks
     pthread_create;
     pthread_exit;
+
+    # Blocking waits: the object's pages are pinned for the wait
+    # (src/wait_pin.h). The untimed condition waits are in this node on
+    # aarch64 and in GLIBC_2.3.2 on x86-64 (CMakeLists.txt).
+@SMASH_COND_SYMS_BASE@
+    pthread_mutex_lock;
+    pthread_mutex_timedlock;
+    pthread_rwlock_rdlock;
+    pthread_rwlock_wrlock;
+    pthread_rwlock_timedrdlock;
+    pthread_rwlock_timedwrlock;
+    pthread_barrier_wait;
+    sem_wait;
+    sem_timedwait;
     xxthread_init;
     xxthread_cleanup;
     xxthread_created_flag;
@@ -481,6 +495,7 @@ GLIBC_2.3.2 {
     epoll_ctl;
     epoll_wait_232;
     epoll_ctl_232;
+@SMASH_COND_SYMS_232@
 } @SMASH_GLIBC_BASE_VERSION@;
 
 # The rest of the Round 6 wrappers whose glibc version is above the base one.
@@ -588,6 +603,11 @@ GLIBC_2.30 {
   global:
     getdents64;
     getdents64_230;
+    pthread_cond_clockwait;
+    pthread_mutex_clocklock;
+    pthread_rwlock_clockrdlock;
+    pthread_rwlock_clockwrlock;
+    sem_clockwait;
 } GLIBC_2.28;
 
 GLIBC_2.33 {
@@ -642,6 +662,20 @@ GLIBC_2.34 {
     pthread_exit;
     pthread_create_234;
     pthread_exit_234;
+    # The waits that were libpthread's: binaries linked since bind these.
+    pthread_mutex_timedlock_234;
+    pthread_mutex_clocklock_234;
+    pthread_rwlock_rdlock_234;
+    pthread_rwlock_wrlock_234;
+    pthread_rwlock_timedrdlock_234;
+    pthread_rwlock_timedwrlock_234;
+    pthread_rwlock_clockrdlock_234;
+    pthread_rwlock_clockwrlock_234;
+    pthread_cond_clockwait_234;
+    pthread_barrier_wait_234;
+    sem_wait_234;
+    sem_timedwait_234;
+    sem_clockwait_234;
 } GLIBC_2.32;
 
 # C++ operator new/delete with libstdc++ versioning

@@ -136,6 +136,11 @@ access is a fault the handler knows. Only a compressed or shadow page is made
 accessible, since the application's `madvise` is about to give it a zero
 frame.
 
+A tracked page that a thread is blocked on (a mutex or condition variable
+of a bundled allocator's, in its own arena) is pinned for the wait like an
+arena page, by index (`CompressorThread::pinWaitPage`, from upstream #146;
+`test_futex_wait_external`). It stays tracked: the pin ends with the wait.
+
 ## Reads of a page nobody has touched
 
 A large reservation (mimalloc maps 1 GiB `MAP_NORESERVE` arenas) is mostly

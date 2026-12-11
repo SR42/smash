@@ -12,6 +12,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <utility>
 #include <type_traits>
 #include <new>
@@ -710,6 +712,213 @@ static void testReclaimRange() {
     }
 }
 
+// Wait pins (CompressorThread::pinWaitPage; upstream #146): a page a thread
+// is blocked on stays readable and writable for the kernel, which starts an
+// interrupted futex wait again by itself and reads the futex word with none
+// of the thread's code running. Each path that protects a page is run here
+// on a block with one pinned page in it, and what the kernel can do with
+// each page is asked of the kernel: a write() of one byte of the page into
+// a pipe, and a read() of it back into the page.
+static CompressorThread* g_wp_comp = nullptr;
+static void wpSegv(int, siginfo_t* si, void*) {
+    if (!g_wp_comp || !g_wp_comp->handleFault(reinterpret_cast<uintptr_t>(si->si_addr))) _exit(99);
+}
+static int g_wp_pipe[2];
+static bool wpKernelReads(const void* p) {
+    if (syscall(SYS_write, g_wp_pipe[1], p, 1) != 1) return false;
+    char c;
+    (void)!syscall(SYS_read, g_wp_pipe[0], &c, 1);
+    return true;
+}
+static bool wpKernelWrites(void* p) {
+    if (syscall(SYS_write, g_wp_pipe[1], p, 1) != 1) return false;
+    if (syscall(SYS_read, g_wp_pipe[0], p, 1) == 1) return true;
+    char c;
+    (void)!syscall(SYS_read, g_wp_pipe[0], &c, 1);
+    return false;
+}
+static void testWaitPins() {
+    setenv("SMASH_REARM_BACKOFF_MAX", "0", 1);
+    VmRegion vm;
+    vm.init(512 * kPageSize);
+    PageStateTable states;
+    states.init(vm.totalPages());
+    PageLockTable locks;
+    locks.init(vm.totalPages());
+    CompressStore store;
+    store.init();
+    CompressEngine engine;
+    engine.init();
+    CompressorThread compressor;
+    compressor.init(&vm, &states, &locks, &store, &engine);
+    unsetenv("SMASH_REARM_BACKOFF_MAX");
+    compressor.setRestoreGranulePages(1);
+    g_wp_comp = &compressor;
+    struct sigaction sa{}, old{};
+    sa.sa_sigaction = wpSegv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &old);
+    CHECK(pipe(g_wp_pipe) == 0, "wait pins: pipe");
+
+    constexpr size_t kN = 32;
+    auto* mem = static_cast<uint8_t*>(vm.allocatePages(kN));
+    CHECK(mem != nullptr, "wait pins: alloc failed");
+    const size_t first = vm.pageIndex(reinterpret_cast<uintptr_t>(mem));
+    auto addr = [&](size_t k) { return reinterpret_cast<uintptr_t>(mem + k * kPageSize) + 100; };
+    auto fill = [&] {
+        for (size_t k = 0; k < kN; ++k) memset(mem + k * kPageSize, static_cast<int>(0x21 + k), kPageSize);
+    };
+    auto intact = [&](const char* what) {
+        for (size_t k = 0; k < kN; ++k)
+            CHECK(mem[k * kPageSize] == static_cast<uint8_t>(0x21 + k) &&
+                  mem[k * kPageSize + kPageSize - 1] == static_cast<uint8_t>(0x21 + k),
+                  "wait pins: %s: page %zu data mismatch", what, k);
+    };
+    // Every page ACTIVE and writable again, through the handler.
+    auto wake = [&] {
+        for (size_t k = 0; k < kN; ++k) {
+            __atomic_fetch_add(mem + k * kPageSize + 50, 0, __ATOMIC_RELAXED);
+            CHECK(states.get(first + k) == PageState::ACTIVE, "wait pins: page %zu not ACTIVE after a write", k);
+        }
+    };
+
+    // The count.
+    size_t idx = ~size_t{0};
+    int on_stack = 0;
+    CHECK(!compressor.pinWaitPage(reinterpret_cast<uintptr_t>(&on_stack), idx), "wait pins: a stack address pinned");
+    CHECK(!compressor.pinWaitPage(addr(4), idx) && compressor.waitPins(first + 4) == 0,
+          "wait pins: a page that is not live pinned (count %u)", compressor.waitPins(first + 4));
+    for (size_t k = 0; k < kN; ++k) states.set(first + k, PageState::ACTIVE);
+    fill();
+    CHECK(compressor.pinWaitPage(addr(4), idx) && idx == first + 4, "wait pins: pin failed");
+    CHECK(compressor.pinWaitPage(addr(4), idx) && compressor.waitPins(first + 4) == 2, "wait pins: count not 2");
+    compressor.unpinWaitPage(first + 4);
+    CHECK(compressor.waitPins(first + 4) == 1, "wait pins: count not 1 after one unpin");
+    compressor.unpinWaitPage(first + 4);
+    compressor.unpinWaitPage(first + 4);   // one too many: stays 0
+    CHECK(compressor.waitPins(first + 4) == 0, "wait pins: count %u after the last unpin",
+          compressor.waitPins(first + 4));
+
+    // The ticks: every page but the pinned one is compressed, and the
+    // pinned one stays as it is (with SMASH_SOFTDIRTY=0 through Phase 3's
+    // watch, which arms the others PROT_READ every tick).
+    CHECK(compressor.pinWaitPage(addr(5), idx), "wait pins: pin failed");
+    auto compressedCount = [&] {
+        int n = 0;
+        for (size_t k = 0; k < kN; ++k) {
+            const PageState st = states.get(first + k);
+            n += st == PageState::COMPRESSED_SHADOW || st == PageState::COMPRESSED;
+        }
+        return n;
+    };
+    // (A read each tick: a write from the kernel is a write to the
+    // soft-dirty bit too, and a page written every tick is never cold,
+    // pin or no pin.)
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN) - 1; ++t) {
+        compressor.compressTick();
+        CHECK(wpKernelReads(mem + 5 * kPageSize + 200), "wait pins: tick %d: the pinned page is protected", t);
+    }
+    CHECK(wpKernelWrites(mem + 5 * kPageSize + 200), "wait pins: the pinned page is read-only after the ticks");
+    CHECK(compressedCount() == static_cast<int>(kN) - 1, "wait pins: %d of %zu pages compressed around the pin",
+          compressedCount(), kN - 1);
+    CHECK(states.get(first + 5) == PageState::ACTIVE, "wait pins: the pinned page left ACTIVE (state %d)",
+          static_cast<int>(states.get(first + 5)));
+    // The wait is over: the page is any page.
+    compressor.unpinWaitPage(first + 5);
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN); ++t) compressor.compressTick();
+    CHECK(compressedCount() == static_cast<int>(kN), "wait pins: the page is not compressed after its unpin");
+
+    // A pin on a page that is compressed, and reclaimed: back, in the pin.
+    compressor.reclaimShadowRangeForTest(first, first + kN);
+    CHECK(states.get(first + 7) == PageState::COMPRESSED && !wpKernelReads(mem + 7 * kPageSize),
+          "wait pins: page 7 was not reclaimed (state %d)", static_cast<int>(states.get(first + 7)));
+    const uint64_t faults_before = compressor.apiStats().decompress_faults;
+    CHECK(compressor.pinWaitPage(addr(7), idx), "wait pins: pin of a compressed page failed");
+    // Brought back by the pin, quietly: the thread used the object a moment
+    // ago, so this is no fault back for the page's bucket to answer for.
+    CHECK(compressor.apiStats().decompress_faults == faults_before,
+          "wait pins: the pin of a compressed page counted as %llu fault(s)",
+          static_cast<unsigned long long>(compressor.apiStats().decompress_faults - faults_before));
+    CHECK(states.get(first + 7) == PageState::ACTIVE && wpKernelWrites(mem + 7 * kPageSize + 200),
+          "wait pins: a compressed page is not back after its pin (state %d)",
+          static_cast<int>(states.get(first + 7)));
+    compressor.unpinWaitPage(first + 7);
+    wake();
+    intact("after compression");
+
+    size_t all[kN];
+    for (size_t k = 0; k < kN; ++k) all[k] = first + k;
+
+    // The read check's arm (PROT_NONE): not on a pinned page, and a page
+    // armed before its pin is taken out of the watch by the pin.
+    if (compressor.readCheckArraysForTest()) {
+        CHECK(compressor.pinWaitPage(addr(3), idx), "wait pins: pin failed");
+        compressor.armReadBatchForTest(all, kN);
+        for (size_t k = 0; k < kN; ++k) {
+            if (k == 3) continue;
+            CHECK(states.get(first + k) == PageState::ACTIVE_MONITORING && !wpKernelReads(mem + k * kPageSize),
+                  "wait pins: read arm: page %zu not armed", k);
+        }
+        CHECK(states.get(first + 3) == PageState::ACTIVE && wpKernelWrites(mem + 3 * kPageSize + 200),
+              "wait pins: read arm: the pinned page was armed (state %d)", static_cast<int>(states.get(first + 3)));
+        CHECK(compressor.pinWaitPage(addr(9), idx), "wait pins: pin of an armed page failed");
+        CHECK(states.get(first + 9) == PageState::ACTIVE && wpKernelWrites(mem + 9 * kPageSize + 200),
+              "wait pins: a page armed before its pin is still out of the kernel's reach (state %d)",
+              static_cast<int>(states.get(first + 9)));
+        compressor.unpinWaitPage(first + 3);
+        compressor.unpinWaitPage(first + 9);
+        wake();
+    } else {
+        CHECK(getenv("SMASH_READ_CHECK") != nullptr, "wait pins: no read check arrays");
+        fprintf(stderr, "wait pins: read check off, its arm not run\n");
+    }
+
+    // Phase 3's flush (PROT_READ) over a run whose pages it has claimed.
+    CHECK(compressor.pinWaitPage(addr(11), idx), "wait pins: pin failed");
+    for (size_t k = 0; k < kN; ++k)
+        CHECK(states.transition(first + k, PageState::ACTIVE, PageState::ACTIVE_MONITORING),
+              "wait pins: flush: page %zu not ACTIVE", k);
+    compressor.flushPhase3RunForTest(first, first + kN);
+    for (size_t k = 0; k < kN; ++k) {
+        if (k == 11) continue;
+        CHECK(states.get(first + k) == PageState::ACTIVE_MONITORING && wpKernelReads(mem + k * kPageSize) &&
+              !wpKernelWrites(mem + k * kPageSize + 200),
+              "wait pins: flush: page %zu not watched", k);
+    }
+    CHECK(states.get(first + 11) == PageState::ACTIVE && wpKernelWrites(mem + 11 * kPageSize + 200),
+          "wait pins: flush: the pinned page was made read-only (state %d)",
+          static_cast<int>(states.get(first + 11)));
+
+    // The escalations to PROT_NONE, on a pinned page that is watched all
+    // the same (as when its pin and Phase 3's claim crossed): by hand.
+    CHECK(states.transition(first + 11, PageState::ACTIVE, PageState::ACTIVE_MONITORING), "wait pins: escalate setup");
+    CHECK(compressor.pinWaitPage(addr(13), idx) && compressor.waitPins(first + 13) == 1, "wait pins: pin failed");
+    // (That pin's write took page 13 out of the watch; put it back.)
+    CHECK(states.transition(first + 13, PageState::ACTIVE, PageState::ACTIVE_MONITORING), "wait pins: escalate setup 2");
+    compressor.escalateForTest(first + 11);
+    compressor.escalateForTest(first + 12);
+    CHECK(wpKernelReads(mem + 11 * kPageSize), "wait pins: escalation made a pinned page PROT_NONE");
+    CHECK(!wpKernelReads(mem + 12 * kPageSize), "wait pins: escalation did not reach an unpinned page");
+    compressor.escalateBatchForTest(all, kN);
+    CHECK(wpKernelReads(mem + 11 * kPageSize) && wpKernelReads(mem + 13 * kPageSize),
+          "wait pins: batched escalation made a pinned page PROT_NONE");
+    CHECK(!wpKernelReads(mem + 14 * kPageSize) && !wpKernelReads(mem + 20 * kPageSize),
+          "wait pins: batched escalation did not reach an unpinned page");
+    // (Watched by hand and never protected: back by hand.)
+    CHECK(states.transition(first + 11, PageState::ACTIVE_MONITORING, PageState::ACTIVE) &&
+          states.transition(first + 13, PageState::ACTIVE_MONITORING, PageState::ACTIVE),
+          "wait pins: a pinned page left the watch by itself");
+    compressor.unpinWaitPage(first + 11);
+    compressor.unpinWaitPage(first + 13);
+    wake();
+    intact("at the end");
+
+    sigaction(SIGSEGV, &old, nullptr);
+    g_wp_comp = nullptr;
+    close(g_wp_pipe[0]);
+    close(g_wp_pipe[1]);
+}
+
 // The cold timeout setting: SMASH_COLD_TIMEOUT_SEC (seconds) wins over
 // SMASH_COLD_TICKS (ticks); text that is not a positive number keeps the
 // default with a warning; a value above kMaxColdTicks is clamped to it with a
@@ -1300,6 +1509,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && strcmp(argv[1], "reclaimrange") == 0) {
         testReclaimRange();
+        fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "waitpins") == 0) {
+        testWaitPins();
         fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
         return failures ? 1 : 0;
     }

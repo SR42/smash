@@ -23,6 +23,7 @@
 #include "smash_heap.h"
 #include "vm/syscall_compat.h"
 #include "external_track.h"
+#include "wait_pin.h"
 
 #include <atomic>
 #include <dlfcn.h>
@@ -54,6 +55,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <cstdarg>
 #include <cstdio>
@@ -2135,6 +2137,273 @@ SMASH_VISIBLE void pthread_exit_234(void* value_ptr) {
     __builtin_unreachable();
 }
 __asm__(".symver pthread_exit_234,pthread_exit@GLIBC_2.34");
+
+// ── Blocking waits on pthread and semaphore objects ────────────────────────
+// From upstream #146. A thread blocked in a futex wait whose wait is
+// interrupted has it started again by the kernel, which reads the futex
+// word in kernel mode: on a page smash made inaccessible meanwhile that is
+// EFAULT, and glibc aborts on it. Measured on this branch before these
+// wrappers, one waiter per kind on a block that went cold (futex_wait_test):
+//   pthread_cond_wait, pthread_mutex_lock, pthread_rwlock_rdlock/wrlock,
+//   pthread_barrier_wait, sem_wait: abort at the first handled signal
+//   their timed and clock forms: abort at the first SIGSTOP/SIGCONT (a
+//     handled signal returns those to glibc, which reads the word itself)
+// Each wrapper pins the object's pages for the wait (src/wait_pin.h). A
+// lock is tried first, so one that is free pins nothing and costs the try:
+// a mutex lock + unlock pair that nobody else wants 4.4 -> 5.7 ns, a mutex
+// four threads fight over 68.6 -> 62 M pairs a second, the same with the
+// pins switched off (SMASH_WAIT_PIN=0): it is the try's exchange on the
+// lock word, not the pin.
+//
+// The three that every lock of a program goes through bind glibc's own
+// second names for them at load time, so they never resolve anything at
+// run time. (Those names have one version each in libc, a hidden one since
+// 2.34, which an unversioned reference still finds.) The others are looked
+// up at their first use (all thirteen at load cost every process 0.3 ms of
+// its start, 5.62 -> 5.93 ms for a program that does nothing), by version,
+// in libc first: RTLD_NEXT has returned libsmash's own alias
+// before (resolveFortified), and an unversioned pthread_cond_wait can be
+// the pre-NPTL one of GLIBC_2.2.5, which takes its argument for a pointer
+// to the condition variable.
+extern "C" int __pthread_mutex_lock(pthread_mutex_t*);
+extern "C" int __pthread_mutex_trylock(pthread_mutex_t*);
+extern "C" int __pthread_rwlock_rdlock(pthread_rwlock_t*);
+extern "C" int __pthread_rwlock_wrlock(pthread_rwlock_t*);
+extern "C" int __pthread_rwlock_tryrdlock(pthread_rwlock_t*);
+extern "C" int __pthread_rwlock_trywrlock(pthread_rwlock_t*);
+
+namespace {
+using smash::waitpin::Guard;
+#if defined(__aarch64__)
+#define SMASH_WAIT_BASE_VER "GLIBC_2.17"
+#define SMASH_WAIT_COND_VER "GLIBC_2.17"
+#else
+#define SMASH_WAIT_BASE_VER "GLIBC_2.2.5"
+#define SMASH_WAIT_COND_VER "GLIBC_2.3.2"
+#endif
+struct WaitReal {
+    const char* name;
+    const char* ver[2];            // tried in this order
+    std::atomic<void*> fn{nullptr};
+};
+WaitReal g_wr_cond_wait{"pthread_cond_wait", {SMASH_WAIT_COND_VER, nullptr}};
+WaitReal g_wr_cond_timedwait{"pthread_cond_timedwait", {SMASH_WAIT_COND_VER, nullptr}};
+WaitReal g_wr_cond_clockwait{"pthread_cond_clockwait", {"GLIBC_2.34", "GLIBC_2.30"}};
+WaitReal g_wr_mutex_timedlock{"pthread_mutex_timedlock", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_mutex_clocklock{"pthread_mutex_clocklock", {"GLIBC_2.34", "GLIBC_2.30"}};
+WaitReal g_wr_rw_timedrdlock{"pthread_rwlock_timedrdlock", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_rw_timedwrlock{"pthread_rwlock_timedwrlock", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_rw_clockrdlock{"pthread_rwlock_clockrdlock", {"GLIBC_2.34", "GLIBC_2.30"}};
+WaitReal g_wr_rw_clockwrlock{"pthread_rwlock_clockwrlock", {"GLIBC_2.34", "GLIBC_2.30"}};
+WaitReal g_wr_barrier_wait{"pthread_barrier_wait", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_sem_wait{"sem_wait", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_sem_timedwait{"sem_timedwait", {"GLIBC_2.34", SMASH_WAIT_BASE_VER}};
+WaitReal g_wr_sem_clockwait{"sem_clockwait", {"GLIBC_2.34", "GLIBC_2.30"}};
+
+// libc, then libpthread (glibc < 2.34 has them there), then whatever comes
+// after libsmash; never a function of libsmash's own.
+void* waitResolve(WaitReal& r) {
+    Dl_info self{}, hit{};
+    const void* const self_base =
+        dladdr(reinterpret_cast<void*>(&waitResolve), &self) ? self.dli_fbase : nullptr;
+    void* const libs[3] = {dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD),
+                           dlopen("libpthread.so.0", RTLD_LAZY | RTLD_NOLOAD), RTLD_NEXT};
+    for (void* lib : libs) {
+        if (!lib) continue;
+        for (const char* v : r.ver) {
+            if (!v) continue;
+            void* p = dlvsym(lib, r.name, v);
+            if (p && !(dladdr(p, &hit) && hit.dli_fbase == self_base)) return p;
+        }
+    }
+    return nullptr;
+}
+// A wait that cannot reach the C library's function has nothing right to
+// return: a lock reported taken, or a wait reported over, is worse.
+[[noreturn]] __attribute__((cold, noinline)) void waitUnresolved(const char* name) {
+    char buf[160];
+    const int n = smash::safe_snprintf(buf, sizeof(buf),
+                                       "smash: FATAL: cannot find the C library's %s\n", name);
+    if (n > 0) (void)!syscall(SYS_write, 2, buf, static_cast<size_t>(n));
+    abort();
+}
+__attribute__((noinline)) void* waitRealSlow(WaitReal& r) {
+    void* p = nullptr;
+    if (!t_resolving_syscalls) {
+        smash::early::Window early_window;   // dlvsym may calloc (glibc < 2.34)
+        t_resolving_syscalls = true;
+        p = waitResolve(r);
+        t_resolving_syscalls = false;
+    }
+    if (!p) waitUnresolved(r.name);
+    r.fn.store(p, std::memory_order_release);
+    return p;
+}
+inline void* waitReal(WaitReal& r) {
+    void* p = r.fn.load(std::memory_order_acquire);
+    if (__builtin_expect(!p, 0)) p = waitRealSlow(r);
+    return p;
+}
+
+// The contended half of the three locks, out of line: the wrapper itself
+// is the try and a return.
+__attribute__((noinline)) int waitMutexLock(pthread_mutex_t* m) {
+    Guard g(m, sizeof(*m));
+    return __pthread_mutex_lock(m);
+}
+__attribute__((noinline)) int waitRdLock(pthread_rwlock_t* l) {
+    Guard g(l, sizeof(*l));
+    return __pthread_rwlock_rdlock(l);
+}
+__attribute__((noinline)) int waitWrLock(pthread_rwlock_t* l) {
+    Guard g(l, sizeof(*l));
+    return __pthread_rwlock_wrlock(l);
+}
+}  // namespace
+
+SMASH_VISIBLE int pthread_mutex_lock(pthread_mutex_t* m) {
+    const int rc = __pthread_mutex_trylock(m);
+    if (__builtin_expect(rc != EBUSY, 1)) return rc;
+    return waitMutexLock(m);
+}
+SMASH_VISIBLE int pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* t) {
+    using fn_t = int (*)(pthread_mutex_t*, const struct timespec*);
+    const int rc = __pthread_mutex_trylock(m);
+    if (rc != EBUSY) return rc;
+    Guard g(m, sizeof(*m));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_mutex_timedlock))(m, t);
+}
+SMASH_VISIBLE int pthread_mutex_clocklock(pthread_mutex_t* m, clockid_t clk, const struct timespec* t) {
+    using fn_t = int (*)(pthread_mutex_t*, clockid_t, const struct timespec*);
+    const int rc = __pthread_mutex_trylock(m);
+    if (rc != EBUSY) return rc;
+    Guard g(m, sizeof(*m));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_mutex_clocklock))(m, clk, t);
+}
+SMASH_VISIBLE int pthread_rwlock_rdlock(pthread_rwlock_t* l) {
+    const int rc = __pthread_rwlock_tryrdlock(l);
+    if (__builtin_expect(rc != EBUSY, 1)) return rc;
+    return waitRdLock(l);
+}
+SMASH_VISIBLE int pthread_rwlock_wrlock(pthread_rwlock_t* l) {
+    const int rc = __pthread_rwlock_trywrlock(l);
+    if (__builtin_expect(rc != EBUSY, 1)) return rc;
+    return waitWrLock(l);
+}
+SMASH_VISIBLE int pthread_rwlock_timedrdlock(pthread_rwlock_t* l, const struct timespec* t) {
+    using fn_t = int (*)(pthread_rwlock_t*, const struct timespec*);
+    const int rc = __pthread_rwlock_tryrdlock(l);
+    if (rc != EBUSY) return rc;
+    Guard g(l, sizeof(*l));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_rw_timedrdlock))(l, t);
+}
+SMASH_VISIBLE int pthread_rwlock_timedwrlock(pthread_rwlock_t* l, const struct timespec* t) {
+    using fn_t = int (*)(pthread_rwlock_t*, const struct timespec*);
+    const int rc = __pthread_rwlock_trywrlock(l);
+    if (rc != EBUSY) return rc;
+    Guard g(l, sizeof(*l));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_rw_timedwrlock))(l, t);
+}
+SMASH_VISIBLE int pthread_rwlock_clockrdlock(pthread_rwlock_t* l, clockid_t clk, const struct timespec* t) {
+    using fn_t = int (*)(pthread_rwlock_t*, clockid_t, const struct timespec*);
+    const int rc = __pthread_rwlock_tryrdlock(l);
+    if (rc != EBUSY) return rc;
+    Guard g(l, sizeof(*l));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_rw_clockrdlock))(l, clk, t);
+}
+SMASH_VISIBLE int pthread_rwlock_clockwrlock(pthread_rwlock_t* l, clockid_t clk, const struct timespec* t) {
+    using fn_t = int (*)(pthread_rwlock_t*, clockid_t, const struct timespec*);
+    const int rc = __pthread_rwlock_trywrlock(l);
+    if (rc != EBUSY) return rc;
+    Guard g(l, sizeof(*l));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_rw_clockwrlock))(l, clk, t);
+}
+// A condition wait sleeps on the condition variable and then, to take the
+// mutex again, on the mutex.
+SMASH_VISIBLE int pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
+    using fn_t = int (*)(pthread_cond_t*, pthread_mutex_t*);
+    Guard g(c, sizeof(*c), m, sizeof(*m));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_cond_wait))(c, m);
+}
+SMASH_VISIBLE int pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
+    using fn_t = int (*)(pthread_cond_t*, pthread_mutex_t*, const struct timespec*);
+    Guard g(c, sizeof(*c), m, sizeof(*m));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_cond_timedwait))(c, m, t);
+}
+SMASH_VISIBLE int pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, clockid_t clk,
+                                         const struct timespec* t) {
+    using fn_t = int (*)(pthread_cond_t*, pthread_mutex_t*, clockid_t, const struct timespec*);
+    Guard g(c, sizeof(*c), m, sizeof(*m));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_cond_clockwait))(c, m, clk, t);
+}
+SMASH_VISIBLE int pthread_barrier_wait(pthread_barrier_t* b) {
+    using fn_t = int (*)(pthread_barrier_t*);
+    Guard g(b, sizeof(*b));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_barrier_wait))(b);
+}
+SMASH_VISIBLE int sem_wait(sem_t* sm) {
+    using fn_t = int (*)(sem_t*);
+    Guard g(sm, sizeof(*sm));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_sem_wait))(sm);
+}
+SMASH_VISIBLE int sem_timedwait(sem_t* sm, const struct timespec* t) {
+    using fn_t = int (*)(sem_t*, const struct timespec*);
+    Guard g(sm, sizeof(*sm));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_sem_timedwait))(sm, t);
+}
+SMASH_VISIBLE int sem_clockwait(sem_t* sm, clockid_t clk, const struct timespec* t) {
+    using fn_t = int (*)(sem_t*, clockid_t, const struct timespec*);
+    Guard g(sm, sizeof(*sm));
+    return reinterpret_cast<fn_t>(waitReal(g_wr_sem_clockwait))(sm, clk, t);
+}
+
+// The versions libc gives them now (2.34 took libpthread into libc; see
+// smash_version_script.map.in). pthread_mutex_lock and the two untimed
+// condition waits have had one version all along; the latter's is not the
+// base one on x86-64, so the version script puts them in their node.
+SMASH_VISIBLE int pthread_mutex_timedlock_234(pthread_mutex_t* m, const struct timespec* t) {
+    return pthread_mutex_timedlock(m, t);
+}
+SMASH_VISIBLE int pthread_mutex_clocklock_234(pthread_mutex_t* m, clockid_t k, const struct timespec* t) {
+    return pthread_mutex_clocklock(m, k, t);
+}
+SMASH_VISIBLE int pthread_rwlock_rdlock_234(pthread_rwlock_t* l) { return pthread_rwlock_rdlock(l); }
+SMASH_VISIBLE int pthread_rwlock_wrlock_234(pthread_rwlock_t* l) { return pthread_rwlock_wrlock(l); }
+SMASH_VISIBLE int pthread_rwlock_timedrdlock_234(pthread_rwlock_t* l, const struct timespec* t) {
+    return pthread_rwlock_timedrdlock(l, t);
+}
+SMASH_VISIBLE int pthread_rwlock_timedwrlock_234(pthread_rwlock_t* l, const struct timespec* t) {
+    return pthread_rwlock_timedwrlock(l, t);
+}
+SMASH_VISIBLE int pthread_rwlock_clockrdlock_234(pthread_rwlock_t* l, clockid_t k, const struct timespec* t) {
+    return pthread_rwlock_clockrdlock(l, k, t);
+}
+SMASH_VISIBLE int pthread_rwlock_clockwrlock_234(pthread_rwlock_t* l, clockid_t k, const struct timespec* t) {
+    return pthread_rwlock_clockwrlock(l, k, t);
+}
+SMASH_VISIBLE int pthread_cond_clockwait_234(pthread_cond_t* c, pthread_mutex_t* m, clockid_t k,
+                                             const struct timespec* t) {
+    return pthread_cond_clockwait(c, m, k, t);
+}
+SMASH_VISIBLE int pthread_barrier_wait_234(pthread_barrier_t* b) { return pthread_barrier_wait(b); }
+SMASH_VISIBLE int sem_wait_234(sem_t* sm) { return sem_wait(sm); }
+SMASH_VISIBLE int sem_timedwait_234(sem_t* sm, const struct timespec* t) { return sem_timedwait(sm, t); }
+SMASH_VISIBLE int sem_clockwait_234(sem_t* sm, clockid_t k, const struct timespec* t) {
+    return sem_clockwait(sm, k, t);
+}
+__asm__(".symver pthread_mutex_timedlock_234,pthread_mutex_timedlock@GLIBC_2.34");
+__asm__(".symver pthread_mutex_clocklock_234,pthread_mutex_clocklock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_rdlock_234,pthread_rwlock_rdlock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_wrlock_234,pthread_rwlock_wrlock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_timedrdlock_234,pthread_rwlock_timedrdlock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_timedwrlock_234,pthread_rwlock_timedwrlock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_clockrdlock_234,pthread_rwlock_clockrdlock@GLIBC_2.34");
+__asm__(".symver pthread_rwlock_clockwrlock_234,pthread_rwlock_clockwrlock@GLIBC_2.34");
+__asm__(".symver pthread_cond_clockwait_234,pthread_cond_clockwait@GLIBC_2.34");
+__asm__(".symver pthread_barrier_wait_234,pthread_barrier_wait@GLIBC_2.34");
+__asm__(".symver sem_wait_234,sem_wait@GLIBC_2.34");
+__asm__(".symver sem_timedwait_234,sem_timedwait@GLIBC_2.34");
+__asm__(".symver sem_clockwait_234,sem_clockwait@GLIBC_2.34");
 
 // ── getcwd wrapper ──────────────────────────────────────────────────────────
 // getcwd writes the current working directory path into a user-provided buffer.

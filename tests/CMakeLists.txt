@@ -136,6 +136,15 @@ set_tests_properties(test_compression_backoff_off PROPERTIES
 add_test(NAME test_compression_reclaim_range COMMAND test_compression reclaimrange)
 set_tests_properties(test_compression_reclaim_range PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0;SMASH_DEFERRED_RECLAIM_DELAY=1000")
+# A page a thread is blocked on (pinWaitPage; upstream #146) is kept out of
+# every path that protects a page: the claim, the read check's arm, Phase 3's
+# watch and its escalations (testWaitPins). Under both kinds of tracker.
+add_test(NAME test_compression_wait_pins COMMAND test_compression waitpins)
+set_tests_properties(test_compression_wait_pins PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_FIXAV=0")
+add_test(NAME test_compression_wait_pins_protread COMMAND test_compression waitpins)
+set_tests_properties(test_compression_wait_pins_protread PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
 # The time budget, the thrash rate and the saved profile count every page of a
 # large block, and the profile's rate every worker (testInteriorBucketStats).
 add_test(NAME test_compression_bucket_stats COMMAND test_compression bucketstats)
@@ -3441,6 +3450,26 @@ foreach(lo 0 1)
       ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
 endforeach()
+
+# A thread blocked on a pthread or semaphore object on a page that goes cold
+# (from upstream #146; this branch's test: every kind of wait, and nothing
+# but the waiter touching its page). See futex_wait_test.cpp.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(futex_wait_test futex_wait_test.cpp)
+  set_target_properties(futex_wait_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(futex_wait_test PRIVATE Threads::Threads)
+  smash_add_preload_test(test_futex_wait futex_wait_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 300)
+  smash_add_preload_test(test_futex_wait_large_only futex_wait_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 300)
+  # Phase 3's PROT_READ watch and its escalation, where there is no
+  # soft-dirty bit (arm64 kernels without it run this by default).
+  smash_add_preload_test(test_futex_wait_protread futex_wait_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0" TIMEOUT 300)
+  # The objects in a mapping of the program's own, tracked.
+  smash_add_preload_test(test_futex_wait_external futex_wait_test ARGS all both map
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1" TIMEOUT 300)
+endif()
 
 # ── Skips and the preload fixture (issue #12) ────────────────────────────────
 # Must stay at the end of this file: it applies to every test registered above.

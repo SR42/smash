@@ -101,6 +101,13 @@ extern std::atomic<ArenaSettleFn> g_smash_arena_settle;
 // `bits` ends: CompressorThread::holdRange / unholdRange, bits hold::k*.
 using ArenaHoldFn = void (*)(uintptr_t lo, uintptr_t hi, int bits, int set);
 extern std::atomic<ArenaHoldFn> g_smash_arena_hold;
+// The page under addr stays out of the compressor's reach while a thread
+// is blocked on a pthread or semaphore object on it (src/wait_pin.h;
+// CompressorThread::pinWaitPage / unpinWaitPage). Null with SMASH_WAIT_PIN=0.
+using WaitPinFn = bool (*)(uintptr_t addr, size_t* idx);
+using WaitUnpinFn = void (*)(size_t idx);
+extern std::atomic<WaitPinFn> g_smash_wait_pin;
+extern std::atomic<WaitUnpinFn> g_smash_wait_unpin;
 
 // Profile-driven skip flag for external page tracking. Set by the
 // compressor when loading a profile that marks external pages as hot.
@@ -1795,6 +1802,18 @@ public:
                     else s_external_self_->compressor_.unholdRange(lo, hi, static_cast<uint8_t>(bits));
                 },
                 std::memory_order_release);
+            // Read here and not at the first wait: by then the program may
+            // have written over its environment (see bootstrapEnv).
+            if (const char* wp = std::getenv("SMASH_WAIT_PIN"); !(wp && wp[0] == '0')) {
+                g_smash_wait_unpin.store(
+                    +[](size_t idx) { s_external_self_->compressor_.unpinWaitPage(idx); },
+                    std::memory_order_release);
+                g_smash_wait_pin.store(
+                    +[](uintptr_t addr, size_t* idx) -> bool {
+                        return s_external_self_->compressor_.pinWaitPage(addr, *idx);
+                    },
+                    std::memory_order_release);
+            }
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so

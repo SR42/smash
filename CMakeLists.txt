@@ -247,6 +247,20 @@ GLIBC_2.14 {
 } GLIBC_2.12;")
   endif()
 
+  # pthread_cond_wait and pthread_cond_timedwait (the wait wrappers,
+  # src/wait_pin.h): glibc's version for them is GLIBC_2.3.2 on x86-64,
+  # where GLIBC_2.2.5 is the pre-NPTL function and must be left alone, and
+  # the base version on aarch64. They are listed in the node that fits; a
+  # .symver alias to the base node does not work, ld drops it when the plain
+  # name is given a node elsewhere (upstream #146).
+  if(SMASH_GLIBC_BASE_VERSION STREQUAL "GLIBC_2.17")
+    set(SMASH_COND_SYMS_BASE "    pthread_cond_wait;\n    pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_232 "")
+  else()
+    set(SMASH_COND_SYMS_BASE "")
+    set(SMASH_COND_SYMS_232 "    pthread_cond_wait;\n    pthread_cond_timedwait;")
+  endif()
+
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smash_version_script.map.in
     ${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map

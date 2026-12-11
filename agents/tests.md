@@ -761,6 +761,97 @@ of these functions is at the base version there), and a path on a page that
 is watched rather than compressed (`SMASH_SOFTDIRTY=0`: PROT_READ does not
 stop the kernel's read).
 
+## A thread blocked on a pthread or semaphore object (2026-12-11, from upstream #146)
+
+The mechanism is in [syscall-compat.md](syscall-compat.md), "A thread blocked
+on a pthread or semaphore object".
+
+**`test_futex_wait`, `_large_only`, `_protread` (`SMASH_SOFTDIRTY=0`),
+`_external` (`all both map`, `SMASH_TRACK_EXTERNAL=1`)**
+(`tests/futex_wait_test.cpp [kind|all] [signal|stop|both] [heap|map]`;
+preloaded, cold timeout 1 s, Linux). This branch's test, not upstream's:
+upstream's keeps each waiter's `pthread_t` in the waiter's struct and reads
+it to send the signal, which restores the page just before the kernel needs
+it, so it **passes on a library without the fix** (run here: 4/4 "waiter
+pages reclaimed", then PASS).
+
+- One waiter per kind of wait (17: the condition, mutex, rwlock and semaphore
+  waits in their plain, `timed` and `clock` forms, a priority-inheritance
+  mutex, a barrier), each on a page of its own in the middle of a 2 MiB
+  block, and in full mode once more in a small object among fillers. What
+  the main thread needs to steer a waiter is in static storage: from the
+  start of the cold wait only the waiter's own wait touches its page.
+- A neighbour page goes cold and is reclaimed (`mincore`, which touches
+  nothing), five seconds more, then the **kernel is asked** for each
+  waiter's page: a raw `write()` of the object's first byte into a pipe and a
+  `read()` of it back into its place. Neither may fail: a page the kernel
+  cannot write is a failure too (a priority-inheritance lock's word is
+  written by the kernel), and so is a readable page that is in no way
+  followed by an abort.
+- Round 1, a handled signal for every waiter. Round 2, `SIGSTOP`/`SIGCONT`
+  from a child, after the neighbour has been read and reclaimed a second
+  time (a waiter's page that round 1 brought back has had the same time to
+  go). The timed forms only die in round 2: a handled signal returns them to
+  glibc, which reads the word in user mode.
+- A fork child (with a thread, or its compressor does not start) must see
+  the pages the parent's threads wait on reclaimed: the counts are the
+  parent's.
+- No waiter may have returned by itself. Then all are let go, one more
+  (a condition wait on its own page) is cancelled in its wait, and **every
+  waiter's page must be reclaimed again**: a pin that outlives its wait.
+- With a kind named, that kind is alone (no cancelled waiter): the control
+  below.
+- Takes 18-25 s.
+
+Controls. **The library of the step before, same flags**
+(`futex_wait_test <kind> signal|stop`, large-only): all 17 kinds abort with
+"The futex facility returned an unexpected error code", each alone, the
+kernel's read of its page refused first. So every wrapper is reached at the
+version the test binary binds (a wrapper at the wrong version is the
+library before). Mutants of the pin, run against these four tests and the
+unit test below (`unit` / `futex`: what failed):
+
+| mutant | caught by |
+|---|---|
+| a pin does nothing | unit; futex (abort) |
+| an unpin does nothing | unit; futex ("not reclaimed after its wait") |
+| `held()` ignores waiters | unit (tick 2: protected; read arm); futex (abort) |
+| the fork child keeps the generation | futex ("in a fork child ... never reclaimed"); not the unit test |
+| `armReadBatch` does not give a held page back | unit |
+| `pinSettle` does not write to the page | unit ("armed before its pin") |
+| `pinSettle` does not restore a compressed page itself | unit ("counted as 1 fault") |
+| `pinSettle` keeps the count of a page that is not live | unit |
+| either escalation ignores holds | unit |
+| `flushPhase3Run` ignores pins before and after its `mprotect` | unit; futex `_protread` ("cannot write", then abort) |
+
+Not caught, and why: `flushPhase3Run`'s look before its `mprotect` alone,
+and its look after alone (each covers for the other; only both removed
+fail); the reclaim phase leaving a held page in shadow (it saves a drop and
+a restore, nothing else); the look-ahead's recheck and
+`flushShadowReadable`'s (a pin that lands between the reading of a state and
+an `mprotect` made with no lock held: no test makes that order, and what is
+left without them is a pinned page that is read-only, which only a
+priority-inheritance lock notices). `test_futex_wait` and `_large_only` alone catch none of the path
+mutants: on an idle block Phase 2's skip of held pages is enough, which is
+why the unit test exists.
+
+Trap met while writing the unit test: asking the kernel to *write* the
+pinned page every tick keeps it soft-dirty, so it is never cold and a
+compressor that ignored the pin passed. Read each tick, write once at the
+end.
+
+**`test_compression_wait_pins`, `_protread`** (`test_compression waitpins`,
+direct-linked, `SMASH_COLD_TICKS=2`, the second with `SMASH_SOFTDIRTY=0`).
+A compressor ticked by hand, a `SIGSEGV` handler that calls its
+`handleFault`, and the kernel asked as above. The count (two pins, three
+unpins, a stack address, a page that is not live); ticks with one page
+pinned (all others compressed, that one ACTIVE and writable; after the unpin
+compressed too); a pin of a page that is `COMPRESSED` and dropped (back
+within the pin, no fault counted); then each path that protects a page, run
+by its test hook on a block with a pinned page in it: `armReadBatch`,
+`flushPhase3Run`, `escalateToDeepMonitoring`, `escalateBatch`, and a pin of
+a page the read check had armed before.
+
 ## Eager fill and the peak guard (2026-12-10, from upstream #125)
 
 Mechanism and measurements: CLAUDE.md, "The peak", and [docs/PEAK.md](../docs/PEAK.md). One program, `peak_fill_test.cpp`, preloaded, 1 MiB blocks (arena blocks in both modes), a mode per registration. The counters come from `smash_peak_info` (pages raised, compressed after a raise, come back; the guard's turned-away pages), page states from `smash_page_info`. **Every block is allocated from one call site** (`block()`, noinline): what a bucket has learned is asserted, and blocks from two call sites are in two arenas three times out of four. The first version of `back` allocated from two loops, and whether it could fail depended on where the linker put them.

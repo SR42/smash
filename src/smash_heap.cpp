@@ -245,6 +245,8 @@ smash::PageLockTable* smash::g_smash_page_locks_for_external = nullptr;
 std::atomic<smash::ExternalDetachFn> smash::g_smash_external_detach{nullptr};
 std::atomic<smash::ArenaSettleFn> smash::g_smash_arena_settle{nullptr};
 std::atomic<smash::ArenaHoldFn> smash::g_smash_arena_hold{nullptr};
+std::atomic<smash::WaitPinFn> smash::g_smash_wait_pin{nullptr};
+std::atomic<smash::WaitUnpinFn> smash::g_smash_wait_unpin{nullptr};
 
 // g_smash_skip_external_tracking is now an inline variable defined in
 // compress/compressor_thread.h (single definition across libsmash and the

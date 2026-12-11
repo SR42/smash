@@ -677,6 +677,115 @@ pages.
 - A fork child's compressor starts with the child's first new thread, as
   before; until then nothing in the child is compressed, held or not.
 
+## A thread blocked on a pthread or semaphore object (fixed 2026-12-11, from upstream #146)
+
+A futex wait that is interrupted is started again **by the kernel**: after a
+handled signal with `SA_RESTART`, after a group stop (`SIGSTOP`/`SIGCONT`,
+the freezer), after a ptrace attach or detach (`gdb -p`, `strace -p`). The
+restart reads the futex word again, in kernel mode, with none of the
+thread's instructions running. On a page smash has made `PROT_NONE` in the
+meantime that read fails, no signal is raised for the handler to answer, the
+`futex` call returns `EFAULT`, and glibc treats that as fatal: "The futex
+facility returned an unexpected error code", abort. Upstream met it in
+Valkey's idle bio threads.
+
+Measured on this branch before the fix (`futex_wait_test <kind>`, one waiter
+on a page of a 2 MiB block that goes cold, glibc 2.39, both modes):
+
+| wait | dies at |
+|---|---|
+| `pthread_cond_wait`, `pthread_mutex_lock` (also a priority-inheritance one), `pthread_rwlock_rdlock`/`wrlock`, `pthread_barrier_wait`, `sem_wait` | the first handled signal |
+| their `timed` and `clock` forms (10) | the first group stop. A handled signal returns these to glibc (`ERESTART_RESTARTBLOCK` becomes `EINTR`), which reads the word itself in user mode and so brings the page back; a stop restarts them through `restart_syscall` |
+
+All 17 abort. Upstream's own test passes on a library without the fix: it
+keeps each waiter's `pthread_t` in the waiter's struct and reads it to send
+the signal, and that read restores the page just before the kernel needs it.
+
+**The fix.** Each of these functions is wrapped (`linux_syscall_wrappers.cpp`,
+"Blocking waits") and holds a `waitpin::Guard` (`src/wait_pin.h`) for the
+length of the wait, which pins the one or two pages under the object, and
+for a condition wait the mutex's too (the wait ends by sleeping on the
+mutex). A lock is tried first (`__pthread_mutex_trylock`, ...; the timed
+forms too), so a lock that is free pins nothing.
+
+**The pin** (`CompressorThread::pinWaitPage`) is a hold that is counted: the
+hold word of a page (`hold_`, from the port of #141) has the reason bits in
+its low byte, the number of waiters above them and the fork generation the
+count belongs to on top. `compressPage`, Phase 2 and a THP unit refuse a held
+page already. What a waiter needs beyond that is that **nothing protects the
+page while it is ACTIVE**, so the protocol of the hot hint is applied to
+every such path: the waiter stores its count, then a full barrier, then
+reads the state; the compressor changes the state (every way out of ACTIVE
+is a CAS), then a full barrier, then reads the count:
+
+- `armReadBatch` (the read check's `PROT_NONE`): gives the page back;
+- `flushPhase3Run` (`PROT_READ`, where there is no soft-dirty bit): gives it
+  back, and looks once more after its `mprotect`, which is made with no page
+  lock held;
+- `escalateToDeepMonitoring`, `escalateBatch`: under the page's lock;
+- the reclaim phase: a held page in shadow is left to its holder, and the
+  look-ahead, which arms pages without their locks, makes a pinned page
+  writable again if it has left shadow meanwhile; the same for the batched
+  `PROT_READ` of the pages a worker has just put into shadow
+  (`flushShadowReadable`).
+
+A waiter that finds its page not ACTIVE (`pinSettle`) waits for the page's
+lock, brings a compressed page back quietly (as a hot hint: this is no fault
+back) and writes to the page (an atomic add of zero), which takes any
+protection through the fault handler. A page seen ACTIVE needs nothing more:
+what protection may be left on it from before, the waiter's own look at the
+futex word removes, in user mode, and every wait begins with one.
+
+The page is kept **writable**, not only readable: for a priority-inheritance
+mutex the kernel writes the word, and on a `PROT_READ` page that fails the
+same way.
+
+Differences from upstream: its pin is a separate count taken under the
+page's lock and checked under it. Here it is the hold, and lock-free on the
+common path (the two measured the same). Its wrappers return `EAGAIN` from a
+wait whose C library function cannot be found; here that is fatal with a
+message (a lock reported taken, or a wait reported over, is worse), and the
+functions are found in libc by version, never through `RTLD_NEXT` first.
+At their first use, as upstream's: looked up at library load, the thirteen
+cost every process 0.3-0.4 ms of its start (a program that does nothing:
+5.65 -> 6.04 ms; 5.65 with the lookup at first use, 15 runs). Tracked external pages are pinned like arena pages.
+
+**What it costs.** The three locks every lock of a program goes through
+(`pthread_mutex_lock`, `pthread_rwlock_rdlock`, `pthread_rwlock_wrlock`) now
+go through a wrapper that tries first (dev box, 7 runs interleaved, object in
+a malloc'd block):
+
+| | before | after |
+|---|---|---|
+| mutex lock + unlock, uncontended | 4.4 ns | 5.7 ns |
+| rdlock + unlock, uncontended | 5.3 ns | 6.7 ns |
+| wrlock + unlock, uncontended | 5.7 ns | 6.2 ns |
+| one mutex, 4 threads, empty critical section | 68.6 M pairs/s | 61-62 M |
+| one mutex, 4 threads, held 1 us with 1 us between | 4.19 M pairs/s | 4.19-4.35 M |
+| condition variable ping-pong, 2 threads | 14.9 us | 15.0-15.2 us |
+
+The 10 % on the mutex that is fought over is the try (a second exchange on
+the lock word's cache line), not the pin: with `SMASH_WAIT_PIN=0` it is the
+same 62 M. Upstream's wrapper has the same shape. Whether the uncontended
+lock needs a wrapper at all is to be looked at again with upstream #148,
+whose per-tick scan of blocked threads finds a waiter without one.
+
+`SMASH_WAIT_PIN=0` switches the pins off (the wrappers stay). Read once, when
+the heap starts.
+
+**Not covered** (upstream #148 is about these): a futex wait that goes
+through none of these functions: a raw `syscall(SYS_futex)` (Rust's `std`,
+C++20 `std::atomic::wait`, abseil, folly), glibc's own internal locks (a
+`FILE`'s), C11 `mtx_lock`/`cnd_wait`, `pthread_join`, `pthread_once`. And a
+robust mutex whose owner dies while the page is inaccessible. In a fork
+child the parent's counts mean nothing (the generation): the child's own
+waiters pin as they go. A wait that is left by `longjmp` out of a signal
+handler keeps its pin (the page is not compressed again; nothing fails); a
+cancelled wait gives it back (the guard's destructor runs in the unwind).
+
+Not run here: under `idle`/`yt` (root), and with `SMASH_THP_UNIT` (a unit
+with a pinned page is refused whole, by the claim).
+
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
 Everything above assumes the access to a compressed page comes either from an
@@ -699,6 +808,8 @@ neither, and smash has no answer for them yet:
   only). gdb, py-spy and core dumps of a process under smash misreport its
   compressed heap.
 - **`futex` on a heap word** (documented above): no libc symbol to interpose.
+  The waits that go through pthread and semaphore functions are covered
+  since 2026-12-11 (the section before this one); a raw `futex` is not.
 
 In `SMASH_LARGE_ONLY=1` every I/O buffer over 1 MiB is a smash page, so the
 first two are the ones a 128-core NUMA deployment is likely to meet. The
