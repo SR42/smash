@@ -646,8 +646,22 @@ public:
         void* addr = base_ + already * kPageSize;
         size_t commit_bytes = (target - already) * kPageSize;
         vm::commitPages(addr, commit_bytes);
+        // Fresh pages are MISSING. The uffd check and the watermark advance
+        // are both under commit_lock_, which uffdInit holds while it
+        // publishes the fd (publishUnderCommitLock): either this sees the fd
+        // and maps the range to the zero page, or the range is below the
+        // watermark uffdInit's zero-fill pass covers.
         vm::uffdZeroFill(addr, commit_bytes);
         committed_pages_.store(target, std::memory_order_release);
+    }
+
+    // uffdInit: run publish() (the uffd fd store) under commit_lock_ and
+    // return the watermark at that point; see ensureCommitted.
+    template <class F>
+    size_t publishUnderCommitLock(F&& publish) {
+        LockGuard guard(commit_lock_);
+        publish();
+        return committed_pages_.load(std::memory_order_relaxed);
     }
 
     // SMASH_LANDMINES / SMASH_ZERO_FREE (debug): releasePages must see every

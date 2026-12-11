@@ -1457,6 +1457,29 @@ endforeach()
 # nested pointers (EFAULT, no crash). Each case parks the user memory on a
 # compressed page first. Linux for now (the macOS descriptions come next).
 if(NOT APPLE)
+  # An app's MADV_FREE before uffdInit published the uffd (a shared library's
+  # constructor runs before libsmash's) stayed lazy; the compressor then
+  # registered the region, and the kernel's reclaim of those pages left them
+  # MISSING: kernel writes into them failed (EFAULT). The helper library's
+  # constructor does the MADV_FREE.
+  add_library(uffd_publish_race_early SHARED uffd_publish_race_early.cpp)
+  set_target_properties(uffd_publish_race_early PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(uffd_publish_race_early PRIVATE Threads::Threads)
+  add_executable(uffd_publish_race_test uffd_publish_race_test.cpp)
+  set_target_properties(uffd_publish_race_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(uffd_publish_race_test PRIVATE uffd_publish_race_early Threads::Threads)
+  foreach(_upr_lo 0 1)
+    set(_upr_name test_uffd_publish_race_madvise)
+    if(_upr_lo)
+      set(_upr_name ${_upr_name}_large_only)
+    endif()
+    add_test(NAME ${_upr_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${_upr_lo}"
+        "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:uffd_publish_race_test>)
+    set_tests_properties(${_upr_name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endforeach()
+
   # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
   # recursion guard was process-wide: ENOSYS for the other thread).
   add_executable(lazy_resolve_race_test lazy_resolve_race_test.cpp)

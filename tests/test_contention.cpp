@@ -1,6 +1,7 @@
 // Test multi-threaded contention: 8 threads × 100K alloc/free cycles on SmashHeap
 #include "smash_heap.h"
 #include "smash/config.h"
+#include <alloc8/allocator_traits.h>
 
 #include <cstdio>
 #include <cstring>
@@ -89,10 +90,15 @@ static void* workerThread(void* arg) {
 }
 
 int main() {
-    // SmashHeap is normally a singleton managed by alloc8, but for testing
-    // we construct one directly. We need to be careful about bootstrap alloc.
-    alignas(SmashHeap) static char heap_buf[sizeof(SmashHeap)];
-    g_heap = new (heap_buf) SmashHeap();
+    // This binary links src/smash_heap.cpp, so alloc8's singleton SmashHeap
+    // is the process's malloc and its constructor (smash_start_main_thread)
+    // has already started that heap's compressor. Test that heap. A second
+    // SmashHeap constructed here started a second compressor on the same
+    // process-wide userfaultfd state (vm::g_uffd_*), which no real process
+    // has: ThreadSanitizer reported its uffdInit racing the singleton's
+    // coordinator (CI run 48440460134). threadInit / threadCleanup are
+    // idempotent, so the explicit calls below are harmless.
+    g_heap = alloc8::HeapRedirect<SmashHeap>::getHeap();
     g_heap->threadInit();
 
     constexpr int kNumThreads = 8;

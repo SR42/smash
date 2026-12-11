@@ -1321,7 +1321,10 @@ private:
             const char* v = std::getenv("SMASH_NO_COMPRESSOR");
             return v && v[0] == '1';
         }();
-        if (no_compressor) return;
+        if (no_compressor) {
+            vm::g_uffd_off.store(true, std::memory_order_release);  // uffdInit never runs
+            return;
+        }
         fault_handler_.start(faultCallback, this);
         compressor_.start();
     }
@@ -1571,7 +1574,12 @@ public:
             // SMASH_TRACK_EXTERNAL unset: on iff the compressor will reclaim
             // through userfaultfd. Decided before the VmRegion is published,
             // so no mapping can have been registered yet.
-            vm::teDecide(compressor_.uffdReclaimPlanned());
+            {
+                const bool uffd_planned = compressor_.uffdReclaimPlanned();
+                vm::teDecide(uffd_planned);
+                // No uffd will ever be registered here: MADV_FREE stays FREE.
+                if (!uffd_planned) vm::g_uffd_off.store(true, std::memory_order_release);
+            }
             compression_inited_ = true;
             g_smash_vm_region = &vm_region_;
             g_smash_page_states_for_external = &page_states_;

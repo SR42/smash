@@ -15,7 +15,7 @@ MD=$(cd "$(dirname "$0")" && pwd)
 LOG=${2:-$MD/../tmp/model-logs}
 W=${3:-8}
 LEAN=${LEAN:-$HOME/.elan/bin/lean}
-TERMINATING="SmashDeferredProtNone SmashExternalRace SmashRestoreThirdParty SmashNonDeferredFail SmashForkRestore SmashUffdMoveBack SmashLockToken"
+TERMINATING="SmashDeferredProtNone SmashExternalRace SmashRestoreThirdParty SmashNonDeferredFail SmashForkRestore SmashUffdMoveBack SmashLockToken SmashUffdPublish"
 mkdir -p "$LOG"
 if [ "${SKIP_TLC:-0}" != 1 ]; then
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/smash-tlc.XXXX")

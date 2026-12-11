@@ -106,9 +106,29 @@ inline bool uffdMoveSupported() {
 // page fails with EFAULT, so every page the allocator commits or releases is
 // immediately mapped to the shared zero page (no RSS; first write is an
 // ordinary CoW fault the kernel handles itself).
-inline int g_uffd_fd = -1;
+//
+// Publication. CompressorThread::uffdInit can run while app threads already
+// allocate and free (a thread started by a shared library's constructor runs
+// before libsmash's constructor starts the compressor). It sets g_uffd_lo,
+// g_uffd_hi and g_uffd_wp, then publishes g_uffd_fd with a seq_cst store;
+// readers load g_uffd_fd (uffdFd(): acquire) before the other three. The
+// zero-fill pass after the publication covers every page made MISSING before
+// it, as long as each path that makes pages MISSING checks the fd AFTER doing
+// so (decommitPages ends with a seq_cst fence for that). The one path that
+// checks first, VmRegion::ensureCommitted (fresh pages are MISSING from the
+// start), checks under commit_lock_, which uffdInit holds while it publishes
+// and reads the watermark the pass covers (model/SmashUffdPublish.tla).
+inline std::atomic<int> g_uffd_fd{-1};
 inline bool g_uffd_wp = false;  // arena also registered for (async) uffd-wp
 inline uintptr_t g_uffd_lo = 0, g_uffd_hi = 0;
+inline int uffdFd() { return g_uffd_fd.load(std::memory_order_acquire); }
+// Set once smash will never register memory with a uffd in this process
+// (uffd not planned, its init failed, or a fork child: children run classic).
+// Until then a page an app MADV_FREEs may later sit in a registered range,
+// where the kernel's lazy reclaim of it leaves a MISSING PTE nothing ever
+// zero-fills: the madvise wrapper turns MADV_FREE of tracked pages into
+// MADV_DONTNEED unless this is set.
+inline std::atomic<bool> g_uffd_off{false};
 // /proc/self/pagemap, opened by the compressor in uffd mode before any
 // sandbox can exist and reopened in a fork child (CompressorThread::
 // openSelfMemFds): PAGEMAP_SCAN finds the holes of a range in one ioctl. -1:
@@ -117,7 +137,7 @@ inline int g_uffd_pagemap_fd = -1;
 
 namespace uffd_detail {
 #if defined(__linux__)
-inline void resolveWp(uintptr_t lo, uintptr_t hi) {
+inline void resolveWp(int fd, uintptr_t lo, uintptr_t hi) {
     if (!g_uffd_wp) return;
     // A zap (MADV_DONTNEED) of a uffd-wp'd PTE leaves a wp marker, which
     // ZEROPAGE refuses (EEXIST) while the access still faults MISSING:
@@ -125,16 +145,16 @@ inline void resolveWp(uintptr_t lo, uintptr_t hi) {
     struct { uint64_t start, len, mode; } w{lo, hi - lo, 0};
     // _IOWR(0xAA, 0x06, struct uffdio_writeprotect) = UFFDIO_WRITEPROTECT
     const unsigned long kWp = (3UL << 30) | (sizeof(w) << 16) | (0xAAUL << 8) | 0x06UL;
-    (void)syscall(SYS_ioctl, g_uffd_fd, kWp, &w);
+    (void)syscall(SYS_ioctl, fd, kWp, &w);
 }
 // UFFDIO_ZEROPAGE over [lo, hi), page by page past present pages. Returns
 // false if it stopped at a page not registered with smash's uffd.
-inline bool zeroPages(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
+inline bool zeroPages(int fd, uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
     while (lo < hi) {
         struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
         // _IOWR(0xAA, 0x04, struct uffdio_zeropage) = UFFDIO_ZEROPAGE
         const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
-        if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return true;
+        if (syscall(SYS_ioctl, fd, kZero, &z) == 0) return true;
         if (z.zeropage > 0) { lo += static_cast<uintptr_t>(z.zeropage); continue; }
         if (errno == EAGAIN) continue;
         if (stop_unregistered && (errno == ENOENT || errno == EINVAL || errno == ESRCH)) return false;
@@ -144,7 +164,7 @@ inline bool zeroPages(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregi
 }
 // The holes (neither present nor swapped) of [lo, hi), each zero-filled.
 // False if PAGEMAP_SCAN is unavailable (the caller falls back).
-inline bool zeroHoles(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
+inline bool zeroHoles(int fd, uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregistered) {
     if (g_uffd_pagemap_fd < 0) return false;
     struct Region { uint64_t start, end, categories; };
     struct ScanArg {  // struct pm_scan_arg (Linux 6.7 uAPI)
@@ -168,23 +188,23 @@ inline bool zeroHoles(uintptr_t lo, uintptr_t hi, uintptr_t ps, bool stop_unregi
         a.category_mask = kPresent | kSwapped;
         a.return_mask = kPresent | kSwapped;
         const long n = syscall(SYS_ioctl, g_uffd_pagemap_fd, kScan, &a);
-        if (n < 0) return start != lo ? (zeroPages(start, hi, ps, stop_unregistered), true) : false;
+        if (n < 0) return start != lo ? (zeroPages(fd, start, hi, ps, stop_unregistered), true) : false;
         for (long r = 0; r < n; ++r)
-            if (!zeroPages(vec[r].start, vec[r].end, ps, stop_unregistered)) return true;
+            if (!zeroPages(fd, vec[r].start, vec[r].end, ps, stop_unregistered)) return true;
         if (a.walk_end <= start) break;
         start = a.walk_end;
     }
     return true;
 }
-inline void zeroFill(uintptr_t lo, uintptr_t hi, bool stop_unregistered) {
+inline void zeroFill(int fd, uintptr_t lo, uintptr_t hi, bool stop_unregistered) {
     const uintptr_t ps = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     lo &= ~(ps - 1);
     if (hi <= lo) return;
-    resolveWp(lo, hi);
+    resolveWp(fd, lo, hi);
     // One ZEROPAGE over the whole range first: a fresh range is all holes.
     struct { uint64_t start, len, mode; int64_t zeropage; } z{lo, hi - lo, 0, 0};
     const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
-    if (syscall(SYS_ioctl, g_uffd_fd, kZero, &z) == 0) return;
+    if (syscall(SYS_ioctl, fd, kZero, &z) == 0) return;
     if (z.zeropage > 0) lo += static_cast<uintptr_t>(z.zeropage);
     else if (errno == EAGAIN) {}
     else if (errno != EEXIST) {
@@ -196,7 +216,7 @@ inline void zeroFill(uintptr_t lo, uintptr_t hi, bool stop_unregistered) {
     // app just wrote, cached on free. Page by page that is one failing ioctl
     // per present page (#177: 1024 per freed 4 MiB block, 26-56x slower than
     // glibc). Scan for the holes instead.
-    if (!zeroHoles(lo, hi, ps, stop_unregistered)) zeroPages(lo, hi, ps, stop_unregistered);
+    if (!zeroHoles(fd, lo, hi, ps, stop_unregistered)) zeroPages(fd, lo, hi, ps, stop_unregistered);
 }
 #endif
 }  // namespace uffd_detail
@@ -207,8 +227,9 @@ inline void zeroFill(uintptr_t lo, uintptr_t hi, bool stop_unregistered) {
 // registered, so that only happens when the app unmapped them meanwhile.
 inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi) {
 #if defined(__linux__)
-    if (g_uffd_fd < 0 || hi <= lo) return;
-    uffd_detail::zeroFill(lo, hi, true);
+    const int fd = uffdFd();
+    if (fd < 0 || hi <= lo) return;
+    uffd_detail::zeroFill(fd, lo, hi, true);
 #else
     (void)lo; (void)hi;
 #endif
@@ -216,12 +237,13 @@ inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi) {
 
 inline void uffdZeroFill(void* addr, size_t size) {
 #if defined(__linux__)
-    if (g_uffd_fd < 0 || size == 0) return;
+    const int fd = uffdFd();  // before g_uffd_lo / g_uffd_hi
+    if (fd < 0 || size == 0) return;
     uintptr_t lo = reinterpret_cast<uintptr_t>(addr), hi = lo + size;
     if (lo < g_uffd_lo) lo = g_uffd_lo;
     if (hi > g_uffd_hi) hi = g_uffd_hi;
     if (hi <= lo) return;
-    uffd_detail::zeroFill(lo, hi, false);
+    uffd_detail::zeroFill(fd, lo, hi, false);
 #else
     (void)addr; (void)size;
 #endif
@@ -441,6 +463,11 @@ inline void decommitPages(void* addr, size_t size) {
     // current eager-reclaim RSS behavior.
     static const int madv = madvMode();
     rawMadvise(addr, size, madv);
+    // The caller's uffdZeroFill reads g_uffd_fd next. The drop must be
+    // ordered before that load (store -> load), so that uffdInit's zero-fill
+    // pass sees this page MISSING whenever the load misses the fd (see
+    // g_uffd_fd). One fence after a madvise syscall.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 #elif defined(__APPLE__)
     // MADV_FREE_REUSABLE tells the kernel to reclaim physical backing immediately.
     // Must be called while pages are still accessible (PROT_READ or PROT_RW);

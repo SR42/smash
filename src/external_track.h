@@ -144,7 +144,13 @@ inline size_t detachRange(VmRegion* vm, void* base, size_t len, Mode mode) {
 // After the app's discard madvise of [base, base+len) returned: zero-fill
 // the uffd-registered pages it purged.
 inline void refillRange(VmRegion* vm, void* base, size_t len) {
-    if (!vm || !base || !len || !enabled() || vm::g_uffd_fd < 0) return;
+    if (!vm || !base || !len || !enabled()) return;
+    // The madvise syscall is done; order it before the fd / registration
+    // loads (store -> load), so a registration this misses zero-fills the
+    // purged pages itself (registerExternalRun: flags, REGISTER, then the
+    // hole scan).
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (vm::uffdFd() < 0) return;
     if (vm->externalLivePages() == 0) return;
     ExternalDetachFn fn = g_smash_external_detach.load(std::memory_order_acquire);
     if (fn) fn(pageDown(base), pageUp(base, len), kRefill);

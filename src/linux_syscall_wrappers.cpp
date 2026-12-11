@@ -2100,7 +2100,14 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
         const size_t tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kPurge);
         int adv = advice;
 #ifdef MADV_FREE
-        if (tracked && advice == MADV_FREE && smash::vm::g_uffd_fd >= 0) adv = MADV_DONTNEED;
+        // Not only once the uffd is on: a page lazily freed before the
+        // compressor registers its range (with uffd init still to come, or
+        // in flight on another thread) is reclaimed by the kernel later,
+        // registered, and left MISSING for good (EFAULT on a kernel-mode
+        // access). Until smash knows it will never register (g_uffd_off),
+        // FREE of a tracked page is DONTNEED.
+        if (tracked && advice == MADV_FREE && !smash::vm::g_uffd_off.load(std::memory_order_acquire))
+            adv = MADV_DONTNEED;
 #endif
         const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, adv));
         if (tracked) smash::ext::refillRange(vm, addr, len);
@@ -2183,7 +2190,7 @@ SMASH_VISIBLE int ioctl(int fd, unsigned long req, ...) {
     va_start(ap, req);
     void* arg = va_arg(ap, void*);
     va_end(ap);
-    if (req == UFFDIO_REGISTER && arg && fd != smash::vm::g_uffd_fd) {
+    if (req == UFFDIO_REGISTER && arg && fd != smash::vm::uffdFd()) {
         auto* vm = smash::g_smash_vm_region;
         const auto* r = static_cast<const uffdio_register*>(arg);
         if (vm && r->range.len)

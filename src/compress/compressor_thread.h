@@ -560,7 +560,10 @@ class CompressorThread {
     // No protection changes, no VMA splits. Pages protected PROT_NONE before
     // a fork (prot_none_) keep the classic path; the child never uses uffd.
     int uffd_ = -1;
-    bool uffd_mode_ = false;
+    // Read by app threads (fault handler, detach / pin paths) while uffdInit
+    // sets it: atomic. Set once uffd_, uffd_scratch_ and prot_none_ are in
+    // place and the fd is published, before the zero-fill pass.
+    std::atomic<bool> uffd_mode_{false};
     bool uffd_init_done_ = false;
     uint8_t* prot_none_ = nullptr;
     char* uffd_scratch_ = nullptr;  // one page per fault slot, uffd-registered
@@ -736,6 +739,14 @@ private:
     void uffdInit() {
         if (uffd_init_done_) return;
         uffd_init_done_ = true;
+        // Every way out but success: smash never registers memory with a uffd
+        // in this process, so the madvise wrapper may leave MADV_FREE alone.
+        struct OffUnlessOn {
+            const std::atomic<bool>& on;
+            ~OffUnlessOn() {
+                if (!on.load(std::memory_order_relaxed)) vm::g_uffd_off.store(true, std::memory_order_release);
+            }
+        } off_unless_on{uffd_mode_};
         if (observe_) return;  // observe mode never reclaims: no uffd registration
         // Default on where the kernel supports it (UFFDIO_MOVE: Linux 6.8+);
         // SMASH_UFFD=0 opts out, SMASH_UFFD=1 also reports why it is off.
@@ -798,13 +809,6 @@ private:
         sreg.range.len = scratch_len;
         sreg.mode = UFFDIO_REGISTER_MODE_MISSING;
         if (ioctlRaw(fd, UFFDIO_REGISTER, &sreg) != 0) { vm::rawMunmap(sc, scratch_len); return fail("scratch REGISTER"); }
-        struct uffdio_register reg{};
-        reg.range.start = reinterpret_cast<uintptr_t>(vm_->base());
-        reg.range.len = vm_->contigPages() * kPageSize;
-        reg.mode = UFFDIO_REGISTER_MODE_MISSING | (wp ? UFFDIO_REGISTER_MODE_WP : 0);
-        if (ioctlRaw(fd, UFFDIO_REGISTER, &reg) != 0) { vm::rawMunmap(sc, scratch_len); return fail("arena REGISTER"); }
-        wp_scan_ = wp;
-        vm::g_uffd_wp = wp;
         uffd_ = fd;
         uffd_scratch_ = static_cast<char*>(sc);
         uffd_rbatch_ = uffd_scratch_ + static_cast<size_t>(kFaultSlotCount + 1) * kPageSize;
@@ -824,14 +828,51 @@ private:
                 return fail("UFFDIO_MOVE self-test");
             }
         }
+        // The arena last: from this REGISTER on, a MISSING arena page that
+        // an app thread touches faults until uffd_mode_ is set below (the
+        // ACTIVE fault path retries), and one the kernel touches fails
+        // (EFAULT) until the zero-fill pass maps it.
+        struct uffdio_register reg{};
+        reg.range.start = reinterpret_cast<uintptr_t>(vm_->base());
+        reg.range.len = vm_->contigPages() * kPageSize;
+        reg.mode = UFFDIO_REGISTER_MODE_MISSING | (wp ? UFFDIO_REGISTER_MODE_WP : 0);
+        if (ioctlRaw(fd, UFFDIO_REGISTER, &reg) != 0) {
+            uffd_ = -1; uffd_scratch_ = nullptr; uffd_rbatch_ = nullptr;
+            vm::rawMunmap(sc, scratch_len);
+            return fail("arena REGISTER");
+        }
+        wp_scan_ = wp;
         prot_none_ = bootstrapArray<uint8_t>(vm_->totalPages(), "pp_prot_none");
+        vm::g_uffd_wp = wp;
         vm::g_uffd_lo = reinterpret_cast<uintptr_t>(vm_->base());
         vm::g_uffd_hi = vm::g_uffd_lo + vm_->contigPages() * kPageSize;
-        vm::g_uffd_fd = fd;
+        // App threads may be allocating and freeing right now (a thread a
+        // shared library's constructor started runs before libsmash's
+        // constructor gets here). Every page they make MISSING must end up
+        // mapped to the zero page, or a kernel-mode access to it fails with
+        // EFAULT (read() into a fresh malloc block) for good:
+        // - a commit (fresh pages, MISSING from the start) checks the fd and
+        //   advances the watermark under commit_lock_. Publish under the
+        //   same lock and read the watermark there: a commit either sees the
+        //   fd and fills its own range, or is below `committed`. (Before: a
+        //   plain fd store, then a load of the bump pointer, which the
+        //   commit had advanced before its fd check. Correct if the two
+        //   threads' accesses interleave, but the CPU may perform the load
+        //   before the store is visible (store buffering, allowed on x86 as
+        //   on arm64): both then miss each other's write.)
+        // - a drop (decommitPages) checks the fd after its madvise, behind a
+        //   seq_cst fence that pairs with the one below: it either sees the
+        //   fd, or its page is MISSING when the pass below reaches it.
+        // - an app's MADV_FREE of a tracked page: the madvise wrapper turns
+        //   it into DONTNEED unless vm::g_uffd_off (see there).
+        // model/SmashUffdPublish.tla, SmashUffdPublish.lean.
+        const size_t committed = vm_->publishUnderCommitLock(
+            [&] { vm::g_uffd_fd.store(fd, std::memory_order_seq_cst); });
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        uffd_mode_.store(true, std::memory_order_seq_cst);
         // Everything committed so far that was never touched is MISSING:
         // map it to the zero page (present pages are skipped).
-        vm::uffdZeroFill(vm_->base(), vm_->committedPages() * kPageSize);
-        uffd_mode_ = true;
+        vm::uffdZeroFill(vm_->base(), committed * kPageSize);
         vm::FaultHandler::ensureInstalledIfRunning();  // own SIGBUS now
         uffdLog(wp_scan_ ? "[smash] userfaultfd mode on (MOVE reclaim, UFFDIO_COPY restore, PAGEMAP_SCAN writes)\n"
                          : "[smash] userfaultfd mode on (MOVE reclaim, UFFDIO_COPY restore)\n");
@@ -2327,7 +2368,8 @@ public:
         }
         // Child: the inherited uffd refers to the PARENT's mm; never use it.
         if (uffd_ >= 0) { close(uffd_); uffd_ = -1; }
-        vm::g_uffd_fd = -1;
+        vm::g_uffd_fd.store(-1, std::memory_order_seq_cst);
+        vm::g_uffd_off.store(true, std::memory_order_release);  // uffdInit never runs again here
         uffd_mode_ = false;
         wp_scan_ = false;  // child: no uffd-wp registration (soft-dirty again)
         vm::g_uffd_wp = false;

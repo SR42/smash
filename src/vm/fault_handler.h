@@ -857,7 +857,7 @@ public:
         // userfaultfd mode delivers smash's faults as SIGBUS; an app that
         // installs its own SIGBUS handler after us (Redis does, at startup)
         // must not keep it.
-        const bool want_bus = g_uffd_fd >= 0;
+        const bool want_bus = uffdFd() >= 0;
 #endif
         bool bus_reinstall = false;
         if (want_bus) {
