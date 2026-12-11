@@ -38,6 +38,10 @@ Observe mode uses the write tracker a run would (`SMASH_WRITE_TRACK`, the report
 
 Reads are seen only where they leave a mark without a fault: the idle bitmap (root, or `smash-idled`; `read_tracking` `page_idle` or `smash-idled`), which the read check arms before compression as in a run and which a reclaimed page is armed with again, and the scanning trackers. Otherwise `read_tracking` is `none`: a page that is read and never written counts as reclaimed, and its faults back are not projected. A run on the same host would have kept such pages uncompressed with the PROT_NONE read check, which a dry run does not apply. So without read tracking the saving is an upper bound and the fault rate a lower bound for a workload that reads cold-looking memory.
 
+**A page of a transparent huge page** (from upstream #133). The bitmap has one bit for the whole folio, at its head frame. The read check armed such a page by its own frame; the mark, which is read back here before it is trusted, did not take, and the page was armed PROT_NONE instead. A run lost nothing but the huge mapping; observe mode protects nothing, so there the page had no read signal at all, and through `smash-idled`, where nothing is read back, it read as accessed at every check and was never compressed or projected. Both now arm and test the folio's head (`idlePfnForPage`; the daemon's `folioHeadPfn`), where `/proc/kpageflags` can be read and the arena may hold large folios at all (`arenaMayHoldLargeFolios`). One read anywhere in the folio then counts for every armed page of it, as under `SMASH_WRITE_TRACK=idle`; arming a second page of a folio sets the bit again, so a read between the first page's last check and that arm goes unseen for the first. **Not run on this branch: all of it needs root.** `test_observe_read_{root,idled}_{full,large_only}[_thp]` are upstream's tests for it and exit 77 on the dev box; `test_page_idle` checks the head lookup against a flags file it makes.
+
+Upstream's other fix in #133, that Phase 1 tested the idle bit of pages nobody had armed (so with PROT_READ write tracking and the bitmap nothing was ever compressed), was not needed: `idle_armed_` has recorded the armed pages here since this branch's own fix of that defect ([defect-history.md](defect-history.md), "Idle-page read tracking (root only)").
+
 ### What a dry run still does to the application
 
 1. **The allocator is smash's.** Full mode replaces malloc for everything, large-only for what it manages. Its bugs, its layout and its metadata are all there. Large-only is the smaller change.
@@ -87,7 +91,12 @@ Upstream's tool as it is (`tools/smash-estimate/`, built by default on Linux, `S
 
 - `soft-dirty` also clears the referenced bits and caps each mapping's idle bytes by its unreferenced bytes (`smaps` `Referenced`), thinning that mapping's sample pool to match. A VMA that changes during the window (a growing brk heap) gets `VM_SOFTDIRTY` and every page reads dirty; such mappings (more dirty than referenced bytes, which cannot be otherwise) fall back to `referenced`, and the output says so.
 - `referenced` cannot say which pages are idle, only how many, so it samples compressibility from all present pages of each mapping.
-- `idle` has not been run here (root).
+- `idle` marks every tracked page's frame idle at the start and reads the bitmap at each point. Two fixes from upstream #133, made there after the tool's first runs on a host with the bitmap:
+  - **Transparent huge pages.** The bitmap keeps a large folio by its head frame only: a mark on a tail is ignored and a tail always reads "not idle" (`mm/page_idle.c`), while `pagemap` gives every 4 KiB page its own frame number. Every tail of a huge page read as accessed (upstream: `estimate_target` under THP `always`, 2.2 MiB idle of 80). The tool looks up each page's head in `/proc/kpageflags` (`vm::folioHeadPfn`, `src/vm/page_idle.h`, shared with the compressor and `smash-idled`), so one access anywhere in a folio marks all its pages, which is the kernel's granularity, and the output says how many pages were in large folios.
+  - **The zero page.** An anonymous page that was read and never written maps the shared zero page: present in `pagemap`, not in RSS, never idle. It was counted as present (128 MiB "present" against 113 MiB RSS). Where frame numbers are visible (root) such pages are skipped, in every method.
+- `--method auto` takes `idle` wherever the bitmap opens and `pagemap` shows frame numbers (root), also where soft-dirty works.
+- `smash-idled` does not make `idle` unprivileged: the daemon answers for the connecting process's own pages, in one registered range; the estimator needs another process's many mappings.
+- **`idle` has not been run on this branch** (root). `test_smash_estimate_idle` and `_idle_thp` exit 77 on the dev box; upstream's results for them are in [tests.md](tests.md).
 
 **Permissions.** Reading page contents is `process_vm_readv`, so ptrace access: root, being the target's parent (`-- <command>`), yama `ptrace_scope=0`, or a target that called `prctl(PR_SET_PTRACER)`. Without it the idle bytes are printed with no savings (exit code 3).
 
@@ -97,11 +106,11 @@ Upstream's tool as it is (`tools/smash-estimate/`, built by default on Linux, `S
 
 **Not modelled**: smash's own layout (call sites in arenas, metadata off the data pages: a glibc heap's chunk headers are touched by frees and consolidation, which overstates touches), the cold floor and the back-offs (the default cold timeout is 10 s: use a window at least that long), faults back, the stores' fragmentation.
 
-Tests: `test_smash_estimate`, `test_smash_estimate_referenced` ([tests.md](tests.md)). Unprivileged, so they run in CI.
+Tests: `test_smash_estimate`, `test_smash_estimate_referenced` ([tests.md](tests.md)), unprivileged, so they run in CI; `test_smash_estimate_idle`, `test_smash_estimate_idle_thp` need root or `sudo -n`.
 
 ## Comparing the estimates with a run
 
-`bench/validate_estimator.py --build-dir <bench build> --runs 5` (needs `-DSMASH_BUILD_BENCH=ON`) runs `bench_sqlite` under glibc with `smash-estimate`, in observe mode and under smash, in random interleaved order, and compares each projection with the measured RSS reduction at the same point of the serving phase.
+`bench/validate_estimator.py --build-dir <bench build> --runs 5` (needs `-DSMASH_BUILD_BENCH=ON`; `--methods idle,referenced` runs one glibc configuration per `smash-estimate` method, from upstream #133) runs `bench_sqlite` under glibc with `smash-estimate`, in observe mode and under smash, in random interleaved order, and compares each projection with the measured RSS reduction at the same point of the serving phase.
 
 ### Measured here
 

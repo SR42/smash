@@ -76,6 +76,7 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <sys/socket.h>       // smash-idled client
 #include <sys/un.h>
 #include "smash/idled_protocol.h"
+#include "../vm/page_idle.h"
 #include <linux/membarrier.h> // MEMBARRIER_CMD_*
 #include <linux/futex.h>      // FUTEX_* for the NUMA group handshake
 #include <sched.h>            // cpu_set_t, sched_getcpu
@@ -2816,7 +2817,7 @@ private:
                             idle_armed_[i] = 0;
                         }
                     } else if (idle_read_ok_ == 1) {
-                        uint64_t pfn = pfnForPage(i);
+                        uint64_t pfn = idlePfnForPage(i);
                         if (pfn && !isPageIdle(pfn)) {           // read since armed
                             accessed = true;
                             idle_armed_[i] = 0;
@@ -3968,7 +3969,7 @@ private:
             return true;
         }
         if (idle_read_ok_ != 1 || !idle_armed_) return false;
-        const uint64_t pfn = pfnForPage(i);
+        const uint64_t pfn = idlePfnForPage(i);
         if (pfn) {
             markPageIdle(pfn);
             if (isPageIdle(pfn)) {
@@ -4049,7 +4050,7 @@ private:
             return;
         }
         if (idle_read_ok_ == 1 && idle_armed_) {
-            uint64_t pfn = pfnForPage(page_idx);
+            uint64_t pfn = idlePfnForPage(page_idx);
             if (pfn) {
                 markPageIdle(pfn);
                 // Verify the mark took: the kernel ignores it for a page not
@@ -7560,6 +7561,12 @@ private:
             page_idle_fd_ = -1;
             return false;
         }
+        // A page of a large folio answers through the folio's head frame
+        // (idlePfnForPage). Only where the arena can hold one; where the
+        // flags cannot be read such a page's mark does not take and it is
+        // armed PROT_NONE, as every page of a huge page was before.
+        if (kpageflags_fd_ < 0 && arenaMayHoldLargeFolios())
+            kpageflags_fd_ = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
         idle_read_ok_ = 1;
         return true;
 #else
@@ -7578,6 +7585,23 @@ private:
         if (pread(pagemap_fd_, &e, sizeof(e), off) != (ssize_t)sizeof(e)) return 0;
         if (!((e >> 63) & 1)) return 0;  // not present
         return e & ((1ULL << 55) - 1);
+    }
+
+    // The frame whose idle bit answers for a page in the read check: the
+    // page's own, or the head of its large folio (from upstream #133). The
+    // bitmap keeps one bit per folio, at the head: a mark on a tail is
+    // ignored and a tail always reads "not idle". Here that was caught (the
+    // mark is read back before it is trusted) and the page armed PROT_NONE
+    // instead, 4 KiB of a huge page at a time; in observe mode, which
+    // protects nothing, such a page had no read signal at all. Through the
+    // head, one read anywhere in the folio is a read of every armed page in
+    // it, which is how the kernel keeps it and how SMASH_WRITE_TRACK=idle
+    // takes a large folio. Arming a second page of a folio sets the bit
+    // again: a read between the first page's last check and that arm, less
+    // than a tick, goes unseen for the first.
+    uint64_t idlePfnForPage(size_t page_idx) {
+        const uint64_t pfn = pfnForPage(page_idx);
+        return pfn && kpageflags_fd_ >= 0 ? vm::folioHeadPfn(kpageflags_fd_, pfn) : pfn;
     }
 
     // Set the idle bit for a PFN (the bitmap is u64-per-64-PFN; bit = pfn%64).

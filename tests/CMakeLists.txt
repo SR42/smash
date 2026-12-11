@@ -681,7 +681,56 @@ if(TARGET smash-estimate)
            COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target>)
   add_test(NAME test_smash_estimate_referenced
            COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> referenced)
-  set_tests_properties(test_smash_estimate test_smash_estimate_referenced PROPERTIES TIMEOUT 60)
+  # The _idle variants force the page_idle bitmap method (root, or `sudo -n`;
+  # CONFIG_IDLE_PAGE_TRACKING; exit 77 otherwise). _idle_thp backs the target
+  # with transparent huge pages, whose tail frames the bitmap never tracks
+  # (from upstream #133).
+  add_test(NAME test_smash_estimate_idle
+           COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> idle)
+  add_test(NAME test_smash_estimate_idle_thp
+           COMMAND estimate_test $<TARGET_FILE:smash-estimate> $<TARGET_FILE:estimate_target> idle thp)
+  set_tests_properties(test_smash_estimate test_smash_estimate_referenced
+                       test_smash_estimate_idle test_smash_estimate_idle_thp PROPERTIES TIMEOUT 60)
+endif()
+
+# The head frame of a large folio from a kpageflags-shaped file made by the
+# test: the one piece of the idle-bitmap code that needs no root.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_page_idle test_page_idle.cpp)
+  target_include_directories(test_page_idle PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME test_page_idle COMMAND test_page_idle)
+  set_tests_properties(test_page_idle PROPERTIES TIMEOUT 30)
+endif()
+
+# Observe mode's READ tracking through the idle-page bitmap (from upstream
+# #133; root, or `sudo -n`; CONFIG_IDLE_PAGE_TRACKING; exit 77 otherwise): a
+# region that is read all the time must not be projected, and reads of a
+# projected region must count as refaults_read. _root: smash opens the bitmap
+# itself; _idled: unprivileged, through a smash-idled daemon the test starts
+# for itself. _thp: only with THP "always": the pages are in 2 MiB folios,
+# which the bitmap tracks by their head frame.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")   # smash-idled is defined after this directory: same condition
+  add_executable(observe_read_track_test observe_read_track_test.cpp)
+  foreach(_lo 0 1)
+    if(_lo)
+      set(_sfx large_only)
+      set(_arg large_only)
+    else()
+      set(_sfx full)
+      set(_arg "")
+    endif()
+    add_test(NAME test_observe_read_root_${_sfx}
+             COMMAND observe_read_track_test $<TARGET_FILE:smash> root ${_arg})
+    add_test(NAME test_observe_read_idled_${_sfx}
+             COMMAND observe_read_track_test $<TARGET_FILE:smash> idled $<TARGET_FILE:smash-idled> ${_arg})
+    add_test(NAME test_observe_read_root_${_sfx}_thp
+             COMMAND observe_read_track_test $<TARGET_FILE:smash> root ${_arg} thp)
+    add_test(NAME test_observe_read_idled_${_sfx}_thp
+             COMMAND observe_read_track_test $<TARGET_FILE:smash> idled $<TARGET_FILE:smash-idled> ${_arg} thp)
+    set_tests_properties(test_observe_read_root_${_sfx} test_observe_read_idled_${_sfx}
+                         test_observe_read_root_${_sfx}_thp test_observe_read_idled_${_sfx}_thp
+                         PROPERTIES TIMEOUT 120)
+  endforeach()
 endif()
 
 # Observe (dry-run) mode, SMASH_MODE=observe (from upstream #118): one
