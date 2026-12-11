@@ -66,6 +66,52 @@ inline bool eligibleMapping(int prot, int flags) {
     return prot == (PROT_READ | PROT_WRITE);
 }
 
+// madvise advice after which a compressed page breaks the rule the caller
+// asked the kernel for (from upstream #141; the hold bits are this
+// branch's, for pages of the arena: CompressorThread::holdRange).
+//   MADV_WIPEONFORK     a fork child must read zeros, and of a compressed
+//                       page it read the parent's data, from the blob
+//   MADV_DONTFORK       the child has no mapping there
+//   MADV_GUARD_INSTALL  (Linux 6.13) an access must fault for the caller
+// An external mapping is untracked at such a call. 0: no such advice.
+inline int holdAdvice(int advice) {
+#ifdef __linux__
+    switch (advice) {
+    case 10:  return hold::kDontFork;     // MADV_DONTFORK
+    case 18:  return hold::kWipeOnFork;   // MADV_WIPEONFORK
+    case 102: return hold::kGuard;        // MADV_GUARD_INSTALL
+    default:  return 0;
+    }
+#else
+    (void)advice;
+    return 0;
+#endif
+}
+// ...and the advice that takes each back.
+inline int unholdAdvice(int advice) {
+#ifdef __linux__
+    switch (advice) {
+    case 11:  return hold::kDontFork;     // MADV_DOFORK
+    case 19:  return hold::kWipeOnFork;   // MADV_KEEPONFORK
+    case 103: return hold::kGuard;        // MADV_GUARD_REMOVE
+    default:  return 0;
+    }
+#else
+    (void)advice;
+    return 0;
+#endif
+}
+// MADV_POPULATE_READ / _WRITE (Linux 5.14): the range is to be in memory,
+// and the kernel's prefault fails on a compressed page.
+inline bool populateAdvice(int advice) {
+#ifdef __linux__
+    return advice == 22 || advice == 23;
+#else
+    (void)advice;
+    return false;
+#endif
+}
+
 // madvise advice values that discard page contents.
 inline bool discardAdvice(int advice) {
     switch (advice) {

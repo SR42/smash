@@ -1402,6 +1402,55 @@ against 7.1 for its siblings: the fast path's sensitivity to placement again
 ("The lean entries' alignment"), not looked into since that variant is not
 the one taken.
 
+## Large-block entries on a line (2026-12-11)
+
+The same thing as the lean entries, one level down. The harness's `mid64k`
+(100 blocks of 64 KiB, malloc and free through the block cache, one thread)
+read 34.6, 35.7 and 37.6 ns per operation on three consecutive commits: the
+step before, the grouped external-page hash, and the holds for upstream
+#141's calls. Neither of the last two is on that path except for
+`VmRegion::contains`, which the free calls and which was inlined in the
+first and third build and not in the second. 15 interleaved runs each, no
+overlap between the first and the third.
+
+| Build | `LargeAlloc::allocate` | `::deallocate` | `mid64k` |
+|---|---|---|---|
+| the step before | line + 0 | + 16 | 34.6 ns |
+| + grouped hash | + 32 | + 0 | 35.7 |
+| + holds | + 48 | + 48 | 37.6 |
+| the step before, `-falign-functions=64` | + 0 | + 0 | 34.7 |
+| + holds, `-falign-functions=64` | + 0 | + 0 | 34.5 |
+| + holds, the two functions `aligned(64)` | + 0 | + 0 | 34.7 |
+
+With every function on a line the first and the third build measure the
+same, so the 9 % was placement and none of it the code. `allocate` and
+`deallocate` are declared `aligned(64)` now (`large_alloc.h`), and
+`test_large_entry_align` reads the built library's symbol table for it
+(they are local symbols; the clones the optimizer makes keep the
+alignment). Which of the two matters, and whether `mallocFull`, `freeFull`
+and `mallocSlow` have a bad position of their own, was not separated: they
+sat 0, 32 and 16 bytes into a line (`mallocFull`), 48 in all three builds
+(`freeFull`), and the result followed the two that are pinned now.
+
+**SQLite's cold p99 moves the same way.** `bench_sqlite`'s p99 of a query
+that meets compressed pages read 92.5, 85.5 and 89-92 us in the gates of
+three consecutive steps, none of which changed the fault path. Nine
+interleaved runs of four builds: the step before 84.9, this step 92.1
+(+9 %); the same two with `-falign-functions=64`, 84.6 and 83.9. Which
+function it is was not looked for, and nothing is pinned for it. So for a
+gate: **a difference on a path the change is not on is checked first by
+building both sides with `-falign-functions=64`**, which costs two builds
+and one benchmark and has answered the question both times. Making that
+flag the build's default would take these out of every later comparison;
+it was not done here (it moves every function of the library, and has only
+been measured on these two benchmarks).
+
+**The first gate run of this step measured nothing**: the harness takes
+library names, it was given paths, the preload did not resolve and both
+columns were glibc. What showed it was that nothing was compressed in
+either column (`cold_rss_end_pct` 100.2 against 19.1 in the gate before).
+A column whose compression numbers read as "no smash" is no smash.
+
 ## The slab's written counters on their own line; larson and where statics land (2026-12-10, upstream #110)
 
 Upstream #110 pads `Slab::resident_empty_bytes_` and `slab_tick_`, which

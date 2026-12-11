@@ -34,6 +34,8 @@
 #include <sys/select.h>
 #include <sys/random.h>
 #include <sys/ioctl.h>
+#include <linux/types.h>
+#include <linux/userfaultfd.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/statvfs.h>
@@ -1576,6 +1578,59 @@ SMASH_VISIBLE int epoll_ctl_232(int epfd, int op, int fd, struct epoll_event* ev
 }
 __asm__(".symver epoll_ctl_232,epoll_ctl@GLIBC_2.3.2");
 
+// A range the application puts under a rule of the kernel's that a
+// compressed page breaks (smash::ext::holdAdvice, an application's own
+// userfaultfd, io_uring fixed buffers). An external mapping is untracked,
+// as upstream #141 does it; a page of the arena cannot be, so it is held
+// (CompressorThread::holdRange): brought back if compressed, and not
+// compressed again until the rule is taken back or the page is freed.
+// Measured before, 4 MiB with every page compressed, the same for malloc'd
+// memory and for a tracked mapping:
+//   MADV_WIPEONFORK         the fork child read the parent's data
+//   MADV_POPULATE_WRITE     failed with EINVAL
+//   UFFDIO_REGISTER (the application's own userfaultfd, missing mode): the
+//                           first touch of the range was a SIGBUS
+//   io_uring fixed buffer   under every tracker but soft-dirty (the kernel
+//                           does not clear the soft-dirty bit of a pinned
+//                           page, which then never looks cold): after the
+//                           buffer was compressed and written again,
+//                           WRITE_FIXED put the old contents in the file
+static inline void holdArenaRange(smash::VmRegion* vm, const void* addr, size_t len, int bits, bool set) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(vm->base());
+    const uintptr_t e = b + vm->contigPages() * smash::kPageSize;
+    if (a + len < a || a >= e || a + len <= b) return;
+    if (auto fn = smash::g_smash_arena_hold.load(std::memory_order_acquire)) fn(a, a + len, bits, set ? 1 : 0);
+}
+static inline void guardRange(smash::VmRegion* vm, void* addr, size_t len, int bits) {
+    smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
+    holdArenaRange(vm, addr, len, bits, true);
+}
+
+// The application's UFFDIO_REGISTER / UFFDIO_UNREGISTER (see guardRange).
+// The range is read before the call: UFFDIO_REGISTER's argument is a
+// uffdio_register, which begins with the uffdio_range that is all of
+// UFFDIO_UNREGISTER's.
+static int appUffdRange(smash::VmRegion* vm, int (*real)(int, unsigned long, void*), int fd,
+                        unsigned long request, void* arg) {
+    const uffdio_range r = *static_cast<const uffdio_range*>(arg);
+    void* const start = reinterpret_cast<void*>(static_cast<uintptr_t>(r.start));
+    const size_t len = static_cast<size_t>(r.len);
+    const bool reg = request == UFFDIO_REGISTER;
+    if (reg && len) guardRange(vm, start, len, smash::hold::kUffd);
+    smash::vm::touchRangeWritable(arg, _IOC_SIZE(request));
+    const int rc = real(fd, request, arg);
+    // Refused (smash's own userfaultfd has the arena under
+    // SMASH_WRITE_TRACK=uffd, and a mapping answers to one): nothing to
+    // hold for. Unregistered: the pages are ordinary again.
+    if (len && (reg ? rc != 0 : rc == 0)) {
+        const int e = errno;
+        holdArenaRange(vm, start, len, smash::hold::kUffd, false);
+        errno = e;
+    }
+    return rc;
+}
+
 // ── ioctl ───────────────────────────────────────────────────────────────────
 // The argument is whatever the driver says it is. _IOC-encoded request numbers
 // carry the struct's size in their top bits; the legacy numbers (FIONREAD,
@@ -1593,6 +1648,11 @@ SMASH_VISIBLE int ioctl(int fd, unsigned long request, ...) __THROW {
     SMASH_PASSTHROUGH_IF_DISABLED(ioctl, fd, request, arg);
     const size_t encoded = (_IOC_DIR(request) != _IOC_NONE) ? _IOC_SIZE(request) : 0;
     auto* vm = smash::g_smash_vm_region;
+    // An application that uses userfaultfd itself (from upstream #141 for
+    // tracked mappings): a page smash dropped is a missing page to its
+    // handler. smash's own ioctls are raw system calls and never come here.
+    if ((request == UFFDIO_REGISTER || request == UFFDIO_UNREGISTER) && arg && vm)
+        return appUffdRange(vm, real_ioctl, fd, request, arg);
     // Made writable before the call, not only after an EFAULT: a driver that
     // acts and then copies its result out (DRM's create ioctls,
     // USBDEVFS_REAPURB, ...) has done the work when the copy faults, and the
@@ -2575,9 +2635,36 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
     // Direct syscall (glibc's madvise is a bare syscall wrapper): no dlsym
     // resolution window in which the call could fail.
     auto* vm = smash::g_smash_vm_region;
-    if (vm && addr && len && smash::ext::discardAdvice(advice)) {
+    if (!vm || !addr || !len) return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+    if (smash::ext::discardAdvice(advice)) {
         smash::ext::detachRange(vm, addr, len, smash::ext::kPurge);
         settleArenaRange(vm, addr, len);
+    } else if (const int bits = smash::ext::holdAdvice(advice)) {
+        guardRange(vm, addr, len, bits);
+        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        if (rc != 0) {   // a kernel without the advice: nothing to hold for
+            const int e = errno;
+            holdArenaRange(vm, addr, len, bits, false);
+            errno = e;
+        }
+        return rc;
+    } else if (const int back = smash::ext::unholdAdvice(advice)) {
+        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        if (rc == 0) holdArenaRange(vm, addr, len, back, false);
+        return rc;
+    } else if (smash::ext::populateAdvice(advice)) {
+        // The pages are to be in memory: what is compressed comes back
+        // first, and stays smash's (an external range is tracked again).
+        const size_t tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
+        settleArenaRange(vm, addr, len);
+        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        if (tracked &&
+            tracked == (smash::ext::pageUp(addr, len) - smash::ext::pageDown(addr)) / smash::kPageSize) {
+            const int e = errno;
+            smash::ext::registerRange(vm, addr, len);
+            errno = e;
+        }
+        return rc;
     }
     return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
 }
@@ -2677,6 +2764,54 @@ SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int
         else smash::ext::registerRange(vm, old_addr, old_size);  // unchanged
     }
     return ret;
+}
+
+// io_uring fixed buffers (from upstream #141 for tracked mappings; the hold
+// for malloc'd memory is this branch's). IORING_REGISTER_BUFFERS pins the
+// pages, and from then on the kernel reads and writes those frames without
+// going through the process's page tables. A page that is compressed and
+// dropped afterwards comes back as another frame: the application writes
+// the new one, the kernel still has the old (see guardRange for what was
+// measured). liburing makes the system call itself, so only its exported
+// entry points can be seen, and only where liburing is a shared library: a
+// statically linked liburing and a raw io_uring_register go unseen.
+// Versioned as liburing's own (smash_version_script.map.in).
+struct io_uring;
+namespace {
+void guardIovecs(const struct iovec* iov, unsigned nr) {
+    auto* vm = smash::g_smash_vm_region;
+    if (!vm || !iov) return;
+    for (unsigned k = 0; k < nr; ++k)
+        if (iov[k].iov_base && iov[k].iov_len)
+            guardRange(vm, iov[k].iov_base, iov[k].iov_len, smash::hold::kPin);
+}
+}  // namespace
+
+SMASH_VISIBLE int io_uring_register_buffers(struct io_uring* ring, const struct iovec* iov, unsigned nr) {
+    using fn_t = int (*)(struct io_uring*, const struct iovec*, unsigned);
+    static fn_t real = reinterpret_cast<fn_t>(dlvsym(RTLD_NEXT, "io_uring_register_buffers", "LIBURING_2.0"));
+    if (!real) return -ENOSYS;
+    guardIovecs(iov, nr);
+    return real(ring, iov, nr);
+}
+SMASH_VISIBLE int io_uring_register_buffers_tags(struct io_uring* ring, const struct iovec* iov,
+                                                 const __u64* tags, unsigned nr) {
+    using fn_t = int (*)(struct io_uring*, const struct iovec*, const __u64*, unsigned);
+    static fn_t real =
+        reinterpret_cast<fn_t>(dlvsym(RTLD_NEXT, "io_uring_register_buffers_tags", "LIBURING_2.1"));
+    if (!real) return -ENOSYS;
+    guardIovecs(iov, nr);
+    return real(ring, iov, tags, nr);
+}
+SMASH_VISIBLE int io_uring_register_buffers_update_tag(struct io_uring* ring, unsigned off,
+                                                       const struct iovec* iov, const __u64* tags,
+                                                       unsigned nr) {
+    using fn_t = int (*)(struct io_uring*, unsigned, const struct iovec*, const __u64*, unsigned);
+    static fn_t real =
+        reinterpret_cast<fn_t>(dlvsym(RTLD_NEXT, "io_uring_register_buffers_update_tag", "LIBURING_2.1"));
+    if (!real) return -ENOSYS;
+    guardIovecs(iov, nr);
+    return real(ring, off, iov, tags, nr);
 }
 
 } // extern "C"

@@ -325,6 +325,15 @@ public:
     // `*zeroed`, if given, says whether every page of the block reads as zero
     // already: a fresh mapping, or an arena run that was never used or was
     // decommitted (VmRegion::allocateLargePages). calloc skips its memset then.
+    //
+    // On a cache line, like deallocate(): where the linker put the two
+    // decided the speed of 64 KiB churn through the block cache, 34.5 or
+    // 37.6 ns for the same instructions (allocate 48 bytes into its line),
+    // and a commit that touched neither read as a 9 % regression. With
+    // every function of both builds on a line the two measured the same
+    // (agents/performance.md, "Large-block entries on a line";
+    // test_large_entry_align).
+    __attribute__((aligned(64)))
     void* allocate(size_t size, size_t alignment, uint8_t arena_id = 0, bool* zeroed = nullptr) {
         if (alignment < kPageSize) alignment = kPageSize;
 
@@ -584,6 +593,7 @@ public:
         return true;
     }
 
+    __attribute__((aligned(64)))   // see allocate()
     void deallocate(Span* span) {
         void* base = span->base;
         size_t num_pages = span->page_count;

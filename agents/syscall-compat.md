@@ -575,7 +575,107 @@ What it would take: a mark per page that the application owns its protection
 call and at the free), which the compressor's claim, the read check's and
 Phase 3's arming and the handler's ACTIVE case respect. Not done; an
 application that depends on any of the four should map that memory itself
-and leave `SMASH_TRACK_EXTERNAL` off, which leaves it alone entirely.
+and leave `SMASH_TRACK_EXTERNAL` off, which leaves it alone entirely. (The
+mark exists since the next section, `hold_`, with the claim and Phase 2
+respecting it. Protections and locks do not set it: a held page is still
+made accessible by the handler's ACTIVE case.)
+
+## Calls that put pages under a rule of the kernel's (fixed 2026-12-11)
+
+Upstream #141 found these for external mappings and untracks the mapping at
+each. Each was run here first, on a 4 MiB block with every page in state
+COMPRESSED, and **the result is the same for malloc'd memory and for a
+tracked mapping**, in both malloc modes; malloc'd memory needs no option to
+get there.
+
+| Call | Before |
+|---|---|
+| `madvise(MADV_WIPEONFORK)`, then `fork` | the child read the parent's data on every page: the page has no frame for the kernel to wipe, and the child's fault restores the blob it inherited |
+| `madvise(MADV_POPULATE_WRITE)` | `EINVAL` |
+| `ioctl(UFFDIO_REGISTER)` on a userfaultfd of the application's (missing mode), then a read | SIGBUS at the first touch (with `UFFD_FEATURE_SIGBUS`; without it the thread waits for the application's handler): smash's restore writes a page that is missing as far as that userfaultfd knows |
+| io_uring: `IORING_REGISTER_BUFFERS`, the buffer goes cold and is compressed, the application writes it again, `IORING_OP_WRITE_FIXED` | the file held the contents from the time of registration, all 4 MiB. Under `SMASH_SOFTDIRTY=0`, `SMASH_WRITE_TRACK=uffd` and `none`; under soft-dirty the buffer was never compressed (0 of 1024 pages in 40 s), because `clear_refs` does not clear the soft-dirty bit of a pinned page |
+| the same registration of a buffer that is compressed already | `EFAULT` |
+| `madvise(MADV_DONTFORK)` | no failure found (child and parent, pages compressed or resident at the fork, four trackers). What the hold is for is the child: the kernel gives the address space the child did not inherit to whatever the child maps next (seen: a compressor thread's stack, in the middle of the arena), and to the child's smash those addresses are still pages of the block |
+
+And two that have nothing to do with compression, **in every run of this
+branch until now**: fork advice is the mapping's, and the arena's mapping
+outlives the block. After `MADV_WIPEONFORK` and `free()`, the next block
+`malloc()` put on those pages read zeros in a fork child; after
+`MADV_DONTFORK` and `free()`, the child died at its first touch of the next
+block (smash's handler waits 2 s for a page it cannot make accessible, then
+aborts). glibc unmaps a block of that size at `free()`, which takes the
+advice with it.
+
+**The fix** (`guardRange` in `linux_syscall_wrappers.cpp`). The part of the
+range in a tracked mapping is restored and untracked, as upstream does it
+([external-tracking.md](external-tracking.md)). The part in the arena cannot
+be untracked, so it is **held** (`CompressorThread::holdRange`, a byte per
+page, `hold_`, zero pages nobody reads until the first hold):
+
+- what is compressed comes back as a hot hint brings it back (on the
+  caller's thread, not a fault, nothing counted);
+- Phase 2 passes a held page over before it arms or watches anything, and
+  `compressPage` refuses one after its claim, by the hot mark's protocol
+  (the mark, a full barrier, the states on the holding side; the state, a
+  full barrier, the mark in the claim), so a page chosen before the hold is
+  not compressed after it either; a THP unit with a held page stays as it is;
+- a bit for each reason (`hold::kPin`, `kWipeOnFork`, `kDontFork`, `kGuard`,
+  `kUffd`), so the call that takes one rule back (`MADV_KEEPONFORK`,
+  `MADV_DOFORK`, `MADV_GUARD_REMOVE`, `UFFDIO_UNREGISTER`) ends that hold
+  and leaves the others. An io_uring pin lasts until the page is freed:
+  liburing's unregister names no range;
+- a call the kernel refuses holds nothing (an older kernel's `EINVAL` for
+  the advice; `EBUSY` for the registration, below);
+- **the hold ends when the page is freed** (`dropHold` in
+  `releaseCompressedPages`, both of its paths), and fork advice is taken
+  back for the run there (`MADV_DOFORK`, `MADV_KEEPONFORK`,
+  `MADV_GUARD_REMOVE`; `flushHoldUndo`), which is the fix for the two
+  defects above;
+- unlike a hint, the mark is not taken by a scan or by the kill switch's
+  drain.
+
+`MADV_POPULATE_*` holds nothing: what is compressed in the range comes back
+first, and the pages stay smash's (a tracked mapping is detached and
+registered again after the call).
+
+`test_hold_calls*` ([tests.md](tests.md)); `smash_hold_info` counts the held
+pages.
+
+**Not covered.**
+
+- **Only liburing's exported `io_uring_register_buffers`,
+  `io_uring_register_buffers_tags` and `io_uring_register_buffers_update_tag`
+  are seen**, and only where liburing is a shared library. A statically
+  linked liburing and a raw `io_uring_register` system call register their
+  buffers unseen, and then the table's fourth row stands under every tracker
+  but soft-dirty. Not run against the real liburing either (it is not
+  installed here): the test's library has liburing's names and symbol
+  versions and makes the same system call.
+- Other pins (RDMA, VFIO, vmsplice with `SPLICE_F_GIFT`, long `O_DIRECT`
+  I/O) are not seen as such. A library that calls `MADV_DONTFORK` on what
+  it pins (libibverbs, for fork safety) holds the pages by that call.
+- Under `SMASH_WRITE_TRACK=uffd` smash's own userfaultfd has the arena, and
+  the kernel lets a mapping answer to one: the application's
+  `UFFDIO_REGISTER` of malloc'd memory fails with `EBUSY`
+  (`test_hold_calls_appuffd_refused` checks that nothing stays held).
+- `MADV_GUARD_INSTALL` is Linux 6.13 and **has not run here** (6.8: the
+  call fails and the test checks that nothing is held). On a kernel that
+  has it the pages are held, but a touch of a guard in malloc'd memory will
+  not reach the application's handler: smash's makes an ACTIVE page of the
+  arena accessible and retries, which a guard does not yield to (expected:
+  the 2 s wait and the abort described above; in a tracked mapping the
+  fault is the application's, the mapping being untracked).
+- **A fork child must not free a `MADV_DONTFORK` block** (nor with glibc,
+  whose `munmap` would take whatever the child has mapped there since). The
+  child's smash leaves the addresses alone while the block is live; a
+  `free()` in the child releases them like any run, and the `madvise` that
+  drops a freed run's pages then drops the pages of whatever is mapped
+  there. Mapping the run again at the free was tried and taken out: it
+  mapped over a thread's stack.
+- A held page's block that `realloc` moves: the new block is not held, and
+  advice does not move with it (with glibc's `mremap` it does).
+- A fork child's compressor starts with the child's first new thread, as
+  before; until then nothing in the child is compressed, held or not.
 
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 

@@ -1,0 +1,11 @@
+LIBURING_2.0 {
+  global:
+    io_uring_register_buffers;
+  local:
+    *;
+};
+LIBURING_2.1 {
+  global:
+    io_uring_register_buffers_tags;
+    io_uring_register_buffers_update_tag;
+} LIBURING_2.0;

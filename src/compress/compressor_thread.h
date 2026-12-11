@@ -319,6 +319,17 @@ inline __attribute__((tls_model("initial-exec"))) constinit thread_local volatil
 inline __attribute__((tls_model("initial-exec"))) constinit thread_local uint64_t t_cap_stall_since_ms = 0;
 inline __attribute__((tls_model("initial-exec"))) constinit thread_local uint32_t t_cap_stall_n = 0;
 
+// Why a page of the arena is held (CompressorThread::holdRange): one bit
+// for each rule the application can put it under, so that taking one back
+// leaves the others.
+namespace hold {
+inline constexpr uint8_t kPin = 1;         // io_uring fixed buffer: until the page is freed
+inline constexpr uint8_t kWipeOnFork = 2;  // MADV_WIPEONFORK, until MADV_KEEPONFORK
+inline constexpr uint8_t kDontFork = 4;    // MADV_DONTFORK, until MADV_DOFORK
+inline constexpr uint8_t kGuard = 8;       // MADV_GUARD_INSTALL, until MADV_GUARD_REMOVE
+inline constexpr uint8_t kUffd = 16;       // UFFDIO_REGISTER, until UFFDIO_UNREGISTER
+}  // namespace hold
+
 class CompressorThread {
     // ── Shared state ──────────────────────────────────────────────────────
     VmRegion* vm_ = nullptr;
@@ -406,6 +417,13 @@ class CompressorThread {
     static constexpr uint8_t kHintCold = 1, kHintHot = 2;
     uint8_t* hint_cold_ = nullptr;
     std::atomic<bool> hint_on_{false};
+    // Pages of the arena the application has put under a rule of the
+    // kernel's that a compressed page breaks (holdRange; the bits are
+    // hold::k*). Never compressed while a bit is set; cleared when the page
+    // is freed. Zero pages nobody reads until the first hold (hold_on_).
+    uint8_t* hold_ = nullptr;
+    std::atomic<bool> hold_on_{false};
+    std::atomic<size_t> held_pages_{0};
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
     // init(), since it is used on the fault path.
@@ -3256,6 +3274,8 @@ private:
         for (size_t q = b; q < b + kUnitPages; ++q) {
             if (q == environ_page_idx_ || states_->get(q) != PageState::ACTIVE || cold_count_[q] < floor)
                 return false;
+            if (hold_on_.load(std::memory_order_relaxed) && __atomic_load_n(&hold_[q], __ATOMIC_RELAXED))
+                return false;   // a held page: the unit stays as it is (compressPage refuses it too)
             uint32_t pf = floor, ef = floor;
             if (const int skip = phase2Floors(q, worker, floor, backoff_enabled, pf, ef)) {
                 if (skip == 1) ++n_hint_skip;
@@ -3407,6 +3427,7 @@ private:
         uint64_t n_at_floor = 0, n_escalated = 0, n_eligible = 0, n_hint_skip = 0, n_routed = 0;
         const bool cg_skip = cg_skip_nonresident_.load(std::memory_order_relaxed);
         uint64_t n_cg_skipped = 0;
+        const bool holds = hold_on_.load(std::memory_order_relaxed);
 #ifdef __linux__
         // Escalations are batched (escalateBatch) unless the idle-bit path is
         // in use (root: no mprotect to batch).
@@ -3544,6 +3565,9 @@ private:
             }
             if (st != PageState::ACTIVE && st != PageState::ACTIVE_MONITORING)
                 return;
+            // Held by a call of the application's (holdRange): not armed,
+            // not watched, not compressed.
+            if (holds && __atomic_load_n(&hold_[i], __ATOMIC_RELAXED)) [[unlikely]] return;
             // Observe mode: compressed already, as far as a run goes; it
             // would be COMPRESSED until an access, so no second snapshot.
             if (obs_stage_ && obs_stage_[i].load(std::memory_order_relaxed) != kObsNone) return;
@@ -4492,9 +4516,13 @@ private:
         // mark, or that thread sees COMPRESSING and waits for the lock held
         // here (hintRestore). Without the mark, one page in eight of a block
         // hinted hot during Phase 2 was compressed all the same.
+        //
+        // A hold (holdRange) is stored and read the same way, and stays.
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (hint_on_.load(std::memory_order_relaxed) &&
-            __atomic_load_n(&hint_cold_[page_idx], __ATOMIC_RELAXED) == kHintHot) [[unlikely]] {
+        if ((hint_on_.load(std::memory_order_relaxed) &&
+             __atomic_load_n(&hint_cold_[page_idx], __ATOMIC_RELAXED) == kHintHot) ||
+            (hold_on_.load(std::memory_order_relaxed) &&
+             __atomic_load_n(&hold_[page_idx], __ATOMIC_RELAXED))) [[unlikely]] {
             if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
             cold_count_[page_idx] = 0;
             states_->set(page_idx, back);
@@ -10610,6 +10638,7 @@ public:
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
         cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         hint_cold_ = bootstrapArray<uint8_t>(max_pages);
+        hold_ = bootstrapArray<uint8_t>(max_pages);
         // Migration hints: untouched zero pages until something asks.
         restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
@@ -14601,6 +14630,108 @@ public:
         }
     }
 
+    // ── Holds ─────────────────────────────────────────────────────────────
+    // A call of the application's on malloc'd memory after which the kernel
+    // treats the pages in a way a compressed page does not survive (the
+    // wrappers in linux_syscall_wrappers.cpp decide which; measured there):
+    //   MADV_WIPEONFORK   a fork child must read zeros; of a compressed
+    //                     page it read the parent's data, from the blob
+    //   MADV_DONTFORK     the child has no mapping there, and the kernel
+    //                     puts what the child maps next into the gap: the
+    //                     child's compressor must leave those addresses
+    //                     alone (the marks are the child's too)
+    //   MADV_GUARD_INSTALL
+    //   UFFDIO_REGISTER   the application's own userfaultfd: a page smash
+    //                     dropped is a missing page to it
+    //   io_uring fixed buffers: the kernel holds the frames, and a page
+    //                     that was dropped and restored is another frame
+    // An external mapping is untracked at such a call (upstream #141). A
+    // page of the arena cannot be: it is held instead. What is compressed
+    // in the range comes back as a hot hint brings it back, and from then
+    // on Phase 2 passes the page over and compressPage refuses it, by the
+    // hot mark's protocol: the mark, a full barrier, then the states here;
+    // the state, a full barrier, then the mark in the claim. Unlike a
+    // hint the hold is not taken by a scan or by the kill switch's drain.
+    // It ends when the application takes its rule back (unholdRange) or
+    // the page is freed (dropHold).
+    void holdRange(uintptr_t lo, uintptr_t hi, uint8_t bits) {
+        if (!vm_ || !states_ || !hold_ || hi <= lo || !bits) return;
+        const uintptr_t pm = kPageSize - 1;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(vm_->base());
+        const size_t np = vm_->committedPages() < vm_->contigPages() ? vm_->committedPages()
+                                                                     : vm_->contigPages();
+        const uintptr_t e = b + np * kPageSize;
+        if (hi <= b || lo >= e) return;
+        const uintptr_t a = lo <= b ? b : lo & ~pm;
+        const uintptr_t end = hi >= e ? e : (hi + pm) & ~pm;
+        if (!hold_on_.load(std::memory_order_relaxed)) hold_on_.store(true, std::memory_order_seq_cst);
+        for (uintptr_t p = a; p < end; p += kPageSize) {
+            const size_t i = (p - b) / kPageSize;
+            if (states_->get(i) == PageState::EMPTY) continue;
+            if (__atomic_fetch_or(&hold_[i], bits, __ATOMIC_RELAXED) == 0)
+                held_pages_.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        hintRange(a, end, /*cold=*/false);
+    }
+    void unholdRange(uintptr_t lo, uintptr_t hi, uint8_t bits) {
+        if (!vm_ || !hold_ || hi <= lo || !hold_on_.load(std::memory_order_relaxed)) return;
+        const uintptr_t pm = kPageSize - 1;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(vm_->base());
+        const uintptr_t e = b + vm_->contigPages() * kPageSize;
+        if (hi <= b || lo >= e) return;
+        const uintptr_t a = lo <= b ? b : lo & ~pm;
+        const uintptr_t end = hi >= e ? e : (hi + pm) & ~pm;
+        for (uintptr_t p = a; p < end; p += kPageSize) {
+            const size_t i = (p - b) / kPageSize;
+            const uint8_t h = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+            if (!(h & bits)) continue;
+            if (__atomic_and_fetch(&hold_[i], static_cast<uint8_t>(~bits), __ATOMIC_RELAXED) == 0)
+                held_pages_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    size_t heldPages() const { return held_pages_.load(std::memory_order_relaxed); }
+
+    // A held page is freed: the hold ends, and advice that lives on the
+    // mapping is taken back for the run [lo, lo+n), or it would be the next
+    // block's. It was: after MADV_WIPEONFORK and free(), a fork child read
+    // zeros in the block malloc() gave out next, and after MADV_DONTFORK
+    // the child died at its first touch of it (glibc unmaps a block of that
+    // size at free, which takes the advice with it).
+    struct HoldUndo { size_t lo = 0, n = 0; uint8_t bits = 0; };
+    void flushHoldUndo(HoldUndo& u) {
+        if (!u.n) return;
+#ifdef __linux__
+        const int saved = errno;
+        void* const a = vm_->pageAddress(u.lo);
+        const size_t len = u.n * kPageSize;
+        if (a) {
+            // (In a fork child a MADV_DONTFORK run is no mapping of the
+            // arena's: this fails there, and nothing more is done. The
+            // kernel gives that address space to whatever the child maps
+            // next, a thread's stack for one, so mapping the run again
+            // here would map over it. A child that frees such a block is
+            // wrong with any allocator: glibc's munmap would take the
+            // same stack.)
+            if (u.bits & hold::kDontFork) (void)vm::rawMadvise(a, len, 11 /* MADV_DOFORK */);
+            if (u.bits & hold::kWipeOnFork) (void)vm::rawMadvise(a, len, 19 /* MADV_KEEPONFORK */);
+            if (u.bits & hold::kGuard) (void)vm::rawMadvise(a, len, 103 /* MADV_GUARD_REMOVE */);
+        }
+        errno = saved;
+#endif
+        u = {};
+    }
+    void dropHold(size_t i, HoldUndo& u) {
+        const uint8_t h = __atomic_exchange_n(&hold_[i], uint8_t{0}, __ATOMIC_RELAXED);
+        if (!h) return;
+        held_pages_.fetch_sub(1, std::memory_order_relaxed);
+        if (!(h & (hold::kDontFork | hold::kWipeOnFork | hold::kGuard))) return;
+        if (u.n && u.lo + u.n != i) flushHoldUndo(u);
+        if (!u.n) u.lo = i;
+        ++u.n;
+        u.bits |= h;
+    }
+
     // smash_hint_hot on a page that is compressed, in shadow, or on its way
     // there (the lock is the worker's until it is). As the kill switch's
     // drain does it, and for its reason: the page was not used, so this is
@@ -14928,8 +15059,15 @@ public:
         // run meant to measure the allocator without the compressor.
         // g_any_page_compressed guards the fork child, whose pages may still
         // be COMPRESSED from the parent.
+        const bool holds = hold_on_.load(std::memory_order_relaxed);
+        HoldUndo undo;
         if (!ever_started_.load(std::memory_order_acquire) &&
             !g_any_page_compressed.load(std::memory_order_relaxed)) {
+            if (holds) [[unlikely]] {
+                for (size_t i = start_page; i < start_page + num_pages; ++i)
+                    if (__atomic_load_n(&hold_[i], __ATOMIC_RELAXED)) dropHold(i, undo);
+                flushHoldUndo(undo);
+            }
             states_->setRange(start_page, num_pages, PageState::EMPTY);
             release_counters_[currentCpuShard(kReleaseShards)].bulk
                 .fetch_add(num_pages, std::memory_order_relaxed);
@@ -14949,6 +15087,7 @@ public:
         // free has cleared is void at the page's next scan).
         uint8_t* const fill = fill_mark_;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
+            if (holds && __atomic_load_n(&hold_[i], __ATOMIC_RELAXED)) [[unlikely]] dropHold(i, undo);
             // A page that is still ACTIVE owns no blob, and nothing about it
             // needs its lock: every way a compressor thread takes a page out
             // of ACTIVE is a CAS (compressPage's claim, the read check's and
@@ -14990,6 +15129,7 @@ public:
             if (releasePageLocked(i, PageState::EMPTY, observing, fill)) reusable = false;
             locks_->unlock(i);
         }
+        if (holds) [[unlikely]] flushHoldUndo(undo);
         // SMASH_THP_UNIT: a unit with a page freed is no unit. After the
         // pages, so a compressUnit that marks it meanwhile sees them gone.
         if (unit_flags_ && num_pages) {

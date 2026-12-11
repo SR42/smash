@@ -244,6 +244,7 @@ smash::PageStateTable* smash::g_smash_page_states_for_external = nullptr;
 smash::PageLockTable* smash::g_smash_page_locks_for_external = nullptr;
 std::atomic<smash::ExternalDetachFn> smash::g_smash_external_detach{nullptr};
 std::atomic<smash::ArenaSettleFn> smash::g_smash_arena_settle{nullptr};
+std::atomic<smash::ArenaHoldFn> smash::g_smash_arena_hold{nullptr};
 
 // g_smash_skip_external_tracking is now an inline variable defined in
 // compress/compressor_thread.h (single definition across libsmash and the
@@ -2018,6 +2019,18 @@ int smash_cgroup_info(int* level, long long* headroom_bytes, uint64_t counters[4
         counters[2] = c.warm_pages;
         counters[3] = c.readback_pages;
     }
+    return ok ? 0 : -1;
+}
+
+// Test hook (not public API): arena pages held against compression by a
+// call of the application's (CompressorThread::holdRange;
+// tests/arena_hold_test.cpp). -1: no compressor.
+extern "C" __attribute__((visibility("default")))
+int smash_hold_info(uint64_t* pages) {
+    auto* heap = SmashRedirect::getHeap();
+    uint64_t n = 0;
+    const bool ok = heap && heap->holdInfo(&n);
+    if (pages) *pages = n;
     return ok ? 0 : -1;
 }
 

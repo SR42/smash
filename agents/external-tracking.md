@@ -86,6 +86,10 @@ a page lock.
 | `mremap` | `kRestore` | the old range (and a `MREMAP_FIXED` target) restored and untracked; the result registered if the source was tracked |
 | `mmap(MAP_FIXED)` over tracked pages | `kRestore` | restored and untracked. Restored, not discarded: a `MAP_FIXED` that fails leaves the old mapping |
 | `mlock`, `mlock2` | `kRestore` | restored and untracked: locked memory is to stay resident. `mlockall` untracks every page, and with `MCL_FUTURE` nothing is registered afterwards |
+| `madvise` with `MADV_WIPEONFORK`, `MADV_DONTFORK`, `MADV_GUARD_INSTALL` | `kRestore` | restored and untracked, for good (from upstream #141; `ext::holdAdvice`) |
+| `madvise` with `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` | `kRestore` | restored, and registered again after the call when the whole range was tracked |
+| `ioctl(UFFDIO_REGISTER)` on a userfaultfd of the application's | `kRestore` | restored and untracked (from upstream #141) |
+| liburing's `io_uring_register_buffers`, `_tags`, `_update_tag` | `kRestore` | every buffer restored and untracked (from upstream #141) |
 
 What went wrong without each, on this branch before the port
 (`test_external_patterns`' cases, [tests.md](tests.md); the first is from
@@ -102,6 +106,21 @@ the code and this file's earlier text, the rest were run):
 - `mremap` moved the pages and left the state behind: wrong data.
 - `mlock` of a compressed range failed with `ENOMEM`.
 - `sbrk` growth was not tracked at all.
+- The four rows from upstream #141 (2026-12-11; a 4 MiB mapping with every
+  page compressed, `test_hold_calls_external`): after `MADV_WIPEONFORK` a
+  fork child read the parent's data on every page (the fault restored the
+  blob, which the child has a copy of); `MADV_POPULATE_WRITE` failed with
+  `EINVAL`; after `UFFDIO_REGISTER` in missing mode the first touch of the
+  range was a SIGBUS (smash's restore of a dropped page is a missing-page
+  fault to the application's userfaultfd); a buffer registered with io_uring
+  and then compressed and written again went to the file with its **old**
+  contents under `SMASH_SOFTDIRTY=0`, `SMASH_WRITE_TRACK=uffd` and `none`.
+  Under soft-dirty the last does not happen, by the kernel's doing and not
+  smash's: `clear_refs` leaves the soft-dirty bit of a pinned page set, so
+  the page never looks cold. `MADV_DONTFORK` showed no failure here before
+  the port; it is untracked as upstream untracks it. The same calls on
+  malloc'd memory: "Calls that put pages under a rule of the kernel's" in
+  [syscall-compat.md](syscall-compat.md).
 
 **A restore here is the kill switch's drain** (`drainCompressedLocked`), not a
 fault: nothing is counted against the page's bucket and no page backs off, so
@@ -188,6 +207,14 @@ only), which is how the tests wait for compression.
   pages are live, concerns its uffd mode and is not here; the estimate here
   does not see what the application maps, which is how the reclaim gets to
   the cap at all.
+- `MADV_POPULATE_*`: upstream reads every page of the range, a fault and a
+  count against its bucket for each; here the range is detached quietly and
+  registered again. An arena page under one of #141's calls is **held**,
+  which upstream has no counterpart of (its guards are for external
+  mappings only).
+- Not taken from #141 yet, all of its userfaultfd mode: reclaim of external
+  pages by `UFFDIO_MOVE`, tracking on by default (`auto`) where that mode
+  works, its fork paths, `test_te_auto*` and `test_move_refused`.
 - The macOS interposers in `smash_heap.cpp` (madvise, mprotect, mlock,
   mlockall, the path calls, stdio first fill) are upstream's text and **have
   not been compiled or run on this branch**.
@@ -208,13 +235,17 @@ only), which is how the tests wait for compression.
   [syscall-compat.md](syscall-compat.md).
 - A thread smash has not seen (no `threadInit`) whose own alternate stack is
   in a tracked mapping.
-- Kernel access outside the interposed system calls: io_uring registered
-  buffers, AIO and `O_DIRECT` submission, RDMA or VFIO pinning,
-  `process_vm_readv` from another process. A frame the kernel holds pinned is
-  not the frame a restore writes. This exists for `malloc` memory too;
-  tracking widens it to every private anonymous mapping.
-- An application that uses userfaultfd on its own mappings: nothing here
-  conflicts with it (no uffd registration), unlike upstream.
+- Kernel access outside the interposed system calls: AIO and `O_DIRECT`
+  submission, RDMA or VFIO pinning, `process_vm_readv` from another process.
+  A frame the kernel holds pinned is not the frame a restore writes. This
+  exists for `malloc` memory too; tracking widens it to every private
+  anonymous mapping. io_uring fixed buffers are guarded since 2026-12-11
+  where the registration goes through a shared liburing; **a statically
+  linked liburing and a raw `io_uring_register` are not seen**. A library
+  that pins and calls `MADV_DONTFORK` on what it pins (libibverbs does, for
+  fork safety) is untracked by that call.
+- An application that uses userfaultfd on its own mappings and registers
+  them with a raw system call instead of libc's `ioctl`.
 - GC runtimes (JVM, Go, V8): a collector touches every live object each
   cycle, installs its own SIGSEGV handler, and Go maps with raw system calls
   that no interposer sees.

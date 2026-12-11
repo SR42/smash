@@ -587,6 +587,12 @@ if(NOT APPLE)
   add_test(NAME test_lean_entry_align COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" $<TARGET_FILE:lean_entry_align_test>)
   set_tests_properties(test_lean_entry_align PROPERTIES TIMEOUT 30)
+  # The large-block allocate and free, likewise (local symbols: read with nm).
+  if(CMAKE_NM)
+    add_test(NAME test_large_entry_align COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check_large_entry_align.sh
+      ${CMAKE_NM} $<TARGET_FILE:smash>)
+    set_tests_properties(test_large_entry_align PROPERTIES TIMEOUT 30)
+  endif()
 endif()
 
 # The stack depth is part of the routing on the memo's hit path too (upstream
@@ -1347,6 +1353,40 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   smash_add_preload_test(test_arena_app_calls_large_only arena_app_calls_test
     ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
   set_tests_properties(test_arena_app_calls test_arena_app_calls_large_only PROPERTIES TIMEOUT 120)
+endif()
+
+# Calls after which a compressed page breaks what the application asked the
+# kernel for: fork advice, MADV_POPULATE_*, a userfaultfd of its own, io_uring
+# fixed buffers (hold_calls_test.cpp; agents/tests.md). On malloc'd memory in
+# both modes and on a tracked mapping; io_uring also without soft-dirty, where
+# the kernel's own treatment of a pinned page no longer hides the defect. The
+# fixed buffers go through a stand-in for liburing (fake_liburing.c).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(fake_liburing SHARED fake_liburing.c)
+  target_link_options(fake_liburing PRIVATE
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/fake_liburing.map")
+  set_target_properties(fake_liburing PROPERTIES
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fake_liburing.map")
+  add_executable(hold_calls_test hold_calls_test.cpp)
+  set_target_properties(hold_calls_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(hold_calls_test PRIVATE fake_liburing Threads::Threads ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_hold_calls hold_calls_test ARGS arena
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_hold_calls_large_only hold_calls_test ARGS arena
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_hold_calls_external hold_calls_test ARGS ext
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1")
+  smash_add_preload_test(test_hold_calls_iouring_protread hold_calls_test ARGS arena iouring
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0")
+  smash_add_preload_test(test_hold_calls_iouring_protread_external hold_calls_test ARGS ext iouring
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0" "SMASH_TRACK_EXTERNAL=1")
+  # Under smash's own userfaultfd the kernel refuses the application's
+  # registration of arena memory: nothing may stay held.
+  smash_add_preload_test(test_hold_calls_appuffd_refused hold_calls_test ARGS arena appuffd
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_WRITE_TRACK=uffd")
+  set_tests_properties(test_hold_calls test_hold_calls_large_only test_hold_calls_external
+    test_hold_calls_iouring_protread test_hold_calls_iouring_protread_external
+    test_hold_calls_appuffd_refused PROPERTIES TIMEOUT 300)
 endif()
 
 # A stdio stream's buffer, allocated by libc at the first read, on a compressed

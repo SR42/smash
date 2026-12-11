@@ -97,6 +97,10 @@ extern std::atomic<ExternalDetachFn> g_smash_external_detach;
 // with the detach function, so a wrapper never asks for the heap itself.
 using ArenaSettleFn = void (*)(uintptr_t lo, uintptr_t hi);
 extern std::atomic<ArenaSettleFn> g_smash_arena_settle;
+// The arena pages overlapping [lo, hi) are held (set), or the hold of
+// `bits` ends: CompressorThread::holdRange / unholdRange, bits hold::k*.
+using ArenaHoldFn = void (*)(uintptr_t lo, uintptr_t hi, int bits, int set);
+extern std::atomic<ArenaHoldFn> g_smash_arena_hold;
 
 // Profile-driven skip flag for external page tracking. Set by the
 // compressor when loading a profile that marks external pages as hot.
@@ -1785,6 +1789,12 @@ public:
                     s_external_self_->compressor_.hintRange(lo, hi, /*cold=*/false);
                 },
                 std::memory_order_release);
+            g_smash_arena_hold.store(
+                +[](uintptr_t lo, uintptr_t hi, int bits, int set) {
+                    if (set) s_external_self_->compressor_.holdRange(lo, hi, static_cast<uint8_t>(bits));
+                    else s_external_self_->compressor_.unholdRange(lo, hi, static_cast<uint8_t>(bits));
+                },
+                std::memory_order_release);
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -2841,6 +2851,11 @@ public:
     bool peakInfo(CompressorThread::PeakInfo* out) const {
         if (!compression_inited_ || !out) return false;
         *out = compressor_.peakInfo();
+        return true;
+    }
+    bool holdInfo(uint64_t* pages) const {
+        if (!compression_inited_ || !pages) return false;
+        *pages = compressor_.heldPages();
         return true;
     }
     bool cgroupInfo(CompressorThread::CgroupInfo* out) const {
