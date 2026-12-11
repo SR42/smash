@@ -64,6 +64,7 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <sys/file.h>         // flock — cross-process profile-merge lock
 #include <sys/resource.h>     // getrusage (SMASH_PRESSURE_LOG)
 #include "../util/pressure_stats.h"
+#include "../util/log_sink.h"     // output files: %p, who owns a snapshot path
 #include "../util/run_stats.h"    // SMASH_REPORT / SMASH_METRICS_FILE
 #if defined(__linux__)
 #include <sys/uio.h>          // process_vm_readv
@@ -1945,6 +1946,7 @@ public:
         current_phase_ = 0;
         // The child's SMASH_REPORT and metrics describe the child only.
         runStatsResetForFork();
+        pressureAfterFork();
 #if defined(__linux__)
         // Node group threads are gone too. Their memory and stores, holding
         // the blobs of compressed node pages, carry over, and start() creates
@@ -10897,7 +10899,11 @@ public:
 
     static const char* profileFilePath() {
         // A copy: the path is read again when the profile is saved at exit.
-        static const char* p = bootstrapEnv("SMASH_PROFILE_FILE");
+        // Saved by temp and rename: never on a path another sink appends to.
+        static const char* p = []() -> const char* {
+            const char* v = bootstrapEnv("SMASH_PROFILE_FILE");
+            return (v && logsink::refuseShared("SMASH_PROFILE_FILE", v)) ? nullptr : v;
+        }();
         return p;
     }
 
@@ -11832,6 +11838,7 @@ public:
     struct PressureState {
         int fd = -1;
         bool dumped = false;
+        const char* path = nullptr;  // SMASH_PRESSURE_LOG, a copy (bootstrapEnv)
         uint64_t coord_cpu_ns = 0;  // coordinator CPU across tick()
         uint64_t last_ns = 0, last_proc_cpu_ns = 0, last_entries = 0;
         uint64_t last_exits[pstats::kNumExits] = {};
@@ -11841,27 +11848,79 @@ public:
         uint64_t last_psi_some = 0, last_psi_full = 0;
     } pressure_;
 
+    // An append sink (util/log_sink.h, from upstream #145): O_APPEND, one
+    // write per line, every line with its pid, "%p" in the path is the pid.
+    // A failure is said on stderr. The table is mapped with the raw system
+    // call, like all of smash's own memory, and no longer through the
+    // exported mmap, which is the application's. Upstream's wrapper failed
+    // that call outright while the heap was being constructed, which left
+    // its log empty under a preload; this branch's fell back to the system
+    // call, and did not register the table as an external mapping only
+    // because the region is published to the wrappers after this runs.
     void pressureInit(size_t num_pages) {
-        const char* path = std::getenv("SMASH_PRESSURE_LOG");
-        if (!path || !*path) return;
-        int fd = (std::strcmp(path, "stderr") == 0)
-            ? 2 : open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        const char* path = bootstrapEnv("SMASH_PRESSURE_LOG");
+        if (!path) return;
+        pressure_.path = path;
+        const int fd = pressureOpen();
         if (fd < 0) return;
-        void* m = mmap(nullptr, num_pages * sizeof(uint32_t),
-                       PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (m == MAP_FAILED) { if (fd != 2) close(fd); return; }
+        void* m = vm::rawMmap(nullptr, num_pages * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
+        if (m == MAP_FAILED) {
+            pressureWarn("cannot map the page-stamp table", errno);
+            if (fd != 2) close(fd);
+            return;
+        }
         pressure_.fd = fd;
         pstats::g_base_ns = pstats::monoNs();
         pressure_.last_ns = pstats::g_base_ns;
         pressure_.last_proc_cpu_ns = processCpuNs();
         readPsi(pressure_.last_psi_some, pressure_.last_psi_full);
         pstats::g_stamp = static_cast<uint32_t*>(m);  // publish last
+        pressureMeta();
+    }
+
+    int pressureOpen() {
+        const char* path = pressure_.path;
+        if (std::strcmp(path, "stderr") == 0) return 2;
+        char p[1024];
+        if (!logsink::expandPid(path, p, sizeof(p))) {
+            pressureWarn("path too long", ENAMETOOLONG);
+            return -1;
+        }
+        const int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) pressureWarn("cannot open the log", errno);
+        return fd;
+    }
+
+    static void pressureWarn(const char* what, int err) {
+        char b[200];
+        int n = smash::safe_snprintf(b, sizeof(b),
+                                     "[smash] SMASH_PRESSURE_LOG: %s (errno %d); no log\n", what, err);
+        if (n > static_cast<int>(sizeof(b)) - 1) n = static_cast<int>(sizeof(b)) - 1;
+        if (n > 0) (void)!write(2, b, static_cast<size_t>(n));
+    }
+
+    // A fork child. The descriptor it inherits is the parent's O_APPEND
+    // one, so its lines go behind the parent's and over none of them; with
+    // "%p" in the path it gets its own file. Either way it says who it is:
+    // without the meta line its exit lines were a pid nothing introduced.
+    void pressureAfterFork() {
+        if (pressure_.fd < 0 || !pressure_.path) return;
+        if (pressure_.fd != 2 && std::strstr(pressure_.path, "%p")) {
+            close(pressure_.fd);
+            pressure_.fd = pressureOpen();
+            if (pressure_.fd < 0) return;
+        }
+        pressureMeta();
+    }
+
+    void pressureMeta() {
+        const int fd = pressure_.fd;
         char buf[200];
         int n = smash::safe_snprintf(buf, sizeof(buf),
-            "meta pid=%d nproc=%ld tick_ms=%d page=%zu hist_buckets=%d"
+            "meta pid=%d ppid=%d nproc=%ld tick_ms=%d page=%zu hist_buckets=%d"
             " write_bit=%d\n",
-            (int)getpid(), sysconf(_SC_NPROCESSORS_ONLN), kCompressIntervalMs,
+            (int)getpid(), (int)getppid(), sysconf(_SC_NPROCESSORS_ONLN), kCompressIntervalMs,
             kPageSize, pstats::kHistBuckets,
 #if defined(__x86_64__) && defined(__linux__)
             1
@@ -12197,6 +12256,8 @@ public:
     // from a walk of every committed page.
     const char* cfg_report_ = nullptr;        // SMASH_REPORT
     const char* cfg_metrics_path_ = nullptr;  // SMASH_METRICS_FILE
+    logsink::SnapshotClaim metrics_claim_;    // whether this process owns that path
+    bool run_stats_cfg_read_ = false;         // read once: a fork child keeps what the parent read
     uint64_t cfg_metrics_interval_ns_ = 10ull * 1000000000ull;
     // SMASH_METRICS_RSS_PARTS=1 (from upstream #134): the metrics file also
     // says where the process's RSS is (rssBreakdown). Off unless asked for:
@@ -12282,7 +12343,7 @@ public:
     bool cfg_obs_referenced_ = true;             // SMASH_OBSERVE_REFERENCED=0: no referenced-bit readings
     const char* cfg_observe_report_ = nullptr;   // SMASH_OBSERVE_REPORT=path (JSON)
     int cfg_observe_interval_ = 10;              // SMASH_OBSERVE_INTERVAL=seconds (0: at exit only)
-    pid_t obs_pid_ = 0;                          // the pid that read the config (a fork child's file gets a suffix)
+    logsink::SnapshotClaim obs_claim_;           // whether this process owns the report's path
     std::atomic<bool> obs_final_done_{false};
 
     void observeInit(size_t max_pages) {
@@ -12300,12 +12361,13 @@ public:
             return;
         }
         cfg_observe_report_ = bootstrapEnv("SMASH_OBSERVE_REPORT");
+        if (logsink::refuseShared("SMASH_OBSERVE_REPORT", cfg_observe_report_))
+            cfg_observe_report_ = nullptr;
         if (const char* e = std::getenv("SMASH_OBSERVE_INTERVAL")) {
             const int v = std::atoi(e);
             cfg_observe_interval_ = v < 0 ? 0 : v;
         }
         if (const char* e = std::getenv("SMASH_OBSERVE_REFERENCED")) cfg_obs_referenced_ = std::atoi(e) != 0;
-        obs_pid_ = getpid();
         static const char kMsg[] = "[smash observe] dry run: cold pages are compressed and the blobs thrown "
                                    "away; nothing is reclaimed and no page changes\n";
         (void)!::write(2, kMsg, sizeof(kMsg) - 1);
@@ -12726,11 +12788,11 @@ public:
         if (len > 0) writeAll(2, buf, static_cast<size_t>(len) < sizeof(buf) ? static_cast<size_t>(len) : sizeof(buf) - 1);
 
         if (!cfg_observe_report_ || !cfg_observe_report_[0]) return;
+        // A snapshot sink (util/log_sink.h): the first process to write a
+        // path without "%p" owns it; a fork child, and since upstream #145
+        // any other process with the same setting, writes <path>.<pid>.
         char path[512], tmp[540];
-        const int pl = (getpid() == obs_pid_)
-            ? smash::safe_snprintf(path, sizeof(path), "%s", cfg_observe_report_)
-            : smash::safe_snprintf(path, sizeof(path), "%s.%d", cfg_observe_report_, static_cast<int>(getpid()));
-        if (pl <= 0 || static_cast<size_t>(pl) >= sizeof(path)) return;
+        if (!logsink::snapshotPath(cfg_observe_report_, obs_claim_, path, sizeof(path))) return;
         const int tl = smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, static_cast<int>(getpid()));
         if (tl <= 0 || static_cast<size_t>(tl) >= sizeof(tmp)) return;
         char js[2560];
@@ -13652,9 +13714,18 @@ public:
     void runStatsInit() {
         // Copies, not getenv's pointers: the application may write over its
         // original environment block before these are used (bootstrapEnv).
-        const char* r = bootstrapEnv("SMASH_REPORT");
-        cfg_report_ = (r && std::strcmp(r, "0") != 0) ? r : nullptr;
-        cfg_metrics_path_ = bootstrapEnv("SMASH_METRICS_FILE");
+        // And read once (from upstream #145): start() comes through here
+        // again in a fork child, by which time the block may be written
+        // over, and the child then had no report and no metrics file.
+        if (!run_stats_cfg_read_) {
+            run_stats_cfg_read_ = true;
+            const char* r = bootstrapEnv("SMASH_REPORT");
+            cfg_report_ = (r && std::strcmp(r, "0") != 0) ? r : nullptr;
+            cfg_metrics_path_ = bootstrapEnv("SMASH_METRICS_FILE");
+            // Replaced whole at every write: never on another sink's path.
+            if (logsink::refuseShared("SMASH_METRICS_FILE", cfg_metrics_path_))
+                cfg_metrics_path_ = nullptr;
+        }
         if (const char* rp = std::getenv("SMASH_METRICS_RSS_PARTS")) cfg_metrics_rss_parts_ = std::atoi(rp) != 0;
         if (const char* iv = std::getenv("SMASH_METRICS_INTERVAL_SEC")) {
             double sec = std::atof(iv);
@@ -13784,20 +13855,7 @@ public:
 
     // Expand "%p" to the pid. Returns false if it does not fit.
     static bool expandPidPath(const char* in, char* out, size_t cap) {
-        size_t o = 0;
-        for (const char* c = in; *c; ++c) {
-            if (c[0] == '%' && c[1] == 'p') {
-                int n = smash::safe_snprintf(out + o, cap - o, "%d", (int)getpid());
-                if (n < 0 || o + static_cast<size_t>(n) >= cap) return false;
-                o += static_cast<size_t>(n);
-                ++c;
-            } else {
-                if (o + 1 >= cap) return false;
-                out[o++] = *c;
-            }
-        }
-        out[o] = 0;
-        return true;
+        return logsink::expandPid(in, out, cap);
     }
 
     // False when not all of it was written.
@@ -13912,8 +13970,13 @@ public:
 
     void writeMetricsFile() {
         if (!cfg_metrics_path_ || !metrics_buf_) return;
+        // A snapshot sink (util/log_sink.h, from upstream #145): a path
+        // without "%p" belongs to the first process that writes it, and any
+        // other writes <path>.<pid>. A program started by this one with the
+        // same environment, or a fork child that starts threads, replaced
+        // this process's file at every interval.
         char path[1024], tmp[1100];
-        if (!expandPidPath(cfg_metrics_path_, path, sizeof(path))) return;
+        if (!logsink::snapshotPath(cfg_metrics_path_, metrics_claim_, path, sizeof(path))) return;
         if (smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp))
             return;
         const size_t len = formatMetrics(metrics_buf_, kMetricsBufSize);

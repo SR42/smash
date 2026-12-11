@@ -3424,6 +3424,24 @@ target_link_libraries(span_descriptor_race_test PRIVATE Threads::Threads)
 add_smash_mode_test(test_span_descriptor_race_full span_descriptor_race_test 0 300)
 add_smash_mode_test(test_span_descriptor_race_large_only span_descriptor_race_test 1 300)
 
+# Output files that several processes share (a fork child, a program started
+# with the same environment) or that several sinks are pointed at (from
+# upstream #145): no process's records are written over, a metrics file is
+# never replaced by another process's, and SMASH_PRESSURE_LOG is written.
+add_executable(log_sinks_test log_sinks_test.cpp)
+set_target_properties(log_sinks_test PROPERTIES CXX_STANDARD 20)
+foreach(lo 0 1)
+  set(_name test_log_sinks)
+  if(lo)
+    set(_name test_log_sinks_large_only)
+  endif()
+  add_test(NAME ${_name}
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_log_sinks.sh
+      $<TARGET_FILE:smash> $<TARGET_FILE:log_sinks_test> ${lo}
+      ${CMAKE_CURRENT_BINARY_DIR}/${_name}.d)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 # ── Skips and the preload fixture (issue #12) ────────────────────────────────
 # Must stay at the end of this file: it applies to every test registered above.
 #

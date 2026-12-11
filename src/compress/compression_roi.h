@@ -11,6 +11,8 @@
 #include "smash/config.h"
 #include "compress_engine.h"
 #include "../core/bootstrap_alloc.h"
+#include "../util/safe_printf.h"
+#include "../util/log_sink.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -279,6 +281,10 @@ struct ROIConfig {
         // 2. Try loading calibration file
         const char* cal_mode = std::getenv("SMASH_CALIBRATE");
         const char* cal_file = std::getenv("SMASH_CALIBRATION_FILE");
+        // Saved by temp and rename (saveCalibrationFile): never on a path
+        // another sink appends to, whose records the rename would delete.
+        if (cal_file && (!*cal_file || logsink::refuseShared("SMASH_CALIBRATION_FILE", cal_file)))
+            cal_file = nullptr;
         bool mode_always = cal_mode && std::strcmp(cal_mode, "always") == 0;
         bool mode_never  = cal_mode && std::strcmp(cal_mode, "never") == 0;
 
@@ -686,15 +692,26 @@ private:
             cal_.deep_decomp_hi, cal_.deep_decomp_lo,
             cal_.deep_ratio_zeros, cal_.deep_ratio_random);
         if (n <= 0 || static_cast<size_t>(n) >= sizeof(out)) return;
-        const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        // Temp file and rename (from upstream #145): processes that
+        // calibrate at the same time, a pool of workers with one
+        // SMASH_CALIBRATION_FILE, each replace the file whole. Written in
+        // place with O_TRUNC, two of them could leave a torn file, and a
+        // reader could find it cut short.
+        char tmp[1100];
+        const int tl = smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path,
+                                            static_cast<int>(::getpid()));
+        if (tl <= 0 || static_cast<size_t>(tl) >= sizeof(tmp)) return;
+        const int fd = ::open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) return;
-        for (size_t off = 0; off < static_cast<size_t>(n);) {
+        size_t off = 0;
+        while (off < static_cast<size_t>(n)) {
             const ssize_t w = ::write(fd, out + off, static_cast<size_t>(n) - off);
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) break;
             off += static_cast<size_t>(w);
         }
         ::close(fd);
+        if (off != static_cast<size_t>(n) || ::rename(tmp, path) != 0) ::unlink(tmp);
     }
 };
 
