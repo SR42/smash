@@ -537,7 +537,7 @@ static void testRecompressBackoff() {
     const size_t idx = vm.pageIndex(reinterpret_cast<uintptr_t>(page));
     states.set(idx, PageState::ACTIVE);
     memset(page, 0x3d, kPageSize);
-    const uint8_t* rc = compressor.recompressCounts();
+    const smash::Relaxed<uint8_t>* rc = compressor.recompressCounts();
     const int floor = static_cast<int>(ROIConfig::instance().cold_ticks_floor);
 
     CHECK(ticksUntilCompressed(compressor, states, idx, 40) > 0, "recompress: first compression never happened");
@@ -546,7 +546,7 @@ static void testRecompressBackoff() {
     for (int r = 1; r <= 5; ++r) {
         CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: restore fault %d", r);
         CHECK(page[0] == 0x3d && page[kPageSize - 1] == 0x3d, "recompress: data mismatch after fault %d", r);
-        CHECK(rc[idx] == r, "recompress: count %d after fault %d", rc[idx], r);
+        CHECK(rc[idx] == r, "recompress: count %d after fault %d", int(rc[idx].load()), r);
         wait[r] = ticksUntilCompressed(compressor, states, idx, 400);
         fprintf(stderr, "recompress: rc=%d -> compressed again after %d ticks (floor %d, backoff %s)\n", r,
                 wait[r], floor, backoff ? "on" : "off");
@@ -566,10 +566,10 @@ static void testRecompressBackoff() {
     for (int t = 0; t < 5 * kRcDecayColdTicks + 8; ++t) compressor.compressTick();
     CHECK(states.get(idx) == PageState::COMPRESSED, "recompress: page left idle is not compressed (state %d)",
           static_cast<int>(states.get(idx)));
-    CHECK(rc[idx] == 0, "recompress: count %d after %d compressed ticks, want 0", rc[idx],
+    CHECK(rc[idx] == 0, "recompress: count %d after %d compressed ticks, want 0", int(rc[idx].load()),
           5 * kRcDecayColdTicks + 8);
     CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: restore fault after decay");
-    CHECK(rc[idx] == 1, "recompress: count %d after the fault that followed the decay", rc[idx]);
+    CHECK(rc[idx] == 1, "recompress: count %d after the fault that followed the decay", int(rc[idx].load()));
     const int again = ticksUntilCompressed(compressor, states, idx, 400);
     CHECK(again == wait[1], "recompress: after decay waited %d ticks, want %d (the rc=1 wait)", again, wait[1]);
     CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: final restore fault");
@@ -613,7 +613,7 @@ static void testAllocReopen() {
     const size_t idx = vm.pageIndex(reinterpret_cast<uintptr_t>(page));
     for (size_t k = 0; k < 3; ++k) states.set(idx - 1 + k, PageState::ACTIVE);
     memset(mem, 0x6b, 3 * kPageSize);
-    const uint8_t* rc = compressor.recompressCounts();
+    const smash::Relaxed<uint8_t>* rc = compressor.recompressCounts();
 
     struct Case { const char* what; PageState at; long mark; int want_rc; };
     const Case cases[] = {
@@ -631,7 +631,7 @@ static void testAllocReopen() {
         if (c.mark > -2) states.markAllocReopened(idx + c.mark);
         CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "reopen: %s: restore fault", c.what);
         CHECK(rc[idx] - before == c.want_rc, "reopen: %s: recompress count went %d -> %d, want +%d", c.what, before,
-              rc[idx], c.want_rc);
+              int(rc[idx].load()), c.want_rc);
         CHECK(!states.takeAllocReopened(idx), "reopen: %s: the restore left the page's mark", c.what);
         CHECK(page[0] == 0x6b && page[kPageSize - 1] == 0x6b, "reopen: %s: data mismatch", c.what);
         if (c.mark == 1) (void)states.takeAllocReopened(idx + 1);

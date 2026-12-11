@@ -302,6 +302,51 @@ stores, 21 reports; `s_self_` stored by every thread, 9; a tick that creates
 helper threads, 14; and none again with all fixes in. `smash_thread_self_`
 was not reverted alone.
 
+### Under load: the per-page arrays
+
+One run of the set at a time showed none of what upstream's list starts with.
+**Sixteen `test_contention` at once on 8 CPUs did: 347 reports in 48 runs**,
+every run failing, after the fixes above. Run it that way (and the set with
+`ctest -j8`) before calling a build clean.
+
+| Report | Count | What it was | Fix |
+|---|---|---|---|
+| `releaseCompressedPages` / `releasePageLocked` (a free, on the application's thread) against `phase1Range`, `decayRecompressCount` and the phases' reads | 307 | The per-page records (`cold_count_`, `recompress_count_`, `settle_ticks_`, `compress_fail_count_` in these runs) are plain bytes that a free clears while a compressor thread counts in them, neither under the page's lock. By design: a lost or stale count hastens or delays one decision, and what is decided rests on the state CAS and the page lock. As plain bytes it is still a data race | `Relaxed<T>` (`src/util/relaxed.h`, from upstream #131): the same storage, every load and store a relaxed atomic one, an increment still a load and a store |
+| `recomputeMarginalEfficiency` against itself | 35 | Its scratch buffer was a function-local static, so the test's compressor and the process's own shared it, each coordinator writing its buckets. Not in upstream's list | A member (`eff_aggs_`) |
+| `Span::deallocate` against `zeroFreeSlots` | 5 | A span's free bitmap is written under the slab lock and read by the compressor without it (a slot that changes hands meanwhile is zeroed in the blob or not, and either is right for memory nobody has written since). Not in upstream's list | `__atomic` stores in `takeSlot` and `deallocate`, an `__atomic` load in `zeroFreeSlots` |
+
+What is converted: `cold_count_`, `restore_mark_`, `migrate_count_`,
+`probed_`, `page_tier_`, `page_node_`, `blob_node_`, `recompress_count_`,
+`settle_ticks_`, `page_bucket_`, `compress_fail_count_`, `rearm_exp_`,
+`rearm_wait_`, `group_unwatched_`, `own_read_`, `write_clean_streak_`,
+`shadow_tick_`, `read_armed_`, and a slab's and a span's `cold_counts`:
+upstream's list, plus every array of this branch that the release path
+clears. `fill_mark_` and `hint_cold_` already went through the `__atomic`
+builtins at every use but one read each, which do now. Arrays that only the coordinator or a
+range's one worker touches (`arm_cc_`, `probe_level_`, `probe_skip_`, the idle
+tracker's buffers, the observe-mode tables) stay plain.
+
+**A cell is not copyable here** (upstream's is trivial). Passed to a variadic
+function, `safe_snprintf("%u", count_[i])`, a trivial cell goes through the
+`...` as a struct, and only `printf` itself is checked by the compiler. With
+the copies deleted that is a compile error, and so is a `memset` of an
+array without a warning; the one there was is `relaxedFill` now
+(`Slab::resetColdCounts`, a byte per page of one span).
+
+After these: 0 reports in 48 loaded runs of `test_contention` and in 4 rounds
+of the set at `ctest -j8`. Reverted alone, 48 loaded runs each: cells that
+load and store plainly, 338 reports; the static buffer, 13. **The bitmap's
+report did not come back** with either side reverted alone, 128 runs each:
+it was seen only among the 347, where printing a report stalls a thread for
+long enough to open the window. That fix stands on reading the code, not on
+a reproduction.
+
+Cost, against the commit before (9 interleaved runs): malloc+free pair 7.23 /
+7.15 ns, small mix 35.0 / 35.7, 64 KiB churn 36.0 / 35.8, 2 MiB malloc+free
+9389 / 9243, threadtest 144 / 146 M ops/s, larson 127 / 138, cold wave and
+`bench_sqlite` unchanged. On x86-64 and arm64 a relaxed load or store of a
+byte is the instruction a plain one is.
+
 ## Not covered
 
 - The kill switch under `idle` / `yt` tracking and with `SMASH_THP_UNIT`

@@ -25,6 +25,7 @@
 #include "../core/bootstrap_alloc.h"
 #include "../core/page_map.h"
 #include "../util/spinlock.h"
+#include "../util/relaxed.h"
 #include "../util/fork_locks.h"
 #include "../util/cpu_shard.h"
 #include "../util/exit_guard.h"
@@ -380,7 +381,8 @@ class CompressorThread {
     // Per-page metadata (allocated from bootstrap, indexed by VmRegion page index)
     CompressedPageInfo* compressed_ = nullptr;
     std::atomic<bool>* accessed_ = nullptr;
-    uint8_t* cold_count_ = nullptr;
+    Relaxed<uint8_t>* cold_count_ = nullptr;
+    void* eff_aggs_ = nullptr;   // recomputeMarginalEfficiency's scratch (coordinator only)
 
     // ── Migration hints (smash_migrate_hint; from upstream #100) ─────────
     // An application that is touching an object may ask whether the object
@@ -405,12 +407,12 @@ class CompressorThread {
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
     // init(), since it is used on the fault path.
-    uint8_t* restore_mark_ = nullptr;
+    Relaxed<uint8_t>* restore_mark_ = nullptr;
     uint8_t restore_mark_ticks_ = 3;
     // Hints granted for page i since its last restore. A page whose objects
     // are all being read (a scan) is hot, not a cold page with hot
     // passengers: past `cap` grants the page gives no more.
-    uint8_t* migrate_count_ = nullptr;
+    Relaxed<uint8_t>* migrate_count_ = nullptr;
     // Pre-filter, one bit per page: set while the page may grant a hint
     // (compressing, compressed, shadow, or its restore mark open). Kept by
     // Phase 1 page by page, and set at once by a restore. Upstream clears a
@@ -446,7 +448,7 @@ class CompressorThread {
     size_t probe_cursor_ = 0;
     uint8_t* probe_level_ = nullptr;
     uint8_t* probe_skip_ = nullptr;
-    uint8_t* probed_ = nullptr;
+    Relaxed<uint8_t>* probed_ = nullptr;
     void probeMigration() {
         if (probe_pct_ == 0 || !mig_on_.load(std::memory_order_relaxed)) return;
         const size_t committed = vm_->committedPages();
@@ -483,8 +485,8 @@ class CompressorThread {
     // blob, because an ordinary heap page migrates — a restored page lands on
     // the faulting thread's node — and a release must still find the store
     // that took the blob.
-    uint8_t* page_node_ = nullptr;
-    uint8_t* blob_node_ = nullptr;
+    Relaxed<uint8_t>* page_node_ = nullptr;
+    Relaxed<uint8_t>* blob_node_ = nullptr;
 
     // Per-page tier marker for tiered recompression.  0 = no blob (page in
     // ACTIVE/COMPRESSING/etc.), 1 = fast-tier blob (LZ4 or zstd-1, eligible
@@ -509,12 +511,12 @@ class CompressorThread {
         // so decompress is unchanged; only the RELEASE path dispatches on this.
         kTierSpilled = 4,
     };
-    uint8_t* page_tier_ = nullptr;
+    Relaxed<uint8_t>* page_tier_ = nullptr;
     // Per-page recompression count: bumped on every COMPRESSED → ACTIVE
     // fault, decayed in phase1Range when the page settles cold.  phase2Range
     // raises the effective cold-tick floor by 2^min(rc + bucket_bias, kMaxBackoffShift).
     // Saturating uint8_t.
-    uint8_t* recompress_count_ = nullptr;
+    Relaxed<uint8_t>* recompress_count_ = nullptr;
 
     // Ticks a COMPRESSED page has stayed compressed this time, counted by
     // phase1Range up to kRcDecayColdTicks and reset there whenever it sees
@@ -522,7 +524,7 @@ class CompressorThread {
     // compression: only Phase 1 advances the cold count Phase 2 needs). On
     // reaching kRcDecayColdTicks the page counts as "stayed" for its bucket
     // -- see noteBucketOutcome.
-    uint8_t* settle_ticks_ = nullptr;
+    Relaxed<uint8_t>* settle_ticks_ = nullptr;
 
     // The (arena, bucket) stats index + 1 of each page, as compressPage found
     // it (0: none), for the bucket bias and the fault-time statistics
@@ -534,14 +536,14 @@ class CompressorThread {
     // (test_thrash_backoff_large_interior). Written under
     // the page lock while COMPRESSING; read while the page is compressed or
     // being restored, when it cannot change.
-    uint16_t* page_bucket_ = nullptr;
+    Relaxed<uint16_t>* page_bucket_ = nullptr;
 
     // Per-page count of ratio-gate failures (compressPage attempts whose
     // output exceeded min_compress_ratio). Feeds the same exponential
     // effective-floor backoff as recompress_count_, but is reset ONLY by a
     // real access to the page — an idle incompressible page's contents
     // cannot change, so cold-streak decay must not re-arm eager retries.
-    uint8_t* compress_fail_count_ = nullptr;
+    Relaxed<uint8_t>* compress_fail_count_ = nullptr;
 
     // Re-arm backoff under page-protection write tracking (Phase 3). A page
     // written within a tick of being armed is hot: its exponent rises and it
@@ -551,8 +553,8 @@ class CompressorThread {
     // tick, all under the mmap_lock: 8.2M write faults in 17 ticks on a
     // 128-core arm64 box, with 140 s ticks. Null when
     // SMASH_REARM_BACKOFF_MAX=0.
-    uint8_t* rearm_exp_ = nullptr;
-    uint8_t* rearm_wait_ = nullptr;
+    Relaxed<uint8_t>* rearm_exp_ = nullptr;
+    Relaxed<uint8_t>* rearm_wait_ = nullptr;
     uint8_t rearm_exp_max_ = 0;
     size_t restore_granule_ = 1;
     // Coarse watching (SMASH_WATCH_GROUP_PAGES, power of two <= 64; 1 =
@@ -583,13 +585,13 @@ class CompressorThread {
     // shadow/compressed faults in test_rearm_backoff with 16-page groups)
     // nor resets it (it may be cold — reset, one hot page would keep its
     // cold neighbours from ever being compressed). Cleared by Phase 1.
-    uint8_t* group_unwatched_ = nullptr;
+    Relaxed<uint8_t>* group_unwatched_ = nullptr;
 
     // 1 for a page a compressor thread read since the page's last scan and
     // left uncompressed, under a scanning tracker (noteOwnRead): the next
     // scan reports that read. Cleared by Phase 1. Written only under idle
     // and yt.
-    uint8_t* own_read_ = nullptr;
+    Relaxed<uint8_t>* own_read_ = nullptr;
 
     // SMASH_THP_UNIT=1 (idle tracking): a transparent huge page is compressed
     // and restored as one unit of kUnitPages pages, so it stays a huge page.
@@ -732,11 +734,11 @@ class CompressorThread {
     // is stable, so its compressed blob would survive. Drives the per-page
     // "streak relief" that lets a long-write-clean page override a thrashy
     // bucket's re-dirty prior. Saturating uint8_t.
-    uint8_t* write_clean_streak_ = nullptr;
+    Relaxed<uint8_t>* write_clean_streak_ = nullptr;
 
     // Deferred-reclaim mode: tick at which Phase A completed for each page.
     // Non-zero only for pages in COMPRESSED_SHADOW state.
-    uint32_t* shadow_tick_ = nullptr;
+    Relaxed<uint32_t>* shadow_tick_ = nullptr;
 
     // Deferred-madvise queue (SMASH_DEFER_MADVISE=1). Allocated alongside
     // the other per-page arrays. deferred_pending_[i]=true means page i is
@@ -2496,7 +2498,7 @@ private:
             size_t slot_end = slot_start + obj_size;
 
             // Check if free (bitmap bit 1 = free)
-            if (!(span->bitmap[slot / 64] & (1ULL << (slot % 64)))) continue;
+            if (!(__atomic_load_n(&span->bitmap[slot / 64], __ATOMIC_RELAXED) & (1ULL << (slot % 64)))) continue;
 
             // Overlap with this page
             size_t zero_start = (slot_start > page_off) ? slot_start : page_off;
@@ -2746,7 +2748,7 @@ private:
         auto finishGroup = [&] {
             if (gn > 1) {
                 uint8_t m = 255;
-                for (size_t k = 0; k < gn; ++k) m = std::min(m, cold_count_[gbuf[k]]);
+                for (size_t k = 0; k < gn; ++k) m = std::min(m, cold_count_[gbuf[k]].load());
                 for (size_t k = 0; k < gn; ++k) cold_count_[gbuf[k]] = m;
             }
             gn = 0;
@@ -3937,7 +3939,7 @@ private:
     bool read_check_ = true;           // SMASH_READ_CHECK
     uint32_t read_check_ticks_ = 1;    // SMASH_READ_CHECK_TICKS
     bool read_check_now_ = false;      // this tick: on, and the tracker sees only writes
-    uint8_t* read_armed_ = nullptr;    // 1: armed and not read since
+    Relaxed<uint8_t>* read_armed_ = nullptr;    // 1: armed and not read since
     uint8_t* arm_cc_ = nullptr;        // cold_count_ when armed
     static constexpr size_t kReadArmBatch = 256;
     bool readCheckPassed(size_t i) const {
@@ -9197,9 +9199,13 @@ private:
         // kTotalBucketsPerArena = 128 * 60 = 7680 entries × 32 B = 240 KB
         // — too big for stack. Use a static-thread-local heap-bootstrapped
         // buffer since this only runs on the coordinator thread.
-        static BucketAgg* aggs = nullptr;
+        // A member, not a function-local static: two compressors in one
+        // process (the unit tests) shared the buffer, each coordinator
+        // writing its own buckets into it.
+        BucketAgg* aggs = static_cast<BucketAgg*>(eff_aggs_);
         if (!aggs) {
             aggs = bootstrapArray<BucketAgg>(total);
+            eff_aggs_ = aggs;
         }
 
         for (size_t i = 0; i < total; ++i) {
@@ -10524,10 +10530,10 @@ public:
     // Slab::allocate exposes this to Span so freshly-allocated chunks reset
     // the cold counter for their containing page — pages still receiving
     // allocations should never be eligible for compression.
-    uint8_t* coldCounts() const { return cold_count_; }
+    Relaxed<uint8_t>* coldCounts() const { return cold_count_; }
     // Per-page recompression count (the thrash back-off's per-page input);
     // read by the smash_page_info() test hook only.
-    const uint8_t* recompressCounts() const { return recompress_count_; }
+    const Relaxed<uint8_t>* recompressCounts() const { return recompress_count_; }
 
     // Test hook (test_compression's testReclaimRange): Phase B over one page
     // range, as one worker runs it, ignoring the reclaim delay.
@@ -10566,11 +10572,11 @@ public:
         size_t max_pages = vm->totalPages();
         compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
         accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        cold_count_ = bootstrapArray<uint8_t>(max_pages);
+        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         hint_cold_ = bootstrapArray<uint8_t>(max_pages);
         // Migration hints: untouched zero pages until something asks.
-        restore_mark_ = bootstrapArray<uint8_t>(max_pages);
-        migrate_count_ = bootstrapArray<uint8_t>(max_pages);
+        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64);
         if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
             const int v = std::atoi(e);
@@ -10586,21 +10592,21 @@ public:
         if (probe_pct_) {
             probe_level_ = bootstrapArray<uint8_t>(max_pages);
             probe_skip_ = bootstrapArray<uint8_t>(max_pages);
-            probed_ = bootstrapArray<uint8_t>(max_pages);
+            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
             if (!probe_level_ || !probe_skip_ || !probed_) probe_pct_ = 0, probed_ = nullptr;
         }
         if (const char* e = std::getenv("SMASH_READ_CHECK"); !(e && std::atoi(e) == 0)) {
-            read_armed_ = bootstrapArray<uint8_t>(max_pages);
+            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
             arm_cc_ = bootstrapArray<uint8_t>(max_pages);
         }
         observeInit(max_pages);
-        recompress_count_ = bootstrapArray<uint8_t>(max_pages);
-        settle_ticks_ = bootstrapArray<uint8_t>(max_pages);
-        page_bucket_ = bootstrapArray<uint16_t>(max_pages);
-        compress_fail_count_ = bootstrapArray<uint8_t>(max_pages);
+        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        settle_ticks_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        page_bucket_ = bootstrapArray<Relaxed<uint16_t>>(max_pages);
+        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         rearm_exp_max_ = static_cast<uint8_t>(rearmBackoffMaxFromEnv());
-        group_unwatched_ = bootstrapArray<uint8_t>(max_pages);
-        own_read_ = bootstrapArray<uint8_t>(max_pages);
+        group_unwatched_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        own_read_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         if (const char* g = std::getenv("SMASH_RESTORE_GRANULE_PAGES"); g && *g) {
             const long n = std::atol(g);
             size_t p2 = 1;
@@ -10653,26 +10659,26 @@ public:
             if (watch_group_ > restore_granule_) restore_granule_ = watch_group_;
         }
         if (rearm_exp_max_ > 0) {
-            rearm_exp_ = bootstrapArray<uint8_t>(max_pages);
-            rearm_wait_ = bootstrapArray<uint8_t>(max_pages);
+            rearm_exp_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            rearm_wait_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         }
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
         // directly here — ROIConfig::init() runs later in this function, so the
         // singleton flag isn't set yet at allocation time.
         if (const char* sr = std::getenv("SMASH_SOFTDIRTY_ROI"); sr && std::atoi(sr) != 0) {
-            write_clean_streak_ = bootstrapArray<uint8_t>(max_pages);
+            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         }
         if (isDeferredReclaimMode())
-            shadow_tick_ = bootstrapArray<uint32_t>(max_pages);
+            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages);
         if (const char* u = std::getenv("SMASH_THP_UNIT"); u && u[0] == '1') {
             cfg_thp_unit_ = true;
             num_units_ = vm->contigPages() >> kUnitShift;
             unit_flags_ = bootstrapArray<std::atomic<uint8_t>>(num_units_ ? num_units_ : 1);
         }
-        page_tier_ = bootstrapArray<uint8_t>(max_pages);
-        page_node_ = bootstrapArray<uint8_t>(max_pages);
-        blob_node_ = bootstrapArray<uint8_t>(max_pages);
+        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        page_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        blob_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
         // Always allocate; sweeper short-circuits on the env knob anyway,
         // and unconditional init keeps pointer-null checks out of fault path.
         deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages);
@@ -13027,11 +13033,11 @@ private:
             // until a page of the heap needs them.
             if (cold_count_[i]) cold_count_[i] = 0;
             if (read_armed_ && read_armed_[i]) read_armed_[i] = 0;
-            if (hint_on_.load(std::memory_order_relaxed) && hint_cold_[i])
+            if (hint_on_.load(std::memory_order_relaxed) && __atomic_load_n(&hint_cold_[i], __ATOMIC_RELAXED))
                 __atomic_store_n(&hint_cold_[i], uint8_t{0}, __ATOMIC_RELAXED);   // cold or hot
             // Eager fill: a page the drain restored did not come back, and
             // a raise does not outlast the count it raised.
-            if (fill_mark_ && fill_mark_[i] > kFillSeen)
+            if (fill_mark_ && __atomic_load_n(&fill_mark_[i], __ATOMIC_RELAXED) > kFillSeen)
                 __atomic_store_n(&fill_mark_[i], uint8_t{kFillSeen}, __ATOMIC_RELAXED);
 #ifdef __linux__
             if (idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;

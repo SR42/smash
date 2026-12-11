@@ -2914,8 +2914,8 @@ public:
         // A page of the arena, or one of a tracked external mapping
         // (SMASH_TRACK_EXTERNAL): pageIndex is 0 for anything else.
         if (!compression_inited_) return false;
-        const uint8_t* cc = compressor_.coldCounts();
-        const uint8_t* rc = compressor_.recompressCounts();
+        const Relaxed<uint8_t>* cc = compressor_.coldCounts();
+        const Relaxed<uint8_t>* rc = compressor_.recompressCounts();
         if (!cc || !rc) return false;
         const size_t i = vm_region_.pageIndex(reinterpret_cast<uintptr_t>(ptr));
         if (!inArena(ptr) && i < vm_region_.contigPages()) return false;

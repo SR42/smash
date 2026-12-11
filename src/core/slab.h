@@ -82,7 +82,7 @@ class alignas(64) Slab {
     // into Span so the bitmap walk can clear the cold counter on the page
     // it just handed out a chunk on — pages still receiving allocations
     // should not be eligible for compression yet.
-    uint8_t* cold_counts_ = nullptr;
+    Relaxed<uint8_t>* cold_counts_ = nullptr;
     // A list with a head and nothing else: 8 bytes, which is what lines 1-2
     // had room for once cold_counts_ moved to line 0.
     struct HeadList {
@@ -679,7 +679,7 @@ private:
     void resetColdCounts(Span* span) {
         if (!cold_counts_ || !inRegion(span)) return;
         size_t idx = vm_region_->pageIndex(reinterpret_cast<uintptr_t>(span->base));
-        __builtin_memset(cold_counts_ + idx, 0, span->page_count);
+        relaxedFill(cold_counts_ + idx, span->page_count, uint8_t{0});
     }
 
     // Restore page state when reusing a decommitted empty span.
@@ -704,7 +704,7 @@ public:
               void* hook_ctx = nullptr,
               uint8_t arena_id = 0,
               uint32_t max_slots_per_page = 0,
-              uint8_t* cold_counts = nullptr) {
+              Relaxed<uint8_t>* cold_counts = nullptr) {
         static_assert(sizeof(Slab) == 256 && alignof(Slab) == 64, "see the layout note above the class");
         static_assert(offsetof(Slab, lock_) == 0 && offsetof(Slab, page_states_) < 64,
                       "line 0: the lock and the read-only fields");

@@ -8,6 +8,7 @@
 #include "bootstrap_alloc.h"
 #include "size_classes.h"
 #include "../util/bitops.h"
+#include "../util/relaxed.h"
 #include "../util/double_free.h"
 #include "../util/spinlock.h"
 #include "../util/cpu_shard.h"
@@ -131,7 +132,7 @@ struct Span {
     // Optional: per-page cold-tick counter array owned by CompressorThread.
     // allocate() resets the counter for the page that just received a chunk,
     // so phase2 doesn't compress pages that are still being filled.
-    uint8_t*        cold_counts;
+    Relaxed<uint8_t>* cold_counts;
 
     // Bitmap storage that stays with the descriptor across recycling: empty
     // slab spans go back to the arena and their descriptors are reused, so a
@@ -463,7 +464,13 @@ struct Span {
     // Take the slot at (word, bit) out of the bitmap and return its address.
     inline void* takeSlot(int word, int bit, bool reset_cold, int telem_ticks) {
         size_t slot = static_cast<size_t>(word) * 64 + static_cast<size_t>(bit);
-        bitmap[word] &= ~(1ULL << bit);
+        // The slab lock orders the writers of a bitmap word. The compressor
+        // reads the words without it (zeroFreeSlots and the gates: a slot
+        // that changes hands meanwhile is zeroed in the blob or not, and
+        // either is right for memory nobody has written yet), so the store
+        // is an atomic one: a plain store read by another thread is a data
+        // race whatever the reader does with the value.
+        __atomic_store_n(&bitmap[word], bitmap[word] & ~(1ULL << bit), __ATOMIC_RELAXED);
         ++allocated_count;
         free_hint_word = static_cast<uint16_t>(word);
         size_t off = slot * object_size;
@@ -614,7 +621,8 @@ struct Span {
             if (smash::handleDoubleFree("slab", ptr, slot)) return;
         }
 
-        bitmap[word] |= (1ULL << bit);   // mark free
+        // mark free; atomic for the compressor's unlocked read (takeSlot)
+        __atomic_store_n(&bitmap[word], bitmap[word] | (1ULL << bit), __ATOMIC_RELAXED);
         --allocated_count;
         if (word < free_hint_word) {
             free_hint_word = static_cast<uint16_t>(word);

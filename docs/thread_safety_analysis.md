@@ -46,7 +46,33 @@ It reuses the exact flags from `build_bench2/compile_commands.json`, swapping
   They are exact mirror images and short-circuit identically, so the pairing is
   balanced by construction.
 
-Together with the TLA+ models and `test_contention`, this gives three
-independent layers of assurance on the concurrency: static (clang, for
-fixed-identity locks), model-checked (TLA+, for the page state machine), and
-runtime (the contention stress test).
+## Runtime: ThreadSanitizer
+
+The static analysis says nothing about data that is deliberately accessed
+*without* a lock. The direct-linked unit tests can be run under
+`-fsanitize=thread` (how, what it found and what was fixed:
+[agents/safety.md](../agents/safety.md#threadsanitizer)); it is a local
+procedure on this branch, not a CI job. The conventions that keep that run
+clean:
+
+- Lock-free hints that several threads read and write (per-page cold
+  counters, restore marks, tier tags, a slab's cold counts) are `Relaxed<T>`
+  (`src/util/relaxed.h`): relaxed atomic loads and stores on the same
+  storage, no layout change. A plain `uint8_t` shared that way is a data race
+  even when a stale value is fine. A cell is not copyable, so it cannot go
+  through a variadic call or a `memset` unnoticed (`relaxedFill`).
+- A word that one side writes under a lock and the other reads without it (a
+  span's free bitmap, read by the compressor) is stored and loaded with the
+  `__atomic` builtins on both sides.
+- A shared cache written by several threads (the call-site hash cache)
+  validates an entry with a per-entry sequence (seqlock), not by the order
+  of its stores.
+- No per-instance state in statics, function-local ones included: the unit
+  tests run a second `SmashHeap` or `CompressorThread` in one process.
+- A compressor's threads are created in `start()` and ended by `stop()`;
+  nothing else creates one.
+
+Together with the TLA+ models, `test_contention` and ThreadSanitizer, this
+gives three independent layers of assurance on the concurrency: static (clang,
+for fixed-identity locks), model-checked (TLA+, for the page state machine),
+and runtime (the contention stress test, with and without the sanitizer).
