@@ -657,9 +657,13 @@ else()
 endif()
 if(SMASH_BUILD_ESTIMATE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(smash-estimate tools/smash-estimate/smash_estimate.cpp)
-  set_target_properties(smash-estimate PROPERTIES CXX_STANDARD 17)
-  target_include_directories(smash-estimate PRIVATE ${zstd_SOURCE_DIR}/lib ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(smash-estimate PRIVATE libzstd_static)
+  set_target_properties(smash-estimate PROPERTIES CXX_STANDARD 20)
+  # smash's size classes (src/core/size_classes.h) for the tool's model of
+  # the allocator's layout (from upstream #134); alloc8::headers supplies the
+  # page-size macro and nothing else, no interposer.
+  target_include_directories(smash-estimate PRIVATE ${zstd_SOURCE_DIR}/lib
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(smash-estimate PRIVATE libzstd_static alloc8::headers)
   # The layout and the component of libsmash and the launcher (see Install).
   install(TARGETS smash-estimate RUNTIME DESTINATION bin COMPONENT smash)
 endif()

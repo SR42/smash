@@ -702,6 +702,36 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_page_idle PROPERTIES TIMEOUT 30)
 endif()
 
+# What a dry run projects beyond "not written for the cold timeout" (from
+# upstream #134): a region that is read and never written is held back by
+# as much as the kernel's referenced bits report, no more, and only while it
+# is read. One executable, both modes. Exit 77 where reads are tracked page
+# by page (root with the idle bitmap).
+add_executable(observe_projection_test observe_projection_test.cpp)
+set_target_properties(observe_projection_test PROPERTIES CXX_STANDARD 20)
+function(add_observe_projection_test test_name large_only)
+  if(APPLE)
+    set(_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_preload "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(
+    NAME ${test_name}
+    COMMAND ${CMAKE_COMMAND} -E env
+      ${_preload}
+      "SMASH_MODE=observe"
+      "SMASH_LARGE_ONLY=${large_only}"
+      "SMASH_DEFER_PHASES_MS=0"
+      "SMASH_COLD_TIMEOUT_SEC=4"
+      "SMASH_OBSERVE_INTERVAL=1"
+      "SMASH_OBSERVE_REPORT=${CMAKE_CURRENT_BINARY_DIR}/${test_name}.json"
+      $<TARGET_FILE:observe_projection_test>
+  )
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 240)
+endfunction()
+add_observe_projection_test(test_observe_projection_full 0)
+add_observe_projection_test(test_observe_projection_large_only 1)
+
 # Which pages hold a frame of the process's own (vm::ResidentScan, from
 # upstream #134; the RSS breakdown counts with it): a written page does, a
 # page that was only read (the shared zero page) does not.

@@ -162,12 +162,14 @@ Two ways to find out before running it for real:
   reads, or changed. It reports the projected saving, a histogram of compression ratios and the
   rate at which a real run would have faulted pages back, on stderr and, with
   `SMASH_OBSERVE_REPORT=path`, as JSON. It still uses smash's allocator, so add
-  `SMASH_LARGE_ONLY=1` for the smallest change. Without root it cannot see reads, so memory that
-  is read often and never written counts as saved.
+  `SMASH_LARGE_ONLY=1` for the smallest change. Without root it cannot see which pages are read; it
+  counts how many are (the kernel's referenced bits) and holds that many back.
 
-On the SQLite benchmark here the first came out 2.9 points under the measured reduction and the
-second 2.8 points over it (49.0 % and 57.2 % projected, 51.9 % and 54.4 % measured against the
-respective baseline); upstream measured both over, by 6.6 and 10.8 points, on its host. See
+Against real runs here (development numbers, three rounds each, 25 s into each benchmark's serving
+phase): `smash-estimate --window 21 --points 7` was within 1 point on the SQLite benchmark (53.3 %
+projected, 52.5 % measured) and on memcached (62.5 %, 61.5 %), and 17 points low on an
+`std::unordered_map` workload (43.1 %, 60.1 %), where smash's own layout keeps fewer pages hot than
+glibc's. Observe mode was 2.0, 1.5 and 0.5 points high on the same three. See
 [agents/estimator.md](agents/estimator.md) for what each does and does not capture.
 
 ## Options worth knowing

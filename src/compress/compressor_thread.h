@@ -2635,6 +2635,9 @@ private:
     // Not after a snapshot that failed its verify: that page was written.
     void noteOwnRead(size_t page_idx) {
         if (own_read_ && scanTracker()) own_read_[page_idx] = 1;
+        // Observe mode's count of its own reads, for the referenced bits
+        // (obsReferencedTick): every read there leaves the page as it was.
+        if (observe_) [[unlikely]] obs_.own_reads.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Phase B's check that a COMPRESSED_SHADOW page is unchanged since its
@@ -2961,7 +2964,7 @@ private:
         if (n_raised) eager_raised_.fetch_add(n_raised, std::memory_order_relaxed);
         pcAdd(pc_.p1_accessed, n_accessed);
         pcAdd(pc_.p1_idle, n_idle);
-        if (adaptive_ref_pages_) p1_resident_acc_.fetch_add(n_resident, std::memory_order_relaxed);
+        if (adaptive_ref_pages_ || observe_) p1_resident_acc_.fetch_add(n_resident, std::memory_order_relaxed);
 #ifdef __linux__
         struct rusage ru1{};
         getrusage(RUSAGE_THREAD, &ru1);
@@ -9863,7 +9866,7 @@ private:
             if (inc > 255) inc = 255;
             tick_inc_ = static_cast<uint32_t>(inc);
             nominal_clock_ += tick_inc_;
-            if (adaptive_ref_pages_)
+            if (adaptive_ref_pages_ || observe_)
                 resident_pages_last_ = p1_resident_acc_.exchange(0, std::memory_order_relaxed);
             // One floor per tick for every phase: SMASH_ADAPTIVE_COLD's, then
             // the refault budget's multiplier (SMASH_MAX_FAULT_RATE).
@@ -12168,7 +12171,23 @@ public:
         uint64_t max_saving_kb = 0;
         long double sum_rss_kb = 0, sum_proj_kb = 0;
         uint64_t last_report_sec = 0;
+        // The read hold and the metadata terms (from upstream #134; see
+        // obsReferencedTick, obsRefreshHold). Coordinator only, but for
+        // own_reads, which every compressor thread counts.
+        std::atomic<uint64_t> own_reads{0};      // pages observe mode read itself
+        int64_t read_held_pages = 0, read_held_bytes = 0;
+        int64_t obs_meta_bytes = 0;              // resident bytes of the arrays only a dry run has
+        uint32_t meta_tick = 0;                  // tick of the last look at those arrays
+        uint64_t meta_snaps = 0;                 // snapshots at that look
+        int64_t ref_bytes = -1;                  // the window's referenced bytes; -1: no reading yet
+        uint32_t ref_tick = 0;                   // tick of the last clear of the referenced bits
+        uint64_t ref_own_mark = 0;               // own_reads at that clear
+        static constexpr int kRefRing = 32;
+        int64_t ref_ring[kRefRing] = {};
+        uint32_t ref_ring_tick[kRefRing] = {};
+        int ref_ring_n = 0;
     } obs_;
+    bool cfg_obs_referenced_ = true;             // SMASH_OBSERVE_REFERENCED=0: no referenced-bit readings
     const char* cfg_observe_report_ = nullptr;   // SMASH_OBSERVE_REPORT=path (JSON)
     int cfg_observe_interval_ = 10;              // SMASH_OBSERVE_INTERVAL=seconds (0: at exit only)
     pid_t obs_pid_ = 0;                          // the pid that read the config (a fork child's file gets a suffix)
@@ -12193,6 +12212,7 @@ public:
             const int v = std::atoi(e);
             cfg_observe_interval_ = v < 0 ? 0 : v;
         }
+        if (const char* e = std::getenv("SMASH_OBSERVE_REFERENCED")) cfg_obs_referenced_ = std::atoi(e) != 0;
         obs_pid_ = getpid();
         static const char kMsg[] = "[smash observe] dry run: cold pages are compressed and the blobs thrown "
                                    "away; nothing is reclaimed and no page changes\n";
@@ -12323,12 +12343,182 @@ public:
         if (!scanTracker() && read_armed_ && haveIdleBit()) (void)armReadIdle(i);
     }
 
-    int64_t obsSavingBytes() const {
-        // A reclaimed page gives its frame back and keeps its blob; a page
-        // in shadow holds both, which is what a run pays in between.
-        return obs_.recl_pages.load(std::memory_order_relaxed) * static_cast<int64_t>(kPageSize)
+    // What a run writes for each page it compresses or holds in shadow and
+    // a dry run never touches: the blob's record, the two ticks of the
+    // deferred release and the shadow, and three bytes of flags (upstream
+    // #134's count). Measured here, bench_rss at 128 MiB to 1 GiB, metadata
+    // RSS of a run less a dry run's: 17 to 19 bytes a page, which with the
+    // dry run's own arrays (11 bytes a page, credited below) is 28 to 30.
+    // The same comparison leaves 2.0 to 2.5 MiB that do not grow with the
+    // heap; they are not charged (cause not established).
+    static constexpr int64_t kRunMetaPerPage =
+        static_cast<int64_t>(sizeof(CompressedPageInfo) + 2 * sizeof(uint32_t) + 3);
+
+    // The projection before the read hold. A reclaimed page gives its frame
+    // back and keeps its blob; a page in shadow holds both, which is what a
+    // run pays in between; each of them costs a run its metadata; and the
+    // per-page arrays of the dry run itself are RSS a run does not have.
+    int64_t obsSavingNoHold() const {
+        const int64_t recl = obs_.recl_pages.load(std::memory_order_relaxed);
+        const int64_t shadow = obs_.shadow_pages.load(std::memory_order_relaxed);
+        return recl * static_cast<int64_t>(kPageSize)
              - obs_.recl_blob.load(std::memory_order_relaxed)
-             - obs_.shadow_blob.load(std::memory_order_relaxed);
+             - obs_.shadow_blob.load(std::memory_order_relaxed)
+             - (recl + shadow) * kRunMetaPerPage
+             + obs_.obs_meta_bytes;
+    }
+    // No tracker reports a read page by page: no idle bitmap (the process's
+    // own or a daemon's), and no scanning tracker.
+    bool obsReadBlind() const {
+#ifdef __linux__
+        return !scanTracker() && !idled_ && idle_read_ok_ != 1;
+#else
+        return true;
+#endif
+    }
+    int64_t obsSavingBytes() const {
+        return obsSavingNoHold() - (obsReadBlind() ? obs_.read_held_bytes : 0);
+    }
+
+    // Reads, where no tracker sees them (Linux; from upstream #134). A page
+    // that is read and never written goes cold for a write tracker and is
+    // projected reclaimed, while a run keeps it: its read check sees the
+    // read, or the page faults back and backs off. bench_kv_store, whose
+    // lookups walk hash chains through cold pages, was projected 12.6 points
+    // above a run here (upstream: 13.3).
+    //
+    // The kernel's referenced bits say how MANY of the arena's pages were
+    // touched, not which. Every kObsRefSub ticks: sum smaps' Referenced over
+    // the arena's mappings, less the pages the dry run read itself since the
+    // last clear (a read through /proc/self/mem marks the page too), then
+    // clear the bits (clear_refs 1: the young bits of the whole process and
+    // nothing else; no data and no protection changes, but the pages look
+    // older to the kernel's reclaim). The window's figure is the largest
+    // such reading of the last cold floor + 2 ticks, which is how long a
+    // page a run compresses has gone untouched: a lower bound of the pages
+    // touched in the window (one touched less often than every kObsRefSub
+    // ticks may be in no reading's count twice, and the union is not taken).
+    static constexpr uint32_t kObsRefSub = 2;
+    __attribute__((noinline, cold)) void obsReferencedTick() {
+#ifdef __linux__
+        if (!cfg_obs_referenced_ || !obsReadBlind() || !vm_ || vm_->contigPages() == 0) return;
+        auto& o = obs_;
+        if (o.ref_tick != 0 && tick_counter_ - o.ref_tick < kObsRefSub) return;
+        const uint64_t own = o.own_reads.load(std::memory_order_relaxed);
+        if (o.ref_tick != 0) {
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(vm_->base());
+            size_t end_page = vm_->rawNextPage();
+            if (end_page > vm_->contigPages()) end_page = vm_->contigPages();
+            const int64_t r = selfReferencedBytes(lo, lo + end_page * kPageSize);
+            if (r >= 0) {
+                const int64_t app = r - static_cast<int64_t>(own - o.ref_own_mark) * static_cast<int64_t>(kPageSize);
+                const int k = o.ref_ring_n++ % ObserveStats::kRefRing;
+                o.ref_ring[k] = app > 0 ? app : 0;
+                o.ref_ring_tick[k] = tick_counter_;
+                const uint32_t win = static_cast<uint32_t>(getColdTicks()) + 2;
+                int64_t best = 0;
+                const int n = o.ref_ring_n < ObserveStats::kRefRing ? o.ref_ring_n : ObserveStats::kRefRing;
+                for (int q = 0; q < n; ++q)
+                    if (tick_counter_ - o.ref_ring_tick[q] < win && o.ref_ring[q] > best) best = o.ref_ring[q];
+                o.ref_bytes = best;
+            }
+        }
+        o.ref_own_mark = own;
+        const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/clear_refs",
+                                                O_WRONLY | O_CLOEXEC));
+        if (fd < 0) { cfg_obs_referenced_ = false; o.ref_bytes = -1; return; }
+        const bool ok = syscall(SYS_write, fd, "1", 1) == 1;
+        syscall(SYS_close, fd);
+        if (!ok) { cfg_obs_referenced_ = false; o.ref_bytes = -1; return; }
+        o.ref_tick = tick_counter_ ? tick_counter_ : 1;
+#endif
+    }
+
+#ifdef __linux__
+    // The sum of smaps' "Referenced:" over the mappings that overlap
+    // [lo, hi). Raw system calls and a stack buffer; -1 if smaps cannot be
+    // read. (Upstream #134's, as it is.)
+    __attribute__((noinline, cold)) static int64_t selfReferencedBytes(uintptr_t lo, uintptr_t hi) {
+        const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/smaps", O_RDONLY | O_CLOEXEC));
+        if (fd < 0) return -1;
+        char buf[16384];
+        size_t have = 0;
+        bool in = false;
+        int64_t total = 0;
+        for (;;) {
+            const long n = syscall(SYS_read, fd, buf + have, sizeof(buf) - 1 - have);
+            if (n <= 0 && have == 0) break;
+            if (n > 0) have += static_cast<size_t>(n);
+            buf[have] = 0;
+            size_t pos = 0;
+            for (;;) {
+                char* nl = static_cast<char*>(memchr(buf + pos, '\n', have - pos));
+                if (!nl) break;
+                *nl = 0;
+                const char* l = buf + pos;
+                pos = static_cast<size_t>(nl - buf) + 1;
+                // A mapping's line starts with its range in hex; a field's
+                // line with a capital letter.
+                if ((l[0] >= '0' && l[0] <= '9') || (l[0] >= 'a' && l[0] <= 'f')) {
+                    char* e = nullptr;
+                    const uintptr_t s = static_cast<uintptr_t>(strtoull(l, &e, 16));
+                    const uintptr_t t = (e && *e == '-') ? static_cast<uintptr_t>(strtoull(e + 1, nullptr, 16)) : 0;
+                    // Overlap, not containment: the arena's first mapping
+                    // can start below its base, merged with a neighbour.
+                    in = s < hi && t > lo;
+                } else if (in && strncmp(l, "Referenced:", 11) == 0) {
+                    total += static_cast<int64_t>(strtoull(l + 11, nullptr, 10)) * 1024;
+                }
+            }
+            if (pos == 0 && have >= sizeof(buf) - 1) have = 0;  // a line longer than the buffer: drop it
+            else { memmove(buf, buf + pos, have - pos); have -= pos; }
+            if (n <= 0) break;
+        }
+        syscall(SYS_close, fd);
+        return total;
+    }
+#endif
+
+    // Coordinator, every tick. The read hold: of the pages the window saw
+    // referenced, those that cannot be among the pages still counted as
+    // resident must be among the reclaimed ones, and a run would hold them:
+    // max(0, referenced - resident and not reclaimed), each at a frame less
+    // the average blob and its metadata. Upstream's second hold, for a
+    // back-off it assumes whenever it cannot see reads, is not here: it
+    // models a bucket that waits twice the floor for good once one of its
+    // pages has come back, and a run of this branch holds 2 MiB or less for
+    // back-off on the three workloads upstream measured 54 MiB on.
+    __attribute__((noinline, cold)) void obsRefreshHold() {
+        auto& o = obs_;
+        o.read_held_pages = o.read_held_bytes = 0;
+        const int64_t recl = o.recl_pages.load(std::memory_order_relaxed);
+        if (o.ref_bytes >= 0 && recl > 0 && obsReadBlind()) {
+            const int64_t ref_pages = o.ref_bytes / static_cast<int64_t>(kPageSize);
+            const int64_t not_recl = static_cast<int64_t>(resident_pages_last_) - recl;
+            int64_t x = ref_pages - (not_recl > 0 ? not_recl : 0);
+            if (x > recl) x = recl;
+            if (x > 0) {
+                const int64_t avg_blob = o.recl_blob.load(std::memory_order_relaxed) / recl;
+                o.read_held_pages = x;
+                o.read_held_bytes = x * (static_cast<int64_t>(kPageSize) - avg_blob - kRunMetaPerPage);
+            }
+        }
+        // The dry run's own arrays, as far as the heap has been committed
+        // (they are untouched past that). A pagemap entry per page of them,
+        // so only when a snapshot has written to them since the last look,
+        // and then every other tick at most.
+        const uint64_t snaps = o.snapshots.load(std::memory_order_relaxed);
+        if (snaps != o.meta_snaps && (o.meta_tick == 0 || tick_counter_ - o.meta_tick >= 2)) {
+            o.meta_snaps = snaps;
+            o.meta_tick = tick_counter_ ? tick_counter_ : 1;
+            const size_t n = vm_ ? vm_->committedPages() : 0;
+            vm::ResidentScan rs;
+            o.obs_meta_bytes = static_cast<int64_t>(
+                rs.residentBytes(obs_stage_, n * sizeof(obs_stage_[0])) +
+                rs.residentBytes(obs_blob_, n * sizeof(obs_blob_[0])) +
+                rs.residentBytes(obs_hash_, n * sizeof(obs_hash_[0])) +
+                rs.residentBytes(obs_tick_, n * sizeof(obs_tick_[0])));
+        }
     }
     static uint64_t obsElapsedSec() {
         const uint64_t t0 = rstats::g.start_ns.load(std::memory_order_relaxed);
@@ -12339,6 +12529,8 @@ public:
     __attribute__((noinline, cold)) void observeTickSample() {
         if (!obs_stage_) return;
         auto& o = obs_;
+        obsReferencedTick();
+        obsRefreshHold();
         const uint64_t rss = residentKb();
         const int64_t sav_b = obsSavingBytes();
         const uint64_t sav = sav_b > 0 ? static_cast<uint64_t>(sav_b) / 1024 : 0;
@@ -12388,6 +12580,10 @@ public:
         if (o.peak_rss_kb > peak_kb) peak_kb = o.peak_rss_kb;
         const uint64_t managed_b = static_cast<uint64_t>(snapshotPages().managed) * kPageSize;
         const int64_t sav_b = obsSavingBytes();
+        const int64_t sav_nh = obsSavingNoHold();
+        const int64_t read_held = obsReadBlind() ? o.read_held_bytes : 0;
+        const int64_t run_meta = (o.recl_pages.load(std::memory_order_relaxed) +
+                                  o.shadow_pages.load(std::memory_order_relaxed)) * kRunMetaPerPage;
         const uint64_t rss_b = rss_kb * 1024;
         const int64_t proj_b = static_cast<int64_t>(rss_b) - (sav_b > 0 ? sav_b : 0);
         const uint64_t n = o.ticks ? o.ticks : 1;
@@ -12415,11 +12611,11 @@ public:
         const auto ab = [](long v) { return v < 0 ? -v : v; };
         using ull = unsigned long long;
 
-        char buf[768];
+        char buf[896];
         const int len = smash::safe_snprintf(buf, sizeof(buf),
             "[smash observe] %s pid=%d t=%llus mode=%s write_track=%s read_track=%s"
             " rss=%ldMiB peak_rss=%ldMiB managed=%ldMiB would_compress=%ldMiB blob=%ldMiB"
-            " projected_saving=%ldMiB projected_rss=%ldMiB reduction=%s%ld.%ld%%"
+            " projected_saving=%ldMiB projected_rss=%ldMiB reduction=%s%ld.%ld%% read_held=%ldMiB"
             " avg_reduction=%s%ld.%ld%% peak_relative=%s%ld.%ld%% refaults=%llu(w=%llu,r=%llu)"
             " refault_rate=%ld.%ld%% discards=%llu rejected=%llu"
             " hist[rej,<2,2-4,4-8,8-16,16+,zero]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
@@ -12428,7 +12624,8 @@ public:
             MiB(rss_b), MiB(peak_kb * 1024.0L), MiB(static_cast<long double>(managed_b)),
             MiB(recl_pg * static_cast<long double>(kPageSize)), MiB(static_cast<long double>(blob_b)),
             MiB(static_cast<long double>(sav_b)), MiB(static_cast<long double>(proj_b)),
-            sgn(red), ab(red) / 10, ab(red) % 10, sgn(avg_red), ab(avg_red) / 10, ab(avg_red) % 10,
+            sgn(red), ab(red) / 10, ab(red) % 10, MiB(static_cast<long double>(read_held)),
+            sgn(avg_red), ab(avg_red) / 10, ab(avg_red) % 10,
             sgn(peak_red), ab(peak_red) / 10, ab(peak_red) % 10,
             static_cast<ull>(rw + rr), static_cast<ull>(rw), static_cast<ull>(rr), rf / 10, rf % 10,
             static_cast<ull>(o.discards.load(std::memory_order_relaxed)),
@@ -12444,7 +12641,7 @@ public:
         if (pl <= 0 || static_cast<size_t>(pl) >= sizeof(path)) return;
         const int tl = smash::safe_snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, static_cast<int>(getpid()));
         if (tl <= 0 || static_cast<size_t>(tl) >= sizeof(tmp)) return;
-        char js[2048];
+        char js[2560];
         const int jl = smash::safe_snprintf(js, sizeof(js),
             "{\"pid\": %d, \"final\": %s, \"elapsed_s\": %llu, \"ticks\": %llu,"
             " \"mode\": \"%s\", \"write_tracking\": \"%s\", \"read_tracking\": \"%s\",\n"
@@ -12458,6 +12655,8 @@ public:
             " \"snapshots\": %llu, \"rejected\": %llu, \"zero_pages\": %llu, \"shadow_discards\": %llu,"
             " \"reclaims\": %llu, \"refaults_write\": %llu, \"refaults_read\": %llu,"
             " \"refault_rate_pct\": %ld.%ld, \"freed_while_compressed\": %llu,\n"
+            " \"projected_saving_no_backoff_bytes\": %lld, \"read_held_bytes\": %lld,"
+            " \"referenced_bytes\": %lld, \"observe_metadata_bytes\": %lld, \"run_metadata_bytes\": %lld,\n"
             " \"ratio_hist\": {\"rejected\": %llu, \"lt2x\": %llu, \"2_4x\": %llu, \"4_8x\": %llu,"
             " \"8_16x\": %llu, \"ge16x\": %llu, \"zero\": %llu}}\n",
             static_cast<int>(getpid()), final ? "true" : "false",
@@ -12475,6 +12674,8 @@ public:
             (ull)o.discards.load(std::memory_order_relaxed),
             (ull)reclaims, (ull)rw, (ull)rr, rf / 10, rf % 10,
             (ull)o.freed.load(std::memory_order_relaxed),
+            (long long)sav_nh, (long long)read_held, (long long)(obsReadBlind() ? o.ref_bytes : -1),
+            (long long)o.obs_meta_bytes, (long long)run_meta,
             (ull)h[0], (ull)h[1], (ull)h[2], (ull)h[3], (ull)h[4], (ull)h[5], (ull)h[6]);
         if (jl <= 0 || static_cast<size_t>(jl) >= sizeof(js)) return;
         const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
