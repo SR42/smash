@@ -232,6 +232,20 @@ set_tests_properties(test_stop_no_drain PROPERTIES
   ENVIRONMENT "SMASH_COLD_TIMEOUT_SEC=1;SMASH_NO_ATEXIT=1;SMASH_DEFER_PHASES_MS=0"
   TIMEOUT 90)
 
+# stop() from one thread while start() is still creating threads on another
+# (a process that exits right after compression starts): stop() waits and
+# then joins what start() made, where it joined a handle not yet written.
+add_executable(test_start_stop_race test_start_stop_race.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(test_start_stop_race PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_start_stop_race PRIVATE alloc8::headers lz4_static libzstd_static)
+if(APPLE)
+  target_compile_options(test_start_stop_race PRIVATE -ftls-model=initial-exec)
+endif()
+add_test(NAME test_start_stop_race COMMAND test_start_stop_race)
+set_tests_properties(test_start_stop_race PROPERTIES
+  ENVIRONMENT "SMASH_NO_ATEXIT=1"
+  TIMEOUT 60)
+
 # Fault cycle test - real SIGSEGV handling (needs LZ4 + zstd)
 add_executable(test_fault_cycle test_fault_cycle.cpp ${printf_SOURCE_DIR}/printf.cpp)
 target_include_directories(test_fault_cycle PRIVATE ${SMASH_TEST_INCLUDE_DIRS})

@@ -51,9 +51,9 @@ It reuses the exact flags from `build_bench2/compile_commands.json`, swapping
 The static analysis says nothing about data that is deliberately accessed
 *without* a lock. The direct-linked unit tests can be run under
 `-fsanitize=thread` (how, what it found and what was fixed:
-[agents/safety.md](../agents/safety.md#threadsanitizer)); it is a local
-procedure on this branch, not a CI job. The conventions that keep that run
-clean:
+[agents/safety.md](../agents/safety.md#threadsanitizer)), and the CI
+`stress` job runs them so, report-only until that step has been seen green.
+The conventions that keep that run clean:
 
 - Lock-free hints that several threads read and write (per-page cold
   counters, restore marks, tier tags, a slab's cold counts) are `Relaxed<T>`
@@ -70,7 +70,8 @@ clean:
 - No per-instance state in statics, function-local ones included: the unit
   tests run a second `SmashHeap` or `CompressorThread` in one process.
 - A compressor's threads are created in `start()` and ended by `stop()`;
-  nothing else creates one.
+  nothing else creates one, and a `stop()` waits for a `start()` that is
+  still under way on another thread.
 
 Together with the TLA+ models, `test_contention` and ThreadSanitizer, this
 gives three independent layers of assurance on the concurrency: static (clang,

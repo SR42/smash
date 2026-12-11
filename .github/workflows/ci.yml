@@ -124,8 +124,9 @@ jobs:
   # faults on a reclaimed cold set, the kill switch flipped underneath) and
   # of test_fork_stress (fork under threads), in both modes, on both Linux
   # ISAs. A run prints its seed (SMASH_SOAK_SEED) so a failure can be
-  # replayed. Upstream's ThreadSanitizer steps are not here: see
-  # agents/safety.md.
+  # replayed. Then the direct-linked unit tests under ThreadSanitizer
+  # (agents/safety.md, "ThreadSanitizer"), report-only until the step has
+  # been seen green here: it was verified with gcc 13 on x86-64 only.
   stress:
     name: stress (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -162,6 +163,30 @@ jobs:
               SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
               timeout 600 build/tests/fork_stress_test 300 6
           done
+      # The sanitizer's shadow layout does not fit the default 32 bits of
+      # mmap randomisation on Ubuntu 24.04 ("unexpected memory mapping"):
+      # the sysctl where it is allowed, setarch -R for the run either way.
+      - name: Build with ThreadSanitizer
+        continue-on-error: true
+        working-directory: smash
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSMASH_BUILD_TESTS=ON \
+            -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
+            -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
+          cmake --build build-tsan -j
+      # Every test that links the allocator in (a preloaded test cannot run:
+      # the sanitizer's runtime and an interposed malloc do not mix). -FA:
+      # every test requires the preload fixture, which fails in this build.
+      # -j8 on purpose: the per-page records' races showed only under load.
+      - name: ThreadSanitizer (unit tests)
+        continue-on-error: true
+        working-directory: smash
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+        run: >
+          setarch -R ctest --test-dir build-tsan --output-on-failure --timeout 900 -j8 -FA '.*'
+          -R '^(test_size_classes|test_bootstrap|test_span|test_slab|test_vm_region|test_spill_store|test_integration|test_compression|test_dictionary|test_prefetch|test_compression_ratio|test_profile_(unset|balanced|latency|memory|explicit_wins|cold_ticks_wins|dict_persistence)|test_safety|test_contention|test_stop_no_drain|test_start_stop_race|test_cgroup_monitor|test_page_run_map|test_spinlock_park|test_worker_scaling)$'
 
   # ── Packages + oldest supported glibc ────────────────────────────────────
   # Builds libsmash and its .deb/.rpm/.tar.gz exactly as release.yml does

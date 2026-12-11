@@ -2039,3 +2039,46 @@ not the default and nothing here runs them at the cap.
 Not shown by a test: the arming check and the unit's (the unit needs root and
 the idle tracker). `test_vma_reclaim_cap` and `vmacap` guard the run.
 
+## stop() during start() (fixed 2026-12-11)
+
+`CompressorThread::start()` sets `running_` in its first lines and then
+creates its threads: the helpers, the node groups, and the coordinator last.
+`stop()` returned at once unless `running_` was set, and otherwise joined
+`coord_thread_`. **A `stop()` on another thread between those two points
+joined a handle that nothing had written**: a null `pthread_t`.
+
+A process gets there when it exits while the thread that started compression
+is still in `start()`: `exit()` runs `stop()` from its handlers on the main
+thread. Compression is started by whichever thread first needs it
+(`threadInit`). Seen: in the unit tests, the first smash thread of a second
+heap, whose start hook starts the other heap's compressor. By reading, not
+reproduced: a fork child, where the first new thread restarts the
+compressor, whose main thread returns meanwhile.
+
+What the join of a null handle does is the C library's business. On glibc
+2.39 it returns `ESRCH` (measured): `stop()` then joined no helper either
+(none existed yet), wrote the metrics file and the profile, and returned
+with `running_` clear while `start()` went on to create threads that nobody
+would stop (the test, with the wait taken out, ends with more threads than
+it began with, 10 runs of 10). At process exit that ends with the process;
+a compressor that is destroyed leaves them on freed memory.
+
+Found by ThreadSanitizer's own check, not by a race report: its
+`pthread_join` aborts on a handle it has no thread for
+(`sanitizer_thread_registry.cpp: "((t)) != (0)"`). `test_integration`, a
+0.2 s single-threaded test, failed that way in 4 of 20 rounds of the unit
+tests run eight at a time, and in 75 of 192 runs sixteen at a time; never
+in 60 runs alone, and never with a line of logging added to the thread
+creation.
+
+**Fix.** `start()` holds a word (`starting_`) at 1 from before it sets
+`running_` until it returns. A `stop()` that finds `running_` set and the
+word at 1 parks on it (`parkFor`), and then stops what `start()` started,
+or returns if `start()` rolled `running_` back for want of a coordinator.
+It waits at most 5 s, on the monotonic clock: exit must not hang on a
+`start()` that cannot finish, and a `stop()` that joins nothing leaves
+threads the exit ends anyway. A fork child clears the word
+(`resetForFork`): the thread that was in `start()` is not in the child.
+
+`test_start_stop_race` guards it; loaded, `test_integration` under the
+sanitizer: 0 failures in 192 runs.

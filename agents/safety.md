@@ -262,12 +262,13 @@ cd build-tsan && TSAN_OPTIONS=second_deadlock_stack=1:log_path=/tmp/tsan \
   recorded exactly that as an open question, and it was the harness.
 - `setarch -R`, or `vm.mmap_rnd_bits=28` as upstream's CI sets it: the
   sanitizer's shadow layout does not fit the default 32 bits on a 6.8 kernel.
-- The set (25 registrations): `test_size_classes`, `test_bootstrap`,
+- The set (26 registrations): `test_size_classes`, `test_bootstrap`,
   `test_span`, `test_slab`, `test_vm_region`, `test_spill_store`,
   `test_integration`, `test_compression`, `test_compression_ratio`,
   `test_dictionary`, `test_prefetch`, `test_profile_*` except
   `test_profile_latency_idle` (preloaded), `test_safety`, `test_contention`,
-  `test_stop_no_drain`, `test_cgroup_monitor`, `test_page_run_map`,
+  `test_stop_no_drain`, `test_start_stop_race`, `test_cgroup_monitor`,
+  `test_page_run_map`,
   `test_spinlock_park`, `test_worker_scaling`.
 
 **Before the fixes of 2026-12-11: 11 reports in 4 tests** (one run; the other
@@ -340,6 +341,28 @@ report did not come back** with either side reverted alone, 128 runs each:
 it was seen only among the 347, where printing a report stalls a thread for
 long enough to open the window. That fix stands on reading the code, not on
 a reproduction.
+
+### Under load: stop() during start()
+
+The same loaded run with `halt_on_error=1`, as CI runs it, failed 4 times
+in 20, in `test_integration` after 0.2 s: not a race report but the
+sanitizer's own check in `pthread_join`, a handle it has no thread for.
+`stop()`, from `exit()`'s handlers, was joining a coordinator that a
+`start()` still under way on another thread had not created yet
+([defect-history.md](defect-history.md), "stop() during start()";
+`test_start_stop_race`). After the fix: 25 rounds of the set at `ctest -j8`
+with `halt_on_error=1` clean, and `test_integration` sixteen at a time, 0
+failures in 192 runs (75 before).
+
+### In CI
+
+The `stress` job builds with `-fsanitize=thread` (the runner's gcc) and
+runs the set with `halt_on_error=1`, `ctest -j8`, under `setarch -R`.
+**Both steps are `continue-on-error` until they have been seen green
+there**: the set was verified with gcc 13 on x86-64, kernel 6.8, and
+nothing here has run it on arm64 or with clang, which is what upstream's
+CI uses and gates on. A new direct-linked test belongs in the step's `-R`
+list and in the list above.
 
 Cost, against the commit before (9 interleaved runs): malloc+free pair 7.23 /
 7.15 ns, small mix 35.0 / 35.7, 64 KiB churn 36.0 / 35.8, 2 MiB malloc+free

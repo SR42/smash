@@ -26,6 +26,7 @@
 #include "../core/page_map.h"
 #include "../util/spinlock.h"
 #include "../util/relaxed.h"
+#include <climits>
 #include "../util/fork_locks.h"
 #include "../util/cpu_shard.h"
 #include "../util/exit_guard.h"
@@ -1825,6 +1826,9 @@ class CompressorThread {
     static constexpr int kMaxHelpers = kMaxCompressorWorkers > 1 ? kMaxCompressorWorkers - 1 : 1;
     pthread_t helper_threads_[kMaxHelpers]{};
     std::atomic<bool> running_{false};
+    // 1 while start() is between its first line and its last: stop() on
+    // another thread waits on this word (see stop()).
+    std::atomic<uint32_t> starting_{0};
     // Latched by start() and never cleared (a fork child keeps it): until it
     // is set no compressor thread exists, so no per-page array but the state
     // bytes has ever been written, and releaseCompressedPages can skip its
@@ -1906,6 +1910,8 @@ public:
     // compression_started_ is true) and the child runs with no compressor.
     void resetForFork() {
         running_.store(false, std::memory_order_release);
+        // A start() on another thread at the fork does not exist here.
+        starting_.store(0, std::memory_order_release);
         paused_.store(false, std::memory_order_release);
         in_tick_.store(false, std::memory_order_release);
         coord_thread_ = pthread_t{};
@@ -10531,6 +10537,8 @@ public:
     // the cold counter for their containing page — pages still receiving
     // allocations should never be eligible for compression.
     Relaxed<uint8_t>* coldCounts() const { return cold_count_; }
+    // Set by start()'s first lines, long before its threads exist (tests).
+    bool running() const { return running_.load(std::memory_order_acquire); }
     // Per-page recompression count (the thrash back-off's per-page input);
     // read by the smash_page_info() test hook only.
     const Relaxed<uint8_t>* recompressCounts() const { return recompress_count_; }
@@ -11093,6 +11101,16 @@ public:
     }
 
     void start() {
+        // Before running_: a stop() that sees running_ set finds this set
+        // too, until every handle it joins has been written.
+        starting_.store(1, std::memory_order_seq_cst);
+        struct Started {
+            std::atomic<uint32_t>& w;
+            ~Started() {
+                w.store(0, std::memory_order_release);
+                unpark(w, INT_MAX);
+            }
+        } started{starting_};
         ever_started_.store(true, std::memory_order_release);
         running_.store(true, std::memory_order_release);
         start_steady_time_ = std::chrono::steady_clock::now();
@@ -13594,6 +13612,30 @@ public:
         if (!running_.load(std::memory_order_relaxed)) {
             trace_msg("not running, returning early");
             return;
+        }
+        // A start() still under way on another thread has set running_ and
+        // not yet created the coordinator, which it creates last: joining
+        // now would join a handle that is not one (a null pthread_t; glibc
+        // reads through it). It happens: a process that exits while the
+        // thread that started compression is still in start() runs this
+        // from exit()'s handlers (a fork child's first new thread restarts
+        // compression on that thread; so does the first smash thread of a
+        // second heap, in the unit tests). Wait for start() to finish, it
+        // creates some twenty threads and nothing else, and then stop what
+        // it started. Not for ever: exit must not hang on it, and a stop
+        // that joins nothing leaves threads the exit ends anyway.
+        if (starting_.load(std::memory_order_seq_cst) != 0) {
+            trace_msg("start() in flight, waiting");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (starting_.load(std::memory_order_acquire) != 0) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    trace_msg("start() still in flight, nothing joined");
+                    return;
+                }
+                parkFor(starting_, 1, 20);
+            }
+            // start() rolls running_ back when it cannot create a coordinator.
+            if (!running_.load(std::memory_order_acquire)) return;
         }
         trace_msg("setting running=false");
         running_.store(false, std::memory_order_release);
