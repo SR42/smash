@@ -194,12 +194,12 @@ only), which is how the tests wait for compression.
 ## Not covered
 
 - An application's `mprotect`, `madvise(MADV_DONTNEED)` or `mlock` on
-  **malloc'd** memory that smash has compressed. `detachExternalRange` skips
-  arena pages, as upstream's does, and none of this needs
-  `SMASH_TRACK_EXTERNAL`: measured on an 8 MiB block with every page
-  compressed, in both modes, `mprotect(PROT_READ)` then a read gives zeros on
-  2048 of 2048 pages, `madvise(MADV_DONTNEED)` leaves the old contents on
-  2048 of 2048, and `mlock` fails with `ENOMEM`.
+  **malloc'd** memory is not this document's subject (`detachExternalRange`
+  skips arena pages, as upstream's does, and none of it needs
+  `SMASH_TRACK_EXTERNAL`). The calls themselves are right since 2026-12-11;
+  what the application's protection or lock means afterwards is not: "The
+  application's calls on arena memory" in
+  [syscall-compat.md](syscall-compat.md).
 - A thread smash has not seen (no `threadInit`) whose own alternate stack is
   in a tracked mapping.
 - Kernel access outside the interposed system calls: io_uring registered

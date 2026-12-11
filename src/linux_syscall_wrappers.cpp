@@ -2544,6 +2544,30 @@ SMASH_VISIBLE void* __sbrk(intptr_t inc) {
     return trackedSbrk(real___sbrk, inc);
 }
 
+// The application's own mprotect, discarding madvise or mlock on memory it
+// got from malloc (a page of the arena). The kernel knows nothing of a
+// compressed page: it is an inaccessible mapping with no frame. Measured on
+// an 8 MiB block with every page compressed, in both malloc modes:
+// mprotect(PROT_READ) made 2048 of 2048 pages read zero (readable now, so no
+// fault and no restore), madvise(MADV_DONTNEED) left all 2048 with their old
+// contents (nothing to drop, and the next access restored the blob), mlock
+// failed with ENOMEM. So what is compressed in the range comes back first,
+// the way smash_hint_hot brings it back: on this thread, not counted as a
+// fault, and marked so that no worker claims the page before its next scan.
+// Two compares for a range outside the arena (test_arena_app_calls).
+//
+// Not covered: the pages stay smash's. One the application made read-only or
+// inaccessible is compressed again when it has gone cold and comes back
+// read-write, and locked pages are compressed like any other
+// (agents/syscall-compat.md, "The application's calls on arena memory").
+static inline void settleArenaRange(smash::VmRegion* vm, const void* addr, size_t len) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(vm->base());
+    const uintptr_t e = b + vm->contigPages() * smash::kPageSize;
+    if (a + len < a || a >= e || a + len <= b) return;
+    if (auto fn = smash::g_smash_arena_settle.load(std::memory_order_acquire)) fn(a, a + len);
+}
+
 // madvise: allocators purge freed extents with DONTNEED / FREE. Drop smash's
 // blob for those pages first, or a later access would decompress stale data
 // over memory the allocator believes is zero (jemalloc's calloc fast path).
@@ -2551,8 +2575,10 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
     // Direct syscall (glibc's madvise is a bare syscall wrapper): no dlsym
     // resolution window in which the call could fail.
     auto* vm = smash::g_smash_vm_region;
-    if (vm && addr && len && smash::ext::discardAdvice(advice))
+    if (vm && addr && len && smash::ext::discardAdvice(advice)) {
         smash::ext::detachRange(vm, addr, len, smash::ext::kPurge);
+        settleArenaRange(vm, addr, len);
+    }
     return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
 }
 
@@ -2562,8 +2588,10 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
 SMASH_VISIBLE int mprotect(void* addr, size_t len, int prot) {
     auto* vm = smash::g_smash_vm_region;
     size_t tracked = 0;
-    if (vm && addr && len)
+    if (vm && addr && len) {
         tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
+        settleArenaRange(vm, addr, len);
+    }
     int rc = static_cast<int>(syscall(SYS_mprotect, addr, len, prot));
     // Only re-track a range that was wholly tracked before (so it is known
     // private anonymous memory).
@@ -2582,14 +2610,18 @@ SMASH_VISIBLE int mprotect(void* addr, size_t len, int prot) {
 // must not wait for a dlsym.
 SMASH_VISIBLE int mlock(const void* addr, size_t len) {
     auto* vm = smash::g_smash_vm_region;
-    if (vm && addr && len)
+    if (vm && addr && len) {
         smash::ext::detachRange(vm, const_cast<void*>(addr), len, smash::ext::kRestore);
+        settleArenaRange(vm, addr, len);
+    }
     return static_cast<int>(syscall(SYS_mlock, addr, len));
 }
 SMASH_VISIBLE int mlock2(const void* addr, size_t len, unsigned int flags) {
     auto* vm = smash::g_smash_vm_region;
-    if (vm && addr && len)
+    if (vm && addr && len) {
         smash::ext::detachRange(vm, const_cast<void*>(addr), len, smash::ext::kRestore);
+        settleArenaRange(vm, addr, len);
+    }
 #ifdef SYS_mlock2
     return static_cast<int>(syscall(SYS_mlock2, addr, len, flags));
 #else

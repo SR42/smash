@@ -519,6 +519,64 @@ peer address, is in the `sockaddr` the kernel copies before it does anything
 per-connection heap object got `EFAULT` once the object had gone cold. It
 retries like `bind` now.
 
+## The application's calls on arena memory (fixed 2026-12-11, and what is not)
+
+An application may call `mprotect`, `madvise` or `mlock` on memory it got
+from `malloc`: a guard page at the end of a buffer or of a stack it
+allocated, a table frozen read-only, a cache dropped with `MADV_DONTNEED`, a
+key locked into memory. The kernel knows nothing of a compressed page: it is
+an inaccessible mapping with no frame, and the contents are in smash's store.
+Measured on an 8 MiB block with every page in state COMPRESSED, both malloc
+modes, default configuration:
+
+| Call | Before | Why |
+|---|---|---|
+| `mprotect(PROT_READ)`, then read | zeros on 2048 of 2048 pages | readable now, so no fault and no restore |
+| `mprotect(PROT_READ\|PROT_WRITE)`, then read | zeros on 2048 of 2048 | the same |
+| `madvise(MADV_DONTNEED)`, then read | the old contents on 2048 of 2048 | nothing to drop; the access faults and the blob is restored |
+| `mlock`, `mlock2` | `ENOMEM` | the page cannot be faulted in |
+
+None of it needs `SMASH_TRACK_EXTERNAL`; that option's wrappers looked at
+external mappings only (as upstream's do).
+
+**The fix.** The wrappers of `mprotect`, of a discarding `madvise`
+(`ext::discardAdvice`), of `mlock` and of `mlock2` bring back what is
+compressed in the part of the range that lies in the arena, before the
+system call (`settleArenaRange` in `linux_syscall_wrappers.cpp`, through
+`g_smash_arena_settle` to `CompressorThread::hintRange`). It is a hot hint:
+restored on the caller's thread, not counted as a fault, a shadow page's blob
+dropped, and the page marked so that no worker claims it before its next
+scan. A range outside the arena costs two compares. `test_arena_app_calls`
+and `_large_only` ([tests.md](tests.md)).
+
+**Not fixed: the pages stay smash's.** smash keeps no record that the
+application protected or locked a page, and treats it as any page from the
+next tick on. Measured on the fixed library (three 8 MiB blocks, cold
+timeout 1 s, both modes):
+
+- A block made **read-only** was compressed again within 8 s (2048 of 2048
+  pages), and a write to it then succeeded on all 2048: a restore makes the
+  page read-write.
+- A block made **`PROT_NONE`** likewise, and a read succeeded on all 2048.
+  It does not take the compressor: read straight after the `mprotect`, 2048
+  of 2048 pages were readable (without smash all 2048 fault to the
+  application's handler), because smash's handler makes an ACTIVE page of
+  the arena that faults accessible (the batched re-protection of Phase 3 is
+  why it does). **A guard page inside malloc'd memory does not guard.**
+- A **locked** block was compressed (2048 of 2048 in state COMPRESSED) with
+  all 2048 pages still resident: the kernel refuses to drop a locked frame,
+  so the blob is extra memory and nothing is saved. The contents are right.
+  What `mlock` is for is not kept: a copy of the pages is in the store, which
+  is not locked, and an access takes a fault and a decompression.
+- `mlockall` restores external mappings and nothing of the arena.
+
+What it would take: a mark per page that the application owns its protection
+(set by a non-read-write `mprotect` and by `mlock`, cleared by the opposite
+call and at the free), which the compressor's claim, the read check's and
+Phase 3's arming and the handler's ACTIVE case respect. Not done; an
+application that depends on any of the four should map that memory itself
+and leave `SMASH_TRACK_EXTERNAL` off, which leaves it alone entirely.
+
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
 Everything above assumes the access to a compressed page comes either from an

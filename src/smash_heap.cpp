@@ -243,6 +243,7 @@ smash::PageStateTable* smash::g_smash_page_states_for_external = nullptr;
 // untracking an external page, serializing against compressPage's snapshot.
 smash::PageLockTable* smash::g_smash_page_locks_for_external = nullptr;
 std::atomic<smash::ExternalDetachFn> smash::g_smash_external_detach{nullptr};
+std::atomic<smash::ArenaSettleFn> smash::g_smash_arena_settle{nullptr};
 
 // g_smash_skip_external_tracking is now an inline variable defined in
 // compress/compressor_thread.h (single definition across libsmash and the

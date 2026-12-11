@@ -582,6 +582,33 @@ passed before the port**: stdio buffers come from the system allocator
 shape of the failure upstream found; it has not been shown to fail on this
 branch by a mutation, and `test_stdio_*` is what guards the rule.
 
+## The application's calls on malloc'd memory (2026-12-11)
+
+**`test_arena_app_calls`, `test_arena_app_calls_large_only`**
+(`tests/arena_app_calls_test.cpp`; preloaded, cold timeout 1 s; 4 s each).
+Five 8 MiB page-aligned stretches of malloc'd blocks are waited into the
+state COMPRESSED, every page (60 s, then a failure with each block's count).
+Then one call per block: `mprotect(PROT_READ)` (every page must read as
+written; back to read-write, and a write must hold), `mprotect` to
+read-write, `madvise(MADV_DONTNEED)` (no page still compressed, every page
+zero, and what is written next reads back), `mlock` and `mlock2` (success,
+contents right). "The application's calls on arena memory" in
+[syscall-compat.md](syscall-compat.md).
+
+- Verified: the library before fails every case in both modes (2048 of 2048
+  pages wrong for each `mprotect`, 2048 still compressed and not zero after
+  the `madvise`, errno 12 from both locks). Mutations, each caught in both
+  modes: the settle taken out of `madvise`, of `mprotect`, of `mlock`, of
+  `mlock2` (each fails its own cases and no other); the settle made a cold
+  hint (all cases).
+- The locks take half of `RLIMIT_MEMLOCK` when that is less than the block
+  (all of it as root). With less than a page allowed they are not run and the
+  test exits 77 after the other cases have passed. Here the limit is 8 GiB
+  and 8 MiB is locked.
+- Not covered: what happens to the application's protection or lock
+  afterwards (it is not kept, see the section named above), and a range that
+  straddles the arena's end.
+
 ## The reclaim at the VMA cap (2026-12-10)
 
 **`test_vma_reclaim_cap`** (`tests/vma_reclaim_cap_test.cpp`; preloaded,

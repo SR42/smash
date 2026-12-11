@@ -91,6 +91,12 @@ extern PageLockTable* g_smash_page_locks_for_external;
 // CompressorThread::ExtDetach. Published with the globals above.
 using ExternalDetachFn = size_t (*)(uintptr_t start, uintptr_t end, int mode);
 extern std::atomic<ExternalDetachFn> g_smash_external_detach;
+// What is compressed in [lo, hi) of the arena comes back, as a hot hint
+// brings it back (CompressorThread::hintRange): for the wrappers of calls
+// the application makes on malloc'd memory (settleArenaRange). Published
+// with the detach function, so a wrapper never asks for the heap itself.
+using ArenaSettleFn = void (*)(uintptr_t lo, uintptr_t hi);
+extern std::atomic<ArenaSettleFn> g_smash_arena_settle;
 
 // Profile-driven skip flag for external page tracking. Set by the
 // compressor when loading a profile that marks external pages as hot.
@@ -1745,6 +1751,11 @@ public:
                 +[](uintptr_t start, uintptr_t end, int mode) -> size_t {
                     return s_external_self_->compressor_.detachExternalRange(
                         start, end, static_cast<CompressorThread::ExtDetach>(mode));
+                },
+                std::memory_order_release);
+            g_smash_arena_settle.store(
+                +[](uintptr_t lo, uintptr_t hi) {
+                    s_external_self_->compressor_.hintRange(lo, hi, /*cold=*/false);
                 },
                 std::memory_order_release);
 

@@ -1168,6 +1168,20 @@ smash_add_preload_test(test_external_patterns_large_only external_patterns_test
   ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1")
 set_tests_properties(test_external_patterns test_external_patterns_large_only PROPERTIES TIMEOUT 300)
 
+# The application's own mprotect, madvise(MADV_DONTNEED), mlock and mlock2 on
+# malloc'd memory that smash has compressed: the contents come back before
+# the kernel acts (arena_app_calls_test.cpp; agents/tests.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(arena_app_calls_test arena_app_calls_test.cpp)
+  set_target_properties(arena_app_calls_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(arena_app_calls_test PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_arena_app_calls arena_app_calls_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_arena_app_calls_large_only arena_app_calls_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+  set_tests_properties(test_arena_app_calls test_arena_app_calls_large_only PROPERTIES TIMEOUT 120)
+endif()
+
 # A stdio stream's buffer, allocated by libc at the first read, on a compressed
 # page: the read libc makes into it must not fail the stream (from upstream
 # #127, where it failed in full mode; here the buffer comes from the system
