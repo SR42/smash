@@ -82,6 +82,7 @@
     smash_migrate_map;
     # Kill switch + safety status (include/smash/smash.h).
     smash_disable;
+    smash_stdio_alloc_sites;
     smash_enable;
     smash_safety_status;
     # Hints + statistics (include/smash/smash.h).
@@ -99,24 +100,21 @@
     xx_getcwd_prepare_hook;
     xx_getcwd_finish_hook;
 
-    # Buffered I/O wrappers (glibc internal __read bypasses our read wrapper)
+    # Buffered I/O: caller buffers glibc hands the kernel directly, and the
+    # lifetime of application setvbuf buffers (linux_syscall_wrappers.cpp)
     fread;
     fread_unlocked;
-    fgets;
-    fgets_unlocked;
-    fgetc;
-    fgetc_unlocked;
-    getc;
-    getc_unlocked;
-    getchar;
-    getchar_unlocked;
-    __uflow;
-    __underflow;
-    __getdelim;
-    getdelim;
-    getline;
     fwrite;
-    fflush;
+    fwrite_unlocked;
+    fputs;
+    fputs_unlocked;
+    puts;
+    setvbuf;
+    setbuf;
+    setbuffer;
+    fclose;
+    freopen64;
+    fcloseall;
 
     # Smash syscall wrappers for kernel buffer access
     read;

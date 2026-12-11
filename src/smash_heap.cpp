@@ -15,6 +15,8 @@
 #include <elf.h>
 #include <link.h>      // ElfW
 #include <sys/auxv.h>  // getauxval(AT_BASE): ld.so's load address
+#include <fcntl.h>     // open: the stdio allocation-site probe
+#include <dlfcn.h>     // dladdr1: popen's code range
 #endif
 
 #ifdef __APPLE__
@@ -86,6 +88,129 @@ void smash::initRtldRange() {
     }
 #endif
 }
+
+// glibc stdio's FILE / buffer allocation sites (see fromStdioAllocSite in
+// smash_heap.h).
+smash::StdioAllocSites smash::g_stdio_sites;
+void smash::probeStdioAllocSites() {
+#if defined(__linux__)
+    const char* off = std::getenv("SMASH_STDIO_SYSTEM_ALLOC");
+    if (off && off[0] == '0') return;
+    // The system allocator may not be resolved yet this early.
+    if (!g_system_alloc.malloc) g_system_alloc.resolve();
+    if (!g_system_alloc.malloc) {
+        if (const char* dbg = std::getenv("SMASH_DEBUG"); dbg && dbg[0] && dbg[0] != '0') {
+            static const char m[] = "[smash] stdio alloc sites: probe skipped (system allocator not resolved)\n";
+            (void)!::write(2, m, sizeof(m) - 1);
+        }
+        return;
+    }
+    if (g_stdio_sites.n > 0) return;  // already probed
+    auto& g = g_stdio_sites;
+    // Keep the call site of the recorded allocation that holds `want`.
+    // Only call sites inside libc itself: a generic allocation shim between
+    // libc and malloc (macOS 26's _malloc_type_malloc_outlined is one) would
+    // otherwise send every allocation that passes through it to the system
+    // allocator.
+    Dl_info libc_info{};
+    void* libc_fopen = dlsym(RTLD_NEXT, "fopen");  // libc's (smash wraps fopen too)
+    const void* libc_base = libc_fopen && dladdr(libc_fopen, &libc_info) ? libc_info.dli_fbase : nullptr;
+    auto keep = [&](const void* want) {
+        if (!want || !libc_base) return;
+        const auto w = reinterpret_cast<uintptr_t>(want);
+        for (int i = 0; i < g.rec_n; ++i) {
+            const auto lo = reinterpret_cast<uintptr_t>(g.rec_ptr[i]);
+            if (!lo || w < lo || w >= lo + g.rec_size[i]) continue;
+            Dl_info ri{};
+            if (!dladdr(reinterpret_cast<void*>(g.rec_ra[i]), &ri) || ri.dli_fbase != libc_base) return;
+            bool dup = false;
+            for (int k = 0; k < g.n; ++k) dup |= g.ra[k] == g.rec_ra[i];
+            if (!dup && g.n < StdioAllocSites::kMax) g.ra[g.n++] = g.rec_ra[i];
+            return;
+        }
+    };
+    const int saved = errno;
+    g.prober = pthread_self();
+    g.rec_n = 0;
+    g.probing.store(true, std::memory_order_release);
+    // fopen allocates the FILE (glibc: __fopen_internal); the first read
+    // allocates its buffer (glibc: _IO_file_doallocate; macOS: __smakebuf).
+    FILE* f = std::fopen("/dev/null", "r");
+    const void* f_buf = nullptr;
+    if (f) {
+        (void)std::fgetc(f);
+        f_buf = f->_IO_buf_base;
+    }
+    // fdopen mallocs its FILE itself (_IO_new_fdopen); tmpfile goes through it.
+    constexpr int kStreams = 1;
+    FILE* d[kStreams] = {};
+    for (int i = 0; i < kStreams; ++i) {
+        const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) break;
+        d[i] = ::fdopen(fd, "r");
+        if (!d[i]) { ::close(fd); break; }
+    }
+    g.probing.store(false, std::memory_order_release);
+    keep(f);
+    keep(f_buf);
+    for (int i = 0; i < kStreams; ++i) keep(d[i]);
+    if (f) std::fclose(f);
+    for (int i = 0; i < kStreams; ++i)
+        if (d[i]) std::fclose(d[i]);
+    // popen's FILE: its code range (probing it would spawn a shell).
+    Dl_info info{};
+    void* symp = nullptr;
+    void* pf = dlsym(RTLD_NEXT, "popen");
+    const auto* sym = (pf && dladdr1(pf, &info, &symp, RTLD_DL_SYMENT)) ? static_cast<const ElfW(Sym)*>(symp) : nullptr;
+    if (sym && sym->st_size) {
+        g.lo = reinterpret_cast<uintptr_t>(pf);
+        g.hi = g.lo + sym->st_size;
+    }
+    // SMASH_DEBUG=1: what the probe matched (an empty result means libc's
+    // stream buffers stay in smash's heap).
+    if (const char* dbg = std::getenv("SMASH_DEBUG"); dbg && dbg[0] && dbg[0] != '0') {
+        char buf[256];
+        int len = smash::safe_snprintf(buf, sizeof(buf),
+            "[smash] stdio alloc sites: %d (recorded %d allocations; FILE %p buf %p)\n",
+            g.n, g.rec_n, static_cast<void*>(f), const_cast<void*>(f_buf));
+        if (len > 0) (void)!::write(2, buf, static_cast<size_t>(len));
+        for (int i = 0; i < g.n; ++i) {
+            Dl_info di{};
+            const char* sym = dladdr(reinterpret_cast<void*>(g.ra[i]), &di) && di.dli_sname ? di.dli_sname : "?";
+            len = smash::safe_snprintf(buf, sizeof(buf), "[smash]   site %d: %p (%s)\n", i,
+                                       reinterpret_cast<void*>(g.ra[i]), sym);
+            if (len > 0) (void)!::write(2, buf, static_cast<size_t>(len));
+        }
+    }
+    errno = saved;
+#endif
+}
+
+// For tests: how many libc stdio allocation sites the startup probe found.
+extern "C" __attribute__((visibility("default"))) int smash_stdio_alloc_sites(void) {
+    return smash::g_stdio_sites.n;
+}
+
+#if defined(__linux__)
+// After the TSD slot (101) that carries each malloc's caller RA, before any
+// thread exists and before the app's own constructors use stdio.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
+__attribute__((constructor(102)))
+static void smash_probe_stdio_sites() {
+    // The main thread's stack base, used to key arena routing, comes from
+    // pthread_getattr_np, which for the main thread reads /proc/self/maps
+    // with fopen/getdelim -- mallocing -- while holding the thread's lock.
+    // Compute it now: if the first allocation that needs it were made
+    // INSIDE the application's own pthread_getattr_np (Rust's std does that
+    // at startup to place its stack guard), smash's call would self-deadlock
+    // on that lock. The probe below routes its allocations past the arena
+    // code, so without this the first one moved later (test_futex_rust hung).
+    (void)smash::threadStackBase();
+    smash::probeStdioAllocSites();
+}
+#pragma GCC diagnostic pop
+#endif
 
 // Early init: resolve system malloc/free before alloc8 interposition.
 // Needed for compress-only mode and large-only mode (small alloc passthrough).
@@ -1960,6 +2085,9 @@ extern "C" bool xxowns(const void* ptr) {
 #ifndef SMASH_NO_THREAD_HOOKS_BUILD
 __attribute__((constructor(201)))  // After alloc8 pthread hooks init (200)
 static void smash_start_main_thread() {
+    // Second chance for the stdio allocation-site probe (no-op if it already
+    // found the sites at priority 102), before the compressor starts.
+    smash::probeStdioAllocSites();
     xxthread_init();
 #ifdef __APPLE__
     // Second call satisfies the macOS >= 1 guard in threadInit().

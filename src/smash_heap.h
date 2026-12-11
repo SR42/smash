@@ -28,6 +28,7 @@
 #if defined(__linux__)
 #include <sched.h>   // sched_getcpu (vDSO) for CPU-indexed arena routing
 #include <link.h>    // dl_iterate_phdr: image table for the call-site hash
+#include <pthread.h> // pthread_self: the stdio allocation-site probe
 #endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -642,6 +643,73 @@ extern RtldRange g_rtld_text;
 void initRtldRange();  // smash_heap.cpp, at the system-allocator constructor
 [[gnu::always_inline]] inline bool fromDynamicLinker(uintptr_t ra) {
     return ra - g_rtld_text.lo < g_rtld_text.hi - g_rtld_text.lo;
+}
+
+// ── Stream structures and buffers libc allocates ─────────────────────────
+// glibc's stdio moves data between a FILE's buffer and the kernel with its
+// own internal read() / write(), which smash's wrappers never see, from any
+// entry point (fscanf, fprintf, fputs, getline, exit()'s flush, ...). A call
+// that blocks in the kernel (a pipe with no data, or a full one) outlives the
+// cold timeout, the compressor reclaims the buffer page under it, and the
+// kernel's copy fails with EFAULT (clangd: "Transport error: Bad address").
+// The buffer is malloc'd by _IO_file_doallocate, the FILE itself (whose
+// 1-byte _shortbuf is the buffer of an unbuffered stream) by fopen's
+// __fopen_internal, fdopen and popen. Those allocations are served by the
+// system allocator, like ld.so's above, so no stdio path can hand the kernel
+// a compressed stream buffer.
+//
+// The call sites are found by probing at startup (probeStdioAllocSites, in
+// smash_heap.cpp): fopen + fgetc + fdopen on /dev/null, recording the return
+// address of each malloc whose result became the FILE or its buffer. That
+// needs no symbol table (__fopen_internal is a hidden symbol) and does not
+// depend on the glibc version (2.28 through 2.40 allocate the same way).
+// popen's FILE is matched by popen's code range (it cannot be probed without
+// spawning a shell). Linux only: on macOS 26 libc's __smakebuf reaches
+// malloc through libmalloc's shared _malloc_type_malloc_outlined shim, so the
+// immediate caller names no stdio call site (matching it would move every
+// typed allocation to the system allocator), and libc's internal read()
+// / write() are not interposable either; macOS stream buffers stay uncovered. A buffer the APPLICATION gives setvbuf / setbuf /
+// setbuffer is pinned by those wrappers instead (linux_syscall_wrappers.cpp).
+// tests/stdio_blocked_read_test.cpp; SMASH_STDIO_SYSTEM_ALLOC=0 turns it off.
+struct StdioAllocSites {
+    static constexpr int kMax = 4;
+    uintptr_t ra[kMax] = {};   // exact return addresses of libc's malloc calls
+    int n = 0;
+    uintptr_t lo = 0, hi = 0;  // [lo, hi): popen
+    // Probe: allocations by the probing thread are recorded (and served by the
+    // system allocator, so no arena memo entry is created for their call sites).
+    std::atomic<bool> probing{false};
+    pthread_t prober{};
+    static constexpr int kRec = 32;
+    uintptr_t rec_ra[kRec] = {};
+    void* rec_ptr[kRec] = {};
+    size_t rec_size[kRec] = {};
+    int rec_n = 0;
+};
+extern StdioAllocSites g_stdio_sites;
+void probeStdioAllocSites();  // smash_heap.cpp
+[[gnu::always_inline]] inline bool fromStdioAllocSite(uintptr_t ra) {
+    const int n = g_stdio_sites.n;
+    for (int i = 0; i < n; ++i)
+        if (ra == g_stdio_sites.ra[i]) return true;
+    return ra - g_stdio_sites.lo < g_stdio_sites.hi - g_stdio_sites.lo;
+}
+// An allocation smash must not manage: ld.so's, glibc stdio's, or one made
+// while probing for the latter.
+[[gnu::always_inline]] inline bool systemAllocCaller(uintptr_t ra) {
+    return fromDynamicLinker(ra) || fromStdioAllocSite(ra) ||
+           g_stdio_sites.probing.load(std::memory_order_relaxed);
+}
+// Serve one such allocation; record it if this thread is probing.
+inline void* systemCallerMalloc(size_t size, uintptr_t ra) {
+    void* p = g_system_alloc.malloc(size);
+    if (g_stdio_sites.probing.load(std::memory_order_acquire) &&
+        pthread_equal(g_stdio_sites.prober, pthread_self()) && g_stdio_sites.rec_n < StdioAllocSites::kRec) {
+        g_stdio_sites.rec_ra[g_stdio_sites.rec_n] = ra;
+        g_stdio_sites.rec_size[g_stdio_sites.rec_n] = size;
+        g_stdio_sites.rec_ptr[g_stdio_sites.rec_n++] = p;
+    }
+    return p;
 }
 
 // The application's allocation call site, for arena routing. alloc8's
@@ -1799,8 +1867,8 @@ public:
         // App call site for arena routing, captured by the alloc8 wrapper
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
-        if (fromDynamicLinker(caller_ra) && g_system_alloc.malloc) [[unlikely]]
-            return g_system_alloc.malloc(size);  // see fromDynamicLinker
+        if (systemAllocCaller(caller_ra) && g_system_alloc.malloc) [[unlikely]]
+            return systemCallerMalloc(size, caller_ra);  // see fromDynamicLinker / fromStdioAllocSite
         const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
         if (__builtin_expect(fork_respawn_pending_.load(std::memory_order_relaxed), 0))
             respawnAfterFork();
@@ -1992,7 +2060,7 @@ public:
             return nullptr;
         }
 
-        if (fromDynamicLinker(appCallerRA()) && g_system_alloc.posix_memalign) [[unlikely]] {
+        if (systemAllocCaller(appCallerRA()) && g_system_alloc.posix_memalign) [[unlikely]] {
             void* ptr = nullptr;  // see fromDynamicLinker
             if (g_system_alloc.posix_memalign(&ptr, alignment, size ? size : 1) == 0) return ptr;
             return nullptr;
@@ -2028,7 +2096,7 @@ public:
             trackAllocation(ptr, count * size);
             return ptr;
         }
-        if (fromDynamicLinker(appCallerRA()) && g_system_alloc.calloc) [[unlikely]]
+        if (systemAllocCaller(appCallerRA()) && g_system_alloc.calloc) [[unlikely]]
             return g_system_alloc.calloc(count, size);  // see fromDynamicLinker
         size_t total;
         if (__builtin_mul_overflow(count, size, &total)) [[unlikely]] {

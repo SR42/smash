@@ -360,22 +360,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       endforeach()
     endforeach()
   endforeach()
-  # stdio calls (fgets / fread / getline / fgetc) blocked in glibc's internal
-  # read() while their buffer passes the cold timeout: the kernel's copy when
-  # the data arrives must not hit a reclaimed page (clangd: "Transport error:
-  # Bad address"). Both malloc modes, uffd reclaim on and off; the
-  # SMASH_SYSGUARD=0 run is the negative control (no pins: must fail).
+  # stdio calls blocked in glibc's internal read() / write() while their
+  # buffer passes the cold timeout: the kernel's copy when the data (or the
+  # pipe space) arrives must not hit a reclaimed page (clangd: "Transport
+  # error: Bad address"). Readers (fgets, fread, getline, fgetc, fscanf),
+  # writers into a full pipe (fputs, fprintf, a long fputs straight from the
+  # caller's memory), application setvbuf buffers and their release at
+  # fclose. Both malloc modes, uffd reclaim on and off. Negative controls:
+  # SMASH_STDIO_SYSTEM_ALLOC=0 (stream buffers in smash's heap) and
+  # SMASH_SYSGUARD=0 (no pins: a setvbuf buffer is not held) must fail.
   add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
   set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
-  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
+  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   foreach(_lo 0 1)
     foreach(_uffd 1 0)
       set(_name test_stdio_blocked_read)
-      # The default 4 KiB FILE buffer is system memory in large-only mode.
-      set(_cases "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc")
+      set(_cases "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc,fscanf,fputs_full,fprintf_full,fputs_direct,setvbuf_release")
       if(_lo STREQUAL "1")
+        # The default 4 KiB FILE buffer is system memory in large-only mode.
         string(APPEND _name "_large_only")
-        set(_cases "fgets_big,fread_direct,getline,fgetc")
+        set(_cases "fgets_big,fread_direct,getline,fgetc,fputs_direct,setvbuf_release")
       endif()
       if(_uffd STREQUAL "0")
         string(APPEND _name "_nouffd")
@@ -388,10 +392,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       set_tests_properties(${_name} PROPERTIES TIMEOUT 300)
     endforeach()
   endforeach()
+  add_test(NAME test_stdio_blocked_read_nosystem_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_STDIO_SYSTEM_ALLOC=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:stdio_blocked_read_test> fscanf)
+  set_tests_properties(test_stdio_blocked_read_nosystem_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
   add_test(NAME test_stdio_blocked_read_nosysguard_fails
     COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
       "SMASH_SYSGUARD=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
-      $<TARGET_FILE:stdio_blocked_read_test> fgets)
+      $<TARGET_FILE:stdio_blocked_read_test> fgets_big)
   set_tests_properties(test_stdio_blocked_read_nosysguard_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
   # Rust std Condvar / Mutex / park (syscall(SYS_futex) from libstd), when a
   # Rust toolchain is installed. Stopped and ptraced by futex_interrupt_driver.

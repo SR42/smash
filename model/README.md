@@ -166,6 +166,18 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   whole call): no error. Invariants `BlockedWritable`, `NoEFault`.
   Lean (`SmashStdioPin.lean`, unbounded calls): `reachable_safe` (propext
   only), `warm_efault`, `pinlazy_efault`.
+  Since then the FILE and its buffer are system memory (`fromStdioAllocSite`),
+  so this protocol now covers the caller's buffer that glibc hands the kernel
+  directly (`CallerPin`: fread / fwrite / fputs / puts).
+- `SmashStdioBufPin` — the pin on an application buffer given to setvbuf /
+  setbuf / setbuffer, released by the fclose / freopen wrapper, racing the
+  compressor and a new stream that reuses the FILE address and pins its own
+  buffer under the same key. `_early_buggy` (release, then fclose: its final
+  flush reads a reclaimed buffer), `_lookup_buggy` (fclose, then release "the
+  pin of this address": by then it is the new stream's), `_detach_fixed`
+  (take the slot out of the table first, release it after fclose): no error.
+  Lean (`SmashStdioBufPin.lean`): `reachable_safe` (no axioms),
+  `early_lost`, `lookup_lost`.
 
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
