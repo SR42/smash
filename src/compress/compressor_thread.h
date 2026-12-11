@@ -12082,7 +12082,8 @@ public:
     // is RSS less all of these: the program, its libraries and stacks,
     // system-malloc memory, and what of smash is in none of the above (a
     // node group's bound memory, thread stacks, the early allocator).
-    // Reads one pagemap entry per committed page and per store page, on the
+    // Reads one pagemap entry per arena page below the bump pointer, per
+    // tracked external page and per store page, 512 to a call, on the
     // coordinator: only for the metrics file, and only when asked for.
     struct RssBreakdown {
         uint64_t rss = 0;
@@ -12094,9 +12095,19 @@ public:
         uint64_t store_header = 0, store_data = 0, store_live = 0, store_regions = 0;
         uint64_t metadata = 0;       // BootstrapAlloc's regions and direct maps
         uint64_t other = 0;
+        uint64_t data_external = 0;  // of the data_* parts: tracked external pages
+        // What the breakdown itself cost (from upstream #144): the pages it
+        // asked about, the runs of consecutive addresses the external ones
+        // made, the system calls for the data pages, and the time by part.
+        uint64_t scan_arena_pages = 0, scan_external_pages = 0, scan_external_runs = 0;
+        uint64_t scan_calls = 0;
+        uint64_t scan_ns = 0, arena_ns = 0, external_ns = 0, store_ns = 0, metadata_ns = 0;
     };
+    // All breakdowns of this process (a fork child's start at the fork).
+    mutable std::atomic<uint64_t> rss_scan_ns_total_{0}, rss_scans_total_{0};
     __attribute__((noinline, cold)) RssBreakdown rssBreakdown() const {
         RssBreakdown b;
+        const uint64_t t0 = rstats::monoNs();
         b.rss = residentKb() * 1024;
 #if defined(__linux__) || defined(__APPLE__)
         if (states_ && vm_) {
@@ -12116,15 +12127,49 @@ public:
             // The arena, up to the bump pointer.
             size_t contig_end = gap_lo < total ? gap_lo : total;
             if (contig_end > gap_hi) contig_end = gap_hi;
-            if (contig_end && kPageSize == rs.pageSize())
+            const uint64_t ta = rstats::monoNs();
+            if (contig_end && kPageSize == rs.pageSize()) {
                 rs.scan(vm_->pageAddress(0), contig_end, bucket);
-            // Tracked external pages (SMASH_TRACK_EXTERNAL): any address.
-            for (size_t i = gap_hi > contig_end ? gap_hi : contig_end; i < total; ++i) {
-                if (states_->get(i) == PageState::EMPTY) continue;
-                void* a = vm_->pageAddress(i);
-                if (a && rs.residentBytes(a, kPageSize)) bucket(i);
+                b.scan_arena_pages = contig_end;
             }
+            const uint64_t te = rstats::monoNs();
+            b.arena_ns = te - ta;
+            const uint64_t arena_data = b.data_live + b.data_shadow + b.data_pending +
+                                        b.data_compressed_resident + b.data_empty;
+            // Tracked external pages (SMASH_TRACK_EXTERNAL): any address,
+            // but a mapping's pages take consecutive slots, so slots with
+            // consecutive addresses are asked about together, 512 to a
+            // call (from upstream #144). One call per page was 91 ms for
+            // 96000 pages in four mappings; by run, 2 ms. A slot that is
+            // EMPTY inside a run is read and not counted.
+            for (size_t i = gap_hi > contig_end ? gap_hi : contig_end; i < total;) {
+                const auto a0 = reinterpret_cast<uintptr_t>(vm_->pageAddress(i));
+                if (!a0 || states_->get(i) == PageState::EMPTY) { ++i; continue; }
+                size_t j = i + 1;
+                while (j < total &&
+                       reinterpret_cast<uintptr_t>(vm_->pageAddress(j)) == a0 + (j - i) * kPageSize)
+                    ++j;
+                ++b.scan_external_runs;
+                if (kPageSize == rs.pageSize()) {
+                    rs.scan(reinterpret_cast<void*>(a0), j - i, [&](size_t k) {
+                        if (states_->get(i + k) != PageState::EMPTY) bucket(i + k);
+                    });
+                } else {
+                    for (size_t k = i; k < j; ++k)
+                        if (states_->get(k) != PageState::EMPTY &&
+                            rs.residentBytes(reinterpret_cast<void*>(a0 + (k - i) * kPageSize), kPageSize))
+                            bucket(k);
+                }
+                for (size_t k = i; k < j; ++k)
+                    b.scan_external_pages += states_->get(k) != PageState::EMPTY;
+                i = j;
+            }
+            b.scan_calls = rs.calls();
+            b.data_external = b.data_live + b.data_shadow + b.data_pending +
+                              b.data_compressed_resident + b.data_empty - arena_data;
+            b.external_ns = rstats::monoNs() - te;
         }
+        const uint64_t ts = rstats::monoNs();
         auto one = [&](const CompressStore* st) {
             if (!st) return;
             const auto r = st->resident();
@@ -12136,11 +12181,17 @@ public:
         for (uint32_t n = 0; n < vm::kMaxNumaNodes; ++n)
             if (NodeGroup* g = __atomic_load_n(&node_groups_[n], __ATOMIC_ACQUIRE)) one(g->store);
 #endif
+        const uint64_t tm = rstats::monoNs();
+        b.store_ns = tm - ts;
         b.metadata = BootstrapAlloc::instance().resident();
+        b.metadata_ns = rstats::monoNs() - tm;
 #endif
         const uint64_t acc = b.data_live + b.data_shadow + b.data_pending + b.data_compressed_resident +
                              b.data_empty + b.store_header + b.store_data + b.metadata;
         b.other = b.rss > acc ? b.rss - acc : 0;
+        b.scan_ns = rstats::monoNs() - t0;
+        rss_scan_ns_total_.fetch_add(b.scan_ns, std::memory_order_relaxed);
+        rss_scans_total_.fetch_add(1, std::memory_order_relaxed);
         return b;
     }
 
@@ -13867,6 +13918,7 @@ public:
             z(pc_.ft_count[k]); z(pc_.ft_ns[k]); z(pc_.ft_max_ns[k]);
             for (auto& h : pc_.ft_hist[k]) z(h);
         }
+        z(rss_scan_ns_total_); z(rss_scans_total_);
         metrics_last_ns_ = 0;
     }
 
@@ -14037,6 +14089,35 @@ public:
             put("smash_store_live_bytes %llu\n", (unsigned long long)rb.store_live);
             metric("smash_store_regions", "gauge", "CompressStore regions mapped.");
             put("smash_store_regions %llu\n", (unsigned long long)rb.store_regions);
+            // The external share, and what the breakdown cost (names from
+            // upstream #144).
+            metric("smash_rss_external_data_bytes", "gauge",
+                   "Of the data_* parts: resident bytes of external (SMASH_TRACK_EXTERNAL) pages.");
+            put("smash_rss_external_data_bytes %llu\n", (unsigned long long)rb.data_external);
+            metric("smash_rss_parts_scan_pages", "gauge", "Pages the last RSS-by-owner scan asked about.");
+            put("smash_rss_parts_scan_pages{range=\"arena\"} %llu\n", (unsigned long long)rb.scan_arena_pages);
+            put("smash_rss_parts_scan_pages{range=\"external\"} %llu\n",
+                (unsigned long long)rb.scan_external_pages);
+            metric("smash_rss_parts_scan_external_runs", "gauge",
+                   "Runs of consecutive addresses the external pages of the last scan made.");
+            put("smash_rss_parts_scan_external_runs %llu\n", (unsigned long long)rb.scan_external_runs);
+            metric("smash_rss_parts_scan_calls", "gauge",
+                   "System calls the last scan made for the data pages (pagemap reads; mincore on macOS).");
+            put("smash_rss_parts_scan_calls %llu\n", (unsigned long long)rb.scan_calls);
+            metric("smash_rss_parts_scan_last_seconds", "gauge", "Wall time of the last RSS-by-owner scan.");
+            put("smash_rss_parts_scan_last_seconds %.6f\n", static_cast<double>(rb.scan_ns) / 1e9);
+            const struct { const char* k; uint64_t ns; } comps[] = {
+                {"arena", rb.arena_ns}, {"external", rb.external_ns},
+                {"store", rb.store_ns}, {"metadata", rb.metadata_ns}};
+            for (const auto& c : comps)
+                put("smash_rss_parts_scan_last_seconds{component=\"%s\"} %.6f\n", c.k,
+                    static_cast<double>(c.ns) / 1e9);
+            metric("smash_rss_parts_scan_seconds_total", "counter", "Wall time spent in RSS-by-owner scans.");
+            put("smash_rss_parts_scan_seconds_total %.6f\n",
+                static_cast<double>(rss_scan_ns_total_.load(std::memory_order_relaxed)) / 1e9);
+            metric("smash_rss_parts_scans_total", "counter", "RSS-by-owner scans run.");
+            put("smash_rss_parts_scans_total %llu\n",
+                (unsigned long long)rss_scans_total_.load(std::memory_order_relaxed));
         }
 
         metric("smash_compressions_total", "counter", "Pages compressed and kept.");

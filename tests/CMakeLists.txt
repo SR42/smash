@@ -898,6 +898,26 @@ add_test(NAME test_report_observe
     -P ${CMAKE_CURRENT_SOURCE_DIR}/report_observe_test.cmake)
 set_tests_properties(test_report_observe PROPERTIES TIMEOUT 90)
 
+# SMASH_METRICS_RSS_PARTS over tracked external pages (from upstream #144):
+# the scan's count of them is the program's own per-page read of its
+# mappings, and it asks about them by run of consecutive addresses (it was
+# one pagemap read per external page, every metrics interval). The cold
+# timeout is long: nothing may be compressed while the two are compared.
+add_executable(rss_parts_external_test rss_parts_external_test.cpp)
+set_target_properties(rss_parts_external_test PROPERTIES CXX_STANDARD 20)
+if(APPLE)
+  set(_rp_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_rp_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+add_test(NAME test_rss_parts_external
+  COMMAND ${CMAKE_COMMAND} -E env ${_rp_pre} "SMASH_LARGE_ONLY=0" "SMASH_TRACK_EXTERNAL=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=250" "SMASH_METRICS_RSS_PARTS=1"
+    "SMASH_METRICS_INTERVAL_SEC=1"
+    "SMASH_METRICS_FILE=${CMAKE_CURRENT_BINARY_DIR}/test_rss_parts_external.%p.prom"
+    $<TARGET_FILE:rss_parts_external_test>)
+set_tests_properties(test_rss_parts_external PROPERTIES TIMEOUT 60)
+
 # The report and the metrics file after the program has moved its environment
 # and written over the old one (from upstream #135: what setting the process
 # title does in redis, where the metrics file went to ".tmp.<pid>" in the
