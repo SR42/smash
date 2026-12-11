@@ -26,6 +26,12 @@
 
 namespace smash {
 
+// True on the thread that holds the fork lock set (SmashHeap::lock() to
+// unlock()): a fault it takes meanwhile lets the set go for the length of
+// the fault (SmashHeap::faultInForkWindow).
+inline __attribute__((tls_model("initial-exec")))
+    thread_local bool g_fork_set_held = false;
+
 class ForkLockSet {
     // Slabs (arenas x classes x 3: 13824 at 128 arenas), mid classes, span and
     // entry and run-cache shards (256 each), node arenas (2 x kMaxNumaNodes),

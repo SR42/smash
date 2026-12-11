@@ -2082,3 +2082,56 @@ threads the exit ends anyway. A fork child clears the word
 
 `test_start_stop_race` guards it; loaded, `test_integration` under the
 sanitizer: 0 failures in 192 runs.
+
+## A fork child that faulted before its atfork handler read zeros (fixed 2026-12-11)
+
+Found by the port of upstream #148: its test blocks a thread on a stdio
+stream's lock among 64 other open streams, and the test's fork child died
+in `fork()` itself. The library of three steps before dies the same way: it
+is not that step's.
+
+**Symptom.** Full mode. A process with `fopen`ed streams that have not been
+used for the cold timeout forks. The child is killed by SIGSEGV at address
+0, inside glibc's `fork()`, before it returns.
+
+**Cause.** glibc's `fork()` runs code of its own in the child ahead of every
+atfork child handler: `fresetlockfiles()` walks all open streams, reads each
+one's flags and resets its lock. A `FILE` is a small object, on a page of
+the heap's, which may be compressed. So the child's first fault comes while
+smash's state is still the parent's, and two things about that state are
+wrong for it:
+
+1. The restore populates the page through `/proc/self/mem`, and that
+   descriptor, opened in the parent, **is the parent's address space**. The
+   child wrote the page's contents into the parent (a frame there, under a
+   page the parent holds as compressed) and then made its own page
+   accessible with nothing in it. It read zeros: the stream's flags as 0,
+   its lock pointer as null, and wrote through that.
+   `CompressorThread::resetForFork` closes the descriptor, but that is the
+   atfork handler, which had not run yet.
+2. With the first put right, the child hung instead: the restore releases a
+   blob, which takes a store shard's lock, and that lock is in the fork
+   lock set, **held by this very thread** since the prepare handler.
+
+A child made by a raw `clone` (no atfork handler at all) had the first for
+its whole life. In the parent the second can happen too: glibc reads its
+name-service state between the prepare and the parent handlers.
+
+**Fix.**
+- `fork_canary_`: one byte on a page under `MADV_WIPEONFORK`, 1 in the
+  process that set it and 0 in a fork child. `writeViaMem` looks at it
+  before it uses the descriptor, and a child that finds 0 closes the
+  parent's and opens its own (one load per restored page; before Linux 4.14
+  the pid is compared, a system call per restore).
+- `g_fork_set_held`: true on the thread that holds the fork lock set. A
+  fault that thread takes lets the set go for the length of the fault and
+  takes it again (`SmashHeap::faultInForkWindow`), so `fork()` goes on with
+  every lock held as it expects.
+
+**Not covered.** A page lock that another thread's fault handler held at
+the clone is reset by the child's handler like every other, which is after
+this window: a child that touches that very page before it hangs. A child
+of a raw `clone` still has every other piece of the parent's state (locks
+held by threads that are not there, the trackers' descriptors).
+
+Test: `test_fork_cold_stdio` (see [tests.md](tests.md)).

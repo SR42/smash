@@ -1880,6 +1880,15 @@ if(NOT APPLE)
   add_test(NAME test_fork_no_compressor COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1"
     "SMASH_NO_COMPRESSOR=1" $<TARGET_FILE:fork_test>)
+  # A fork child that faults on a compressed page before its atfork handler
+  # has run (glibc's fork resets every stdio stream's lock first, and in
+  # full mode a FILE is a small object of the heap's).
+  add_executable(fork_cold_stdio_test fork_cold_stdio_test.cpp)
+  target_link_libraries(fork_cold_stdio_test PRIVATE Threads::Threads)
+  add_test(NAME test_fork_cold_stdio COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0"
+    "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:fork_cold_stdio_test>)
+  set_tests_properties(test_fork_cold_stdio PROPERTIES TIMEOUT 200)
   # The most locks a process can have: the fork lock set must still hold them.
   add_test(NAME test_fork_many_arenas COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_SUBARENAS=1" "SMASH_NUM_ARENAS=128"

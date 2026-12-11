@@ -1247,6 +1247,20 @@ class CompressorThread {
     // though direct user stores to the page would fault. Opened lazily on
     // first restore; reset across fork() like the soft-dirty fds.
     [[maybe_unused]] int self_mem_fd_ = -1;
+    // One byte that reads 1 in the process that set it and 0 in a fork
+    // child (a page under MADV_WIPEONFORK), until the child has taken the
+    // descriptor above for its own. The child's atfork handler closes the
+    // parent's, but a child can fault before that handler runs: glibc's
+    // fork resets the lock of every stdio stream first, and a FILE is a
+    // small object of the heap's. The restore then wrote the page into the
+    // PARENT (the descriptor is the parent's address space) and made the
+    // child's own page accessible with nothing in it: the child read zeros,
+    // and fork() died there on the stream's null lock pointer. A child made
+    // by a raw clone, which runs no atfork handler at all, restored every
+    // page that way. Null where the kernel has no MADV_WIPEONFORK (before
+    // 4.14): there the pid is compared, a system call per restore.
+    [[maybe_unused]] volatile uint8_t* fork_canary_ = nullptr;
+    [[maybe_unused]] int mem_fd_pid_ = 0;
 
     // Per-(arena, size_class) recompression outcomes, for the bucket bias
     // (see noteBucketOutcome): compressed pages that came back and that
@@ -2006,6 +2020,8 @@ public:
         if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
         if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
         if (self_mem_fd_ >= 0)   { close(self_mem_fd_);   self_mem_fd_ = -1; }
+        if (fork_canary_) *fork_canary_ = 1;
+        mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
@@ -8693,6 +8709,14 @@ private:
 #ifdef __linux__
         // (A raw openat: this can run in the fault handler, and open() is a
         // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
+        // A fork child that has not been through resetForFork (fork_canary_):
+        // the descriptor is the parent's memory. The child has one thread.
+        if (fork_canary_ ? *fork_canary_ == 0 : mem_fd_pid_ != static_cast<int>(syscall(SYS_getpid))) [[unlikely]] {
+            if (self_mem_fd_ >= 0) syscall(SYS_close, self_mem_fd_);
+            self_mem_fd_ = -1;
+            if (fork_canary_) *fork_canary_ = 1;
+            mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
+        }
         if (self_mem_fd_ < 0)
             self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
         if (self_mem_fd_ < 0) return false;
@@ -10936,6 +10960,21 @@ public:
 #ifdef __linux__
         if (self_mem_fd_ < 0)
             self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
+        if (!fork_canary_) {
+            void* c = vm::rawMmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+            if (c != MAP_FAILED) {
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+                if (vm::rawMadvise(c, 4096, MADV_WIPEONFORK) == 0) {
+                    *static_cast<uint8_t*>(c) = 1;
+                    fork_canary_ = static_cast<volatile uint8_t*>(c);
+                } else {
+                    (void)vm::rawMunmap(c, 4096);
+                }
+            }
+        }
 #endif
 
         // Initialize ROI model (auto-calibrate throughput, read env vars)

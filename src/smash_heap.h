@@ -1441,6 +1441,7 @@ private:
     // Fault callback: decompress on access to compressed/monitored pages
     static bool faultCallback(uintptr_t fault_addr, void* ctx) {
         auto* self = static_cast<SmashHeap*>(ctx);
+        if (g_fork_set_held) [[unlikely]] return self->faultInForkWindow(fault_addr);
         return self->compressor_.handleFault(fault_addr);
     }
 
@@ -1518,6 +1519,7 @@ public:
     // (xxmalloc_lock in prepare, xxmalloc_unlock in parent and child), and
     // they are the quiesce; forkChild() adds the child's bookkeeping.
     void forkChild() {
+        g_fork_set_held = false;
         fork_locks_.resetAll();
         resetForFork();
         // Page locks are not in the set above: the prepare handler does not
@@ -2992,12 +2994,31 @@ public:
         if (isCompressOnlyMode()) return;
         if (compression_inited_) compressor_.pauseForFork();
         collectForkLocks(fork_locks_);
-        fork_locks_.lockAll();
+        g_fork_set_held = fork_locks_.lockAll();
     }
     void unlock() SMASH_NO_TS_ANALYSIS {
         if (isCompressOnlyMode()) return;
+        g_fork_set_held = false;
         fork_locks_.unlockAll();
         if (compression_inited_) compressor_.resumeAfterFork();
+    }
+    // A fault on the thread that holds the fork lock set. libc's fork()
+    // runs code of its own between the atfork handlers, with the set held:
+    // in the child, ahead of every child handler, it resets the lock of
+    // each stdio stream, and a FILE is a small object, on a page that may
+    // be compressed; in the parent it reads its name-service state. The
+    // restore needs a blob store's lock, which this thread took in the
+    // prepare handler: it slept on its own lock for good. The set is let
+    // go for the length of the fault and taken again, so fork() goes on
+    // with every lock held as before; in the parent other threads run in
+    // between, which is what they would have done had the fork come later.
+    __attribute__((noinline, cold)) bool faultInForkWindow(uintptr_t fault_addr) SMASH_NO_TS_ANALYSIS {
+        g_fork_set_held = false;
+        fork_locks_.unlockAll();
+        const bool handled = compressor_.handleFault(fault_addr);
+        collectForkLocks(fork_locks_);
+        g_fork_set_held = fork_locks_.lockAll();
+        return handled;
     }
     // SMASH_NO_THREAD_HOOKS=1: disable all thread lifecycle hooks.
     // Useful for debugging crashes that occur during thread exit.
