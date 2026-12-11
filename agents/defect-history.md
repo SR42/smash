@@ -798,8 +798,10 @@ had pulled whatever upstream was at each fresh configure, release builds
 included) and `patches/alloc8/*.patch` is applied by FetchContent's patch step
 (`cmake/apply_patches.cmake`): any size, `EINVAL` for an alignment that is not
 a power of two (glibc 2.38+), `ENOMEM` for a `pvalloc` within a page of
-`SIZE_MAX`, on Linux and in the macOS wrapper. A build against `-DALLOC8_DIR`
-warns for each patch that tree lacks. The release workflow did exactly that,
+`SIZE_MAX`, on Linux and in the macOS wrapper. (The `pvalloc` half went
+upstream in alloc8 a4b8cca and left the patch when the pin moved to 6687991 on
+2026-12-11; `test_alloc_contract_*` still checks it.) A build against
+`-DALLOC8_DIR` warns for each patch that tree lacks. The release workflow did exactly that,
 with a checkout of alloc8's default branch, and CI checked one out unused;
 both now take the pinned fetch. The calloc overflow `errno` needed no
 patch: smash's own `calloc` now sets it.

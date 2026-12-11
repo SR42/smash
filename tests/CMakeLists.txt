@@ -1168,6 +1168,17 @@ smash_add_preload_test(test_external_patterns_large_only external_patterns_test
   ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1")
 set_tests_properties(test_external_patterns test_external_patterns_large_only PROPERTIES TIMEOUT 300)
 
+# realloc and the usable size across the 16 KiB and 1 MiB thresholds, both
+# modes; on macOS also SQLite's pattern on malloc_default_zone(), whose size
+# callback answered 0 for a block passed through to the system allocator
+# (alloc8 5df1bc1; from upstream #130, the test is upstream's as it is).
+add_executable(realloc_size_test realloc_size_test.cpp)
+set_target_properties(realloc_size_test PROPERTIES CXX_STANDARD 20)
+smash_add_preload_test(test_realloc_size realloc_size_test
+  ENV "SMASH_LARGE_ONLY=0" TIMEOUT 30)
+smash_add_preload_test(test_realloc_size_large_only realloc_size_test
+  ENV "SMASH_LARGE_ONLY=1" TIMEOUT 30)
+
 # The application's own mprotect, madvise(MADV_DONTNEED), mlock and mlock2 on
 # malloc'd memory that smash has compressed: the contents come back before
 # the kernel acts (arena_app_calls_test.cpp; agents/tests.md).

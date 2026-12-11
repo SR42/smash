@@ -107,6 +107,18 @@ jobs:
         working-directory: smash
         run: python3 bench/run_quick_ci.py --build-dir build
 
+      # The same benchmarks in large-only mode (the production configuration)
+      # on macOS, where SQLite allocates through malloc_default_zone() and
+      # sizes its blocks with zone->size(): a block passed through to the
+      # system allocator was sized 0 there and bench_sqlite never left
+      # growOpArray() (from upstream #130; the fix is alloc8 5df1bc1).
+      - name: Run quick benchmarks (large-only, macOS)
+        if: runner.os == 'macOS'
+        working-directory: smash
+        env:
+          SMASH_LARGE_ONLY: "1"
+        run: python3 bench/run_quick_ci.py --build-dir build
+
   # ── Concurrency stress (from upstream #120) ────────────────────────────
   # The long form of test_soak (threads alloc/free/realloc, concurrent
   # faults on a reclaimed cold set, the kill switch flipped underneath) and

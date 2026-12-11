@@ -582,6 +582,33 @@ passed before the port**: stdio buffers come from the system allocator
 shape of the failure upstream found; it has not been shown to fail on this
 branch by a mutation, and `test_stdio_*` is what guards the rule.
 
+## realloc and the usable size across the thresholds (2026-12-11, from upstream #130)
+
+**`test_realloc_size`, `test_realloc_size_large_only`**
+(`tests/realloc_size_test.cpp`, upstream's as it is; preloaded, no compressor
+settings; 0.02 s). One block is taken by `realloc` through 16 B, 4 KiB,
+16 KiB, 16 KiB + 1, 64 KiB, 1 MiB + 1, 4 MiB and back down: at every step the
+kept bytes must be there and `malloc_usable_size` must be at least what was
+asked for. On macOS it first replays SQLite's allocator (`malloc_zone_*` on
+`malloc_default_zone()`, sizes from `default_zone->size()`, `growOpArray`'s
+doubling loop with a bound of 64 rounds).
+
+- What it is for: under `SMASH_LARGE_ONLY=1` on macOS alloc8's zone answered 0
+  for the size of a block it had passed through to the system allocator when
+  asked directly through the default zone, and SQLite's `growOpArray()`, which
+  computes its capacity from that size, never grew: `bench_sqlite` hung. The
+  fix is in alloc8 (5df1bc1), and with it the pin moved to 6687991.
+- **The macOS part has not been run on this branch** (no macOS host; CI runs
+  it on `macos-latest`). Upstream reports it failing on alloc8 4c6c8f4 and
+  passing on the fix.
+- Verified on Linux, where only the portable walk runs: a system block sized
+  0 in `getSize` (the same defect on this path) fails `_large_only` with
+  "usable size after realloc(16) = 0" and four more; a large block reporting
+  one page less fails both with "realloc to 1048577 lost contents" and six
+  more.
+- CI also runs `bench/run_quick_ci.py` in large-only mode on macOS since this
+  step, which is where the hang showed.
+
 ## The application's calls on malloc'd memory (2026-12-11)
 
 **`test_arena_app_calls`, `test_arena_app_calls_large_only`**

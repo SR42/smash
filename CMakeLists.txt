@@ -261,17 +261,20 @@ include(FetchContent)
 # alloc8 is pinned to the commit smash is tested against (its main branch moved
 # under every fresh configure, release builds included), and the fixes in
 # patches/alloc8 are applied on top: aligned_alloc of any size, with EINVAL for
-# an alignment that is not a power of two; pvalloc of a size within a page of
-# SIZE_MAX is ENOMEM (0001); operator new calls the new_handler before it
-# throws (0002); getHeap() re-entered on the constructing thread aborts with a
-# message instead of spinning (0003). Moving the pin means checking that each patch still
-# applies (the patch step fails if one does not) and is still needed.
+# an alignment that is not a power of two (0001); operator new calls the
+# new_handler before it throws (0002); getHeap() re-entered on the
+# constructing thread aborts with a message instead of spinning (0003). Moving
+# the pin means checking that each patch still applies (the patch step fails
+# if one does not) and is still needed.
 #
-# 882ff34 (main, 2026-11): ALLOC8_CALLER_RA_HOOK, which the macOS TSD slot needs
-# (smash_heap.h #errors without it), plus the macOS default-zone takeover and
-# _malloc_fork_* chaining master's fork fixes were tested with. Nothing in the
-# Linux wrapper changed. All three patches still apply and none is upstream.
-set(SMASH_ALLOC8_COMMIT 882ff341a70cc679886c0bc61d5b7f15b9143265)
+# 6687991 (main, 2026-11-17), two changes past 882ff34: the macOS zone sizes a
+# pointer it passed through to the system allocator for a direct caller of the
+# default zone (5df1bc1: SQLite under SMASH_LARGE_ONLY=1 hung on macOS without
+# it, upstream smash #130), and pvalloc of a size within a page of SIZE_MAX is
+# ENOMEM (a4b8cca), which was half of patch 0001 here and is no longer in it.
+# pvalloc(0) is one page now, as glibc's. 0002 and 0003 apply unchanged; none
+# of the three is upstream.
+set(SMASH_ALLOC8_COMMIT 668799160a6efe12957e933a9f78269f6b6e094b)
 set(SMASH_ALLOC8_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/alloc8")
 find_package(Git QUIET)
 
@@ -327,6 +330,24 @@ else()
   # rules out of `cmake --install` and CPack (see "Install" below; from
   # upstream #119). FetchContent_Declare takes EXCLUDE_FROM_ALL only from
   # CMake 3.28. The patch step runs as part of the populate.
+  # A tree an older pin left patched: the update step stashes the patches'
+  # changes, checks the new commit out and cannot put them back over lines
+  # that commit changed ("Failed to unstash changes", when the pin moved from
+  # 882ff34 to 6687991 in a build directory that existed). The tree is ours to
+  # patch and nobody's to edit, so it is restored before the update; the patch
+  # step applies the patches again.
+  set(_a8_src "${FETCHCONTENT_BASE_DIR}/alloc8-src")
+  if(GIT_FOUND AND EXISTS "${_a8_src}/.git")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+                    WORKING_DIRECTORY "${_a8_src}" OUTPUT_VARIABLE _a8_head
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(NOT _a8_head STREQUAL SMASH_ALLOC8_COMMIT)
+      message(STATUS "alloc8: moving ${_a8_head} -> ${SMASH_ALLOC8_COMMIT}; restoring the patched tree first")
+      execute_process(COMMAND "${GIT_EXECUTABLE}" checkout -- .
+                      WORKING_DIRECTORY "${_a8_src}" OUTPUT_QUIET ERROR_QUIET)
+      file(REMOVE "${_a8_src}/.git/smash-patch-digest")
+    endif()
+  endif()
   FetchContent_GetProperties(alloc8)
   if(NOT alloc8_POPULATED)
     FetchContent_Populate(alloc8)

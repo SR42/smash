@@ -42,7 +42,7 @@ codegen bug: [agents/sanitizers.md](agents/sanitizers.md).
 cd build && ctest --output-on-failure
 ```
 
-All 406 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
+All 408 tests must pass or skip; none are registered `DISABLED`. A skip exits 77 and ctest lists it as skipped: unprivileged on x86-64, 34 skip (idle tracker, THP unit, youngtrace). `test_libsmash_loads` is the fixture every test requires: when libsmash is missing or not this build's, nothing else runs. Run the suite **as root** too when touching the compressor: idle-page read tracking only exists with root (and `SMASH_WRITE_TRACK=yt` only with the youngtrace module loaded), and CI (`.github/workflows/ci.yml`, `ubuntu-latest` + `macos-latest`, every push and PR; `ubuntu-24.04-arm` too, report-only until it has been seen green; a `stress` job runs the long soak and fork-under-threads forms on both Linux ISAs) runs unprivileged. After ctest, CI runs `bench/run_quick_ci.py` (`bench_rss` ≥30 %, `bench_sqlite --quick` ≥5 % RSS reduction).
 
 **Before changing a test or its threshold, read its entry in [agents/tests.md](agents/tests.md).** Thresholds encode measurements, several tests are probabilistic (one run is not a verdict), and some harness shapes (sharing a process between phases, `fork()` with smash threads running) reproduce the very symptom under test.
 
@@ -267,7 +267,7 @@ From upstream (#89, #91). On Mach-O every `thread_local` access from a dylib is 
 
 - `g_thread_cache`, `g_fast_tc`, `g_full_mode_cached`, `g_arena_stack_base` and `g_arena_memo` are macros for `threadState()->field` there, so call sites are unchanged.
 - **Lifecycle:** a null slot means not set up; `threadStateSlow()` reuses a state from a free list or carves one from `BootstrapAlloc`, and arms a pthread-key destructor that drains a live thread cache at exit (GCD workers never get `xxthread_cleanup`) and recycles the state. The free list's lock is in the fork lock set (`collectForkLocks`).
-- **Caller hint:** `tsd_slot.h` is force-included into every libsmash TU and defines `ALLOC8_CALLER_RA_HOOK`, so alloc8's wrappers store the return address in `ThreadState::caller_ra`. It needs an alloc8 with `ALLOC8_HAS_CALLER_RA_HOOK` (the pin is 882ff34); the build `#error`s otherwise, since call-site arenas would silently collapse.
+- **Caller hint:** `tsd_slot.h` is force-included into every libsmash TU and defines `ALLOC8_CALLER_RA_HOOK`, so alloc8's wrappers store the return address in `ThreadState::caller_ra`. It needs an alloc8 with `ALLOC8_HAS_CALLER_RA_HOOK` (the pin is 6687991); the build `#error`s otherwise, since call-site arenas would silently collapse.
 - **Conflicts:** if the main thread's slot already holds something that is not a `ThreadState` when smash starts, smash aborts with a message. No runtime fallback: pick another slot with `-DSMASH_TSD_SLOT_INDEX=N` or disable with `-DSMASH_TSD_SLOT=OFF`.
 - **Test:** `test_tsd_thread` (macOS only). Measured upstream (M1 Max): malloc+free 41.4 → 24.7 ns/op, jaq 24.3 → 18.0 s.
 
@@ -333,7 +333,7 @@ One line each; the incident and measurements behind each are in [agents/conventi
 
 ## Dependencies
 
-- **alloc8**: Interposition framework (cloned via FetchContent at a pinned commit, `SMASH_ALLOC8_COMMIT` in CMakeLists.txt, with `patches/alloc8/*.patch` applied on top — 0001 `aligned_alloc`/`pvalloc`, 0002 the `new_handler`, 0003 `getHeap()` re-entry aborts; override with `-DALLOC8_DIR=`, which warns for each patch that tree lacks). Fix alloc8 bugs with a patch there, never by editing `_deps/alloc8-src`; moving the pin means checking each patch still applies and is still needed.
+- **alloc8**: Interposition framework (cloned via FetchContent at a pinned commit, `SMASH_ALLOC8_COMMIT` in CMakeLists.txt, with `patches/alloc8/*.patch` applied on top — 0001 `aligned_alloc`, 0002 the `new_handler`, 0003 `getHeap()` re-entry aborts; override with `-DALLOC8_DIR=`, which warns for each patch that tree lacks). Fix alloc8 bugs with a patch there, never by editing `_deps/alloc8-src`; moving the pin means checking each patch still applies and is still needed.
 - **LZ4 v1.9.4**: Fast compression (fetched via CMake FetchContent)
 - **Zstandard v1.5.6**: Dictionary compression (fetched via CMake FetchContent)
 
