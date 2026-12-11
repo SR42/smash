@@ -236,30 +236,71 @@ for what it does and does not discriminate.
 See [tests.md](tests.md), "Deployment safety", for each test, the mutants it
 was verified against and what is not covered.
 
-## ThreadSanitizer (upstream's CI steps are not taken)
+## ThreadSanitizer
 
-Upstream's `stress` job also builds the direct-linked unit tests with
-`-fsanitize=thread` and gates on 13 of them. Not taken, for two reasons found
-by trying it here (gcc 13, 2026-12-10):
+The direct-linked unit tests can be run under `-fsanitize=thread`; the
+preloaded tests cannot (a ThreadSanitizer libsmash cannot be preloaded: its
+runtime and an interposed `malloc` do not mix). How, here (gcc 13):
 
-- Every ctest of this branch depends on the `test_libsmash_loads` fixture,
-  and a ThreadSanitizer libsmash cannot be preloaded, so `ctest -R` runs
-  nothing. The binaries have to be run directly, and on a kernel with
-  `vm.mmap_rnd_bits=32` under `setarch -R` (or the sysctl upstream sets).
-- Run that way, the set is not clean here. No report and exit 0:
-  `test_size_classes`, `test_bootstrap`, `test_span`, `test_slab`,
-  `test_vm_region`, `test_spill_store`, `test_safety`, `test_dictionary`,
-  `test_profile_dict_persistence`, and `test_stop_no_drain` (report-only
-  upstream). `test_integration`: 2 reports, both between `SmashHeap()`'s
-  writes of its static hooks and a smash thread's first read of them, which
-  the thread's creation orders (upstream lists the same group as a possible
-  artifact of how the thread is created; not verified here either).
-  `test_contention`: 5 reports (7 upstream), not triaged.
-  `test_compression` and `test_prefetch` fail under the sanitizer without a
-  report: their pages are never compressed (not looked into).
-  `test_compression_ratio` was not built.
+```bash
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
+      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread \
+      -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
+cmake --build build-tsan -j
+cd build-tsan && TSAN_OPTIONS=second_deadlock_stack=1:log_path=/tmp/tsan \
+  setarch -R ctest -FA '.*' -R '^(test_size_classes|test_bootstrap|...)$'
+```
 
-Triage of these is open; until then a gating step would be red.
+- **`-FA '.*'`**: every ctest of this branch requires the
+  `test_libsmash_loads` fixture, which fails in this build, and without the
+  option `ctest -R` runs nothing.
+- **Through ctest, not the bare binaries.** Several of these tests need the
+  environment their registration sets (`test_compression`:
+  `SMASH_SOFTDIRTY=0` and a cold-ticks override). Run bare they fail with no
+  report, their pages never compressed: the first triage here (2026-12-10)
+  recorded exactly that as an open question, and it was the harness.
+- `setarch -R`, or `vm.mmap_rnd_bits=28` as upstream's CI sets it: the
+  sanitizer's shadow layout does not fit the default 32 bits on a 6.8 kernel.
+- The set (25 registrations): `test_size_classes`, `test_bootstrap`,
+  `test_span`, `test_slab`, `test_vm_region`, `test_spill_store`,
+  `test_integration`, `test_compression`, `test_compression_ratio`,
+  `test_dictionary`, `test_prefetch`, `test_profile_*` except
+  `test_profile_latency_idle` (preloaded), `test_safety`, `test_contention`,
+  `test_stop_no_drain`, `test_cgroup_monitor`, `test_page_run_map`,
+  `test_spinlock_park`, `test_worker_scaling`.
+
+**Before the fixes of 2026-12-11: 11 reports in 4 tests** (one run; the other
+21 clean). After them: none, in 6 runs of the set. What they were:
+
+| Report (the two sites) | Tests | What it was | Fix |
+|---|---|---|---|
+| `stableCallsiteHash` against `stableCallsiteHashSlow`, 2 | `test_contention` | The shared call-site hash cache wrote hash, then key, as plain stores. Two threads missing on one slot could leave the key of one call site with the hash of the other, and that call site then allocated from the other's arena for good. A real defect: placement, not memory safety | A sequence word per entry (seqlock), from upstream #131 |
+| `armExitWatch` against itself and against `armThreadCacheReclaim`, 3 | `test_contention`, `test_integration` | `s_self_ = this`, a plain static that every starting thread stores. Always the same value in a process with one heap | An atomic, stored only when it differs (this branch's code) |
+| `SmashHeap()` against the smash-thread hook it installs, 2 | `test_contention`, `test_integration` | `smash_thread_self_`, a plain static, written by a constructor while a smash thread of an earlier heap reads it | An atomic (this branch's code) |
+| `CompressorThread()` against `helperEntry`, 4 | `test_compression`, `test_prefetch` | **Helper threads that outlived their compressor.** A tick created helper threads up to the worker count it wanted (`adaptWorkerCount`), also in a compressor that is only ticked by hand (`compressTick()` without `start()`, as these tests do), where no phase is ever handed to one. `stop()` returns at once for a compressor that was never started, so nothing ended them: each stayed parked on a word inside the object after the test function had returned, and the next `CompressorThread` built at that stack address shared its words with them. In a run that calls `start()` the loop never ran (every helper exists from `start()`), unless `start()` had failed to create some, and then it created threads mid-tick, which is what `start()` creates them all to avoid | `adaptWorkerCount` creates nothing; the count is capped at the threads `start()` made |
+
+Also from upstream #131: the pre-tick callback gets its heap as a context
+pointer and `SMASH_DEBUG` is a member (`tick_self_`, `s_debug_enabled_` were
+statics, which a second heap in one process rewrote under the first one's
+coordinator: 4 reports upstream, none seen here), and `test_stop_no_drain` joins the
+coordinator on its failure path before the object is freed.
+
+**Not taken from #131: the dispatch word.** Upstream's helpers read
+`active_workers_` and `current_phase_` to decide whether a wake-up was for
+them, and one that woke late could run a phase outside any dispatch. Here a
+helper parks on its own word (`helper_go_[i]`), `dispatch()` bumps the words
+of the active helpers only, and the phase is written before that release
+store and read after the helper's acquire load of its word. There is no
+shared count for a helper to misread; `test_stop_no_drain`, where upstream
+saw the report 3 times in 3, is clean here before and after.
+
+A sanitizer sees only the interleavings the tests produce. Each row above was
+seen before its fix and not after, with the same build flags. Three fixes
+were also reverted alone, 3 runs of their tests each: the cache's plain
+stores, 21 reports; `s_self_` stored by every thread, 9; a tick that creates
+helper threads, 14; and none again with all fixes in. `smash_thread_self_`
+was not reverted alone.
 
 ## Not covered
 

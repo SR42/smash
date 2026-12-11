@@ -339,8 +339,9 @@ class CompressorThread {
     vm::FaultHandler* fault_handler_ = nullptr;
 
     // Optional pre-tick callback (e.g., for VM region scanning in compress-only mode)
-    using PreTickFn = void(*)();
+    using PreTickFn = void(*)(void*);
     PreTickFn pre_tick_fn_ = nullptr;
+    void* pre_tick_ctx_ = nullptr;
 
     // Optional callback invoked once per successful page compression.
     // Used by SmashHeap to drive the A3 cold-arena feedback loop:
@@ -7367,7 +7368,7 @@ private:
         if (idled_fd_ >= 0) close(idled_fd_);
         idled_fd_ = -1;
         idled_ = false;
-        if (s_debug_enabled_) {
+        if (debug_enabled_) {
             const char m[] = "[smash] smash-idled connection lost; read tracking through it is off\n";
             (void)!::write(2, m, sizeof(m) - 1);
         }
@@ -7412,7 +7413,7 @@ private:
         if (!idledRecv(&r, sizeof(r)) || r.status != 0) {
             close(fd);
             idled_fd_ = -1;
-            if (r.status == -EPERM && s_debug_enabled_) {
+            if (r.status == -EPERM && debug_enabled_) {
                 const char m[] = "[smash] smash-idled refused this process (not its launcher's descendant); no read tracking through it\n";
                 (void)!::write(2, m, sizeof(m) - 1);
             }
@@ -7430,7 +7431,7 @@ private:
         idled_npages_ = np;
         idled_pid_ = getpid();
         idled_ = true;
-        if (s_debug_enabled_) {
+        if (debug_enabled_) {
             const char m[] = "[smash] read tracking through smash-idled\n";
             (void)!::write(2, m, sizeof(m) - 1);
         }
@@ -9311,7 +9312,7 @@ private:
         // Splits the count into slab vs large-alloc buckets so we can see at
         // a glance whether the gating is firing on large allocs (the case
         // for SMASH_LARGE_ONLY workloads).
-        if (s_debug_enabled_) {
+        if (debug_enabled_) {
             size_t n_compress_lg = 0, n_skip_lg = 0, n_explore_lg = 0;
             size_t n_rank_lg = 0;
             for (size_t i = 0; i < total; ++i) {
@@ -9840,7 +9841,7 @@ private:
                 sum += idle_inc_ring_[(tick_counter_ + kIdleScanMaxTicks - j) % kIdleScanMaxTicks];
             idle_scan_elapsed_ = sum;
         }
-        if (pre_tick_fn_) pre_tick_fn_();
+        if (pre_tick_fn_) pre_tick_fn_(pre_tick_ctx_);
         if (fault_handler_) fault_handler_->ensureInstalled();
         // Time-budget recompute is cheap (~144-4600 buckets sorted) and only
         // runs every kBudgetRecomputeEveryTicks ticks. When the budget knob
@@ -9949,7 +9950,7 @@ private:
         // SMASH_DEBUG=1: print a stats line every 5 ticks (~5s at the
         // 1000ms compressor cadence — kCompressIntervalMs). Mirrors the
         // SIGUSR2 stats format so log scrapers can use one parser.
-        if (s_debug_enabled_) {
+        if (debug_enabled_) {
             static int debug_tick_counter = 0;
             if (++debug_tick_counter >= 5) {
                 debug_tick_counter = 0;
@@ -10265,27 +10266,21 @@ private:
         // range boundaries through a heap too small to need them.
         if (test_workers_ > 0) n_needed = test_workers_;
 
-        // Ensure worker state + helper threads exist for the new count
-        // (lazily allocated on first scale-up, never destroyed)
+        // Never more active workers than threads that exist (the coordinator
+        // and the helpers start() created). No helper is created here: a
+        // thread started mid-tick is the thing start() exists to avoid, and
+        // a compressor that is only ever ticked by hand (compressTick()
+        // without start(), the unit tests) runs every phase on the calling
+        // thread and has no use for one. It used to create them all the
+        // same, and since stop() returns at once for a compressor that was
+        // never started, nothing ended them: each stayed parked on a word
+        // inside its CompressorThread after the object was gone, and the
+        // next object built at that address shared its words with them
+        // (ThreadSanitizer: the constructor against helperEntry's load, in
+        // test_compression and test_prefetch).
+        if (n_needed > helpers_created_ + 1) n_needed = helpers_created_ + 1;
         for (int w = 0; w < n_needed; ++w)
             ensureWorkerState(w);
-        while (helpers_created_ < n_needed - 1) {
-            int helper_id = helpers_created_;
-            auto* ha = static_cast<HelperArg*>(
-                BootstrapAlloc::instance().allocate(sizeof(HelperArg), alignof(HelperArg)));
-            ha->self = this;
-            ha->id = helper_id;
-            ha->start_go = helper_go_[helper_id].load(std::memory_order_relaxed);
-            // EAGAIN under thread exhaustion: stop scaling up rather than
-            // counting a helper that does not exist (dispatch would wait
-            // forever for its generation ack; stop() would join garbage).
-            if (startSmashThread(&helper_threads_[helper_id], nullptr, helperEntry, ha) != 0)
-                break;
-            helpers_created_++;
-        }
-        // Never claim more active workers than threads that actually exist
-        // (coordinator + created helpers).
-        if (n_needed > helpers_created_ + 1) n_needed = helpers_created_ + 1;
 
         active_workers_ = n_needed;
     }
@@ -10565,6 +10560,7 @@ public:
         page_map_ = page_map;
         fault_handler_ = fault_handler;
         pre_tick_fn_ = nullptr;
+        pre_tick_ctx_ = nullptr;
         pressureInit(states->numPages());
 
         size_t max_pages = vm->totalPages();
@@ -10731,7 +10727,7 @@ public:
         ROIConfig::instance().init(engine_);
     }
 
-    void setPreTickCallback(PreTickFn fn) { pre_tick_fn_ = fn; }
+    void setPreTickCallback(PreTickFn fn, void* ctx) { pre_tick_fn_ = fn; pre_tick_ctx_ = ctx; }
 
     // A3: feedback hook invoked once per successful page compression
     // with the originating span's arena_id and size_class.
@@ -11183,8 +11179,8 @@ public:
         // SMASH_STATS=1 (atexit-only) — SMASH_DEBUG is for watching
         // activity live without having to chase PIDs and send SIGUSR2.
         const char* dbg_env = std::getenv("SMASH_DEBUG");
-        s_debug_enabled_ = dbg_env && dbg_env[0] == '1';
-        if (s_debug_enabled_) {
+        debug_enabled_ = dbg_env && dbg_env[0] == '1';
+        if (debug_enabled_) {
             char ts[32] = {};
             vm::formatTimestamp(ts, sizeof(ts));
             char buf[200];
@@ -11268,7 +11264,10 @@ public:
 
     static inline CompressorThread* s_stats_instance_ = nullptr;
     static inline CompressorThread* s_stop_instance_ = nullptr;
-    static inline bool s_debug_enabled_ = false;
+    // SMASH_DEBUG=1, read in start(). Per instance (a static until upstream
+    // #131): a second CompressorThread, which the unit tests run, rewrote a
+    // field the first one's coordinator was reading.
+    bool debug_enabled_ = false;
 
     // SMASH_STATS_SIGNAL=1 opts into installing the SIGUSR2 stats-dump handler
     // (and the per-tick reclaim). OFF by default so smash never hijacks
@@ -12873,7 +12872,7 @@ private:
         // allocator's housekeeping, the handler (a page not restored yet
         // still faults), and the blobs the drain released.
         if (!early) {
-            if (pre_tick_fn_) pre_tick_fn_();
+            if (pre_tick_fn_) pre_tick_fn_(pre_tick_ctx_);
             if (fault_handler_) fault_handler_->ensureInstalled();
         }
         trimStores();

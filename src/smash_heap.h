@@ -752,27 +752,41 @@ private:
     // Design: 4096 entries, direct-mapped by (ra >> 12) hash. Each entry
     // stores the full ra_page key + precomputed stable hash. On collision,
     // we just recompute (rare - most programs have <1000 unique call sites).
+    //
+    // Every thread shares the cache, so an entry is a small seqlock (from
+    // upstream #131): `seq` is odd while one writer fills the entry, and a
+    // reader takes (ra, stable_hash) only if seq was even and the same before
+    // and after its loads. The two fields were plain stores, hash then key:
+    // two threads missing on one slot could leave {ra of A, hash of B}, and
+    // from then on call site A allocated from B's arena (no memory is at
+    // risk, the placement is; ThreadSanitizer reports the stores against the
+    // loads in test_contention). Relaxed loads and stores with fences, plain
+    // moves on x86-64. Reached on an arena-memo miss and for large blocks,
+    // never on the memo hit.
     static constexpr size_t kStableBucketCacheSize = 4096;
     static constexpr size_t kStableBucketCacheMask = kStableBucketCacheSize - 1;
     struct alignas(16) StableBucketEntry {
         uintptr_t ra;           // full return address as cache key
         uint32_t stable_hash;   // precomputed ASLR-stable hash
-        uint32_t pad;
+        uint32_t seq;           // even: stable; odd: a writer is filling it
     };
     StableBucketEntry stable_bucket_cache_[kStableBucketCacheSize]{};
 
     // Compute ASLR-resilient hash for a return address.
     // Uses dladdr() to get offset within shared object, caches result.
-    // Hot path: single cache lookup with no atomics (ok for single-writer
-    // per slot assumption - collisions just cause re-lookup).
     [[gnu::always_inline]]
     uint32_t stableCallsiteHash(uintptr_t ra) {
         size_t slot = (ra * 0x9E3779B97F4A7C15ULL) & kStableBucketCacheMask;
 
-        // Fast path: direct cache hit (no atomics, just plain loads)
+        // Fast path: direct cache hit, validated by the entry's seqlock.
         StableBucketEntry& e = stable_bucket_cache_[slot];
-        if (e.ra == ra) [[likely]] {
-            return e.stable_hash;
+        const uint32_t s0 = __atomic_load_n(&e.seq, __ATOMIC_ACQUIRE);
+        const uintptr_t key = __atomic_load_n(&e.ra, __ATOMIC_RELAXED);
+        const uint32_t hash = __atomic_load_n(&e.stable_hash, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (key == ra && !(s0 & 1) &&
+            __atomic_load_n(&e.seq, __ATOMIC_RELAXED) == s0) [[likely]] {
+            return hash;
         }
 
         // Slow path: cache miss, call dladdr and populate
@@ -907,9 +921,19 @@ private:
             hash = static_cast<uint32_t>(ra & 0xFFFFF);
         }
 
-        // Store in cache (direct-mapped, overwrites any existing entry)
-        stable_bucket_cache_[slot].stable_hash = hash;
-        stable_bucket_cache_[slot].ra = ra;  // Write key last
+        // Store in cache (direct-mapped, overwrites any existing entry). One
+        // writer at a time: it claims the entry by making seq odd. If
+        // another thread has it, nothing is cached and the next miss tries
+        // again.
+        StableBucketEntry& e = stable_bucket_cache_[slot];
+        uint32_t s = __atomic_load_n(&e.seq, __ATOMIC_RELAXED);
+        if (!(s & 1) && __atomic_compare_exchange_n(&e.seq, &s, s + 1, false,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&e.stable_hash, hash, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.ra, ra, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.seq, s + 2, __ATOMIC_RELEASE);
+        }
         return hash;
     }
 
@@ -1278,8 +1302,9 @@ public:
         }
     }
 
-    static inline SmashHeap* tick_self_ = nullptr;
-    static inline SmashHeap* smash_thread_self_ = nullptr;   // for the hooks of util/thread_stack.h
+    // For the hooks of util/thread_stack.h. Atomic: a smash thread reads it
+    // while a constructor (a second heap's, in the unit tests) writes it.
+    static inline std::atomic<SmashHeap*> smash_thread_self_{nullptr};
 
     static void compressedEventHook(size_t /*page_idx*/, uint8_t arena_id,
                                     uint8_t sc, void* ctx) {
@@ -1672,12 +1697,12 @@ public:
             // through the application's thread hook (util/thread_stack.h).
             // threadInit() gives them what they still need from it, the exit
             // watch and the alternate signal stack, and no thread cache.
-            smash_thread_self_ = this;
+            smash_thread_self_.store(this, std::memory_order_release);
             g_smash_thread_init.store(+[] {
-                if (SmashHeap* h = smash_thread_self_) h->threadInit();
+                if (SmashHeap* h = smash_thread_self_.load(std::memory_order_acquire)) h->threadInit();
             }, std::memory_order_release);
             g_smash_thread_drop_cache.store(+[] {
-                if (SmashHeap* h = smash_thread_self_) h->threadCleanup();
+                if (SmashHeap* h = smash_thread_self_.load(std::memory_order_acquire)) h->threadCleanup();
             }, std::memory_order_release);
             // A3: register the cold-arena feedback hook (no-op when
             // SMASH_COLD_ARENA_FEEDBACK is off — onPageCompressed early-returns).
@@ -1690,10 +1715,12 @@ public:
             // Once per tick: return idle cached large blocks and long-empty
             // resident slab spans to the OS.
             if (!compress_only) {
-                tick_self_ = this;
-                compressor_.setPreTickCallback(+[] {
-                    SmashHeap* h = tick_self_;
-                    if (!h) return;
+                // The heap comes in the callback's context, not from a
+                // static (from upstream #131): a second SmashHeap, which the
+                // unit tests build, pointed the first one's ticks at itself
+                // while its constructor was still running.
+                compressor_.setPreTickCallback(+[](void* ctx) {
+                    SmashHeap* h = static_cast<SmashHeap*>(ctx);
                     h->large_alloc_.onTick();
                     Slab::advanceTick();
                     // A fork() waiting for this tick waits for one purge
@@ -1701,7 +1728,7 @@ public:
                     const std::atomic<bool>& fork_pause = h->compressor_.forkPauseFlag();
                     const int total = getTotalArenas() * kNumClasses;
                     for (int i = 0; i < total; ++i) h->slabs()[i].purgeResidentEmpty(&fork_pause);
-                });
+                }, this);
             }
 
             if (!compress_only) {
@@ -1837,7 +1864,15 @@ public:
     // but this TLS destructor is the belt: it fires on every thread exit
     // whatever created the thread and however it terminates, so a cache is
     // reclaimed even when nothing interposes pthread_create at all.
-    static inline SmashHeap* s_self_ = nullptr;
+    // Atomic, and stored only when it changes: every thread's start writes
+    // it (armExitWatch, armThreadCacheReclaim), always the same value in a
+    // process with one heap, and as a plain store that was a data race
+    // between any two threads starting together.
+    static inline std::atomic<SmashHeap*> s_self_{nullptr};
+    void publishSelf() {
+        if (s_self_.load(std::memory_order_relaxed) != this)
+            s_self_.store(this, std::memory_order_release);
+    }
     static inline pthread_key_t s_tc_key_{};
     static inline pthread_once_t s_tc_key_once_ = PTHREAD_ONCE_INIT;
 
@@ -1858,13 +1893,14 @@ public:
         // pool: a later free() on this thread (another TLS destructor) would
         // otherwise push into a cache another thread then owns.
         g_fast_tc = nullptr;
-        if (s_self_) tc->drainAll(s_self_->slabs(), &s_self_->page_map_);
+        if (SmashHeap* self = s_self_.load(std::memory_order_acquire))
+            tc->drainAll(self->slabs(), &self->page_map_);
         returnThreadCache(tc);
         slot = nullptr;
     }
 
     void armThreadCacheReclaim(ThreadCache* tc) {
-        s_self_ = this;
+        publishSelf();
         pthread_once(&s_tc_key_once_, &SmashHeap::makeThreadCacheKey);
         pthread_setspecific(s_tc_key_, tc);
     }
@@ -1894,14 +1930,14 @@ public:
     // in compressed pages normally (decompression runs on the faulting
     // thread and needs no compressor thread).
     static void stopAllSmashThreads() {
-        SmashHeap* self = s_self_;
+        SmashHeap* self = s_self_.load(std::memory_order_acquire);
         if (!self) return;
         self->shutdownCompressor();
         self->vm_region_.stopBackgroundThread();
     }
 
     void armExitWatch() {
-        s_self_ = this;
+        publishSelf();
         exit_guard::setShutdownHook(&SmashHeap::stopAllSmashThreads);
         pthread_once(&s_exit_key_once_, &SmashHeap::makeExitWatchKey);
         pthread_setspecific(s_exit_key_, reinterpret_cast<void*>(1));
