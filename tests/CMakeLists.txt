@@ -250,6 +250,27 @@ set_tests_properties(test_start_stop_race PROPERTIES
   ENVIRONMENT "SMASH_NO_ATEXIT=1"
   TIMEOUT 60)
 
+# The shutdown protocol (test and the idea of its switches from upstream
+# #143): the coordinator never waits for a helper that will not answer (one
+# that gets to its work after stop() has cleared running_; one that was never
+# created), two stop() calls at once join each thread once, a compressor
+# that is started again runs, and a start() that cannot create the
+# coordinator leaves no thread behind. SMASH_TEST_HOOKS compiles the switches into
+# this binary only. A hang is the test's own watchdog's FAIL after 30 s.
+add_executable(compressor_shutdown_test compressor_shutdown_test.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(compressor_shutdown_test PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_compile_definitions(compressor_shutdown_test PRIVATE SMASH_TEST_HOOKS=1)
+target_link_libraries(compressor_shutdown_test PRIVATE alloc8::headers lz4_static libzstd_static)
+if(APPLE)
+  target_compile_options(compressor_shutdown_test PRIVATE -ftls-model=initial-exec)
+endif()
+foreach(_mode exit-race no-helpers double-stop restart no-coordinator)
+  string(REPLACE "-" "_" _name ${_mode})
+  add_test(NAME test_compressor_shutdown_${_name} COMMAND compressor_shutdown_test ${_mode})
+  set_tests_properties(test_compressor_shutdown_${_name} PROPERTIES
+    ENVIRONMENT "SMASH_NO_ATEXIT=1" TIMEOUT 90)
+endforeach()
+
 # Fault cycle test - real SIGSEGV handling (needs LZ4 + zstd)
 add_executable(test_fault_cycle test_fault_cycle.cpp ${printf_SOURCE_DIR}/printf.cpp)
 target_include_directories(test_fault_cycle PRIVATE ${SMASH_TEST_INCLUDE_DIRS})

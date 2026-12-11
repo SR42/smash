@@ -2050,6 +2050,26 @@ private:
     std::atomic<uint32_t> helper_go_[kMaxHelpers]{};
     std::atomic<uint32_t> helpers_pending_{0};
     std::atomic<bool> helpers_exit_{false};
+#ifdef SMASH_TEST_HOOKS
+public:
+    // Fault injection for tests/compressor_shutdown_test.cpp (the idea is
+    // upstream #143's). Only in a test binary that defines SMASH_TEST_HOOKS;
+    // libsmash never has them. Members, not statics: a second compressor in
+    // the process has its own.
+    //   test_hold_helpers_         a woken helper gets to its work only once
+    //                              stop() has cleared running_
+    //   test_fail_helper_create_   start() creates no helper ("EAGAIN")
+    //   test_hold_stop_            a stop() waits before it claims running_
+    std::atomic<bool> test_hold_helpers_{false};
+    std::atomic<bool> test_fail_helper_create_{false};
+    std::atomic<bool> test_fail_coord_create_{false};  // nor a coordinator
+    std::atomic<bool> test_hold_stop_{false};
+    std::atomic<uint32_t> test_stop_waiting_{0};   // stop() calls at the hold
+    std::atomic<uint32_t> test_stop_joins_{0};     // stop() calls that went on to join
+    std::atomic<uint64_t> test_dispatch_waits_{0}; // dispatches that woke a helper
+    std::atomic<uint64_t> test_ticks_{0};          // ticks completed
+private:
+#endif
     int current_phase_ = 0;  // 1=access, 2=compress, 3=monitor
 
     // ── Adaptive worker scaling ────────────────────────────────────────
@@ -5822,6 +5842,9 @@ private:
             // Coordinator does worker 0's range
             executePhase(phase, 0);
 
+#ifdef SMASH_TEST_HOOKS
+            test_dispatch_waits_.fetch_add(1, std::memory_order_relaxed);
+#endif
             // Sleep until the last active helper is done (it wakes us).
             for (uint32_t p; (p = helpers_pending_.load(std::memory_order_acquire)) != 0;)
                 park(helpers_pending_, p);
@@ -10531,6 +10554,9 @@ private:
                     pc.tick_ms_max.store(ms, std::memory_order_relaxed);
             }
             self->in_tick_.store(false, std::memory_order_release);
+#ifdef SMASH_TEST_HOOKS
+            self->test_ticks_.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
         return nullptr;
     }
@@ -10579,7 +10605,17 @@ private:
             }
             last = g;
             if (self->helpers_exit_.load(std::memory_order_acquire)) break;
-            // Woken by dispatch(): this helper is active for this phase.
+#ifdef SMASH_TEST_HOOKS
+            while (self->test_hold_helpers_.load(std::memory_order_relaxed) &&
+                   self->running_.load(std::memory_order_relaxed))
+                usleep(1000);
+#endif
+            // Woken by dispatch(): this helper is active for this phase. It
+            // answers whatever running_ says: stop() clears running_ while a
+            // dispatch may be waiting for this answer, and a helper that
+            // left its loop on running_ here left the coordinator waiting
+            // for ever, and with it stop()'s join and the process's exit
+            // (upstream #143 had that; test_compressor_shutdown_exit_race).
             self->executePhase(self->current_phase_, worker_id);
             if (self->helpers_pending_.fetch_sub(1, std::memory_order_acq_rel) == 1)
                 unpark(self->helpers_pending_, 1);
@@ -11285,6 +11321,15 @@ public:
         // Only up to the runtime cap: the pool is sized for a 128-core host.
         const int max_helpers = std::max(0, max_workers_ - 1);
         for (int w = 0; w < max_workers_; ++w) ensureWorkerState(w);
+        // A compressor that is started again: no helper of the run before is
+        // alive (stop() joined them; so does the failure path below), and
+        // the flag that ended them must not end the new ones. It did: they
+        // left at their first look at it, and the first dispatch that woke
+        // one waited for it for ever (test_compressor_shutdown_restart).
+        // The library itself starts a compressor again only in a fork
+        // child, through resetForFork().
+        helpers_exit_.store(false, std::memory_order_release);
+        helpers_pending_.store(0, std::memory_order_relaxed);
         int created = 0;
         int helper_err = 0;
         for (int i = 0; i < max_helpers; ++i) {
@@ -11297,6 +11342,12 @@ public:
             // Record only the helpers that actually exist: helpers_created_
             // drives both the adaptive worker cap and stop()'s joins, and
             // joining a never-created pthread_t{} is undefined behavior.
+#ifdef SMASH_TEST_HOOKS
+            if (test_fail_helper_create_.load(std::memory_order_relaxed)) {
+                helper_err = EAGAIN;
+                break;
+            }
+#endif
             helper_err = createSmashThread(&helper_threads_[i], kSmashThreadStack,
                                            helperEntry, ha);
             if (helper_err != 0) break;
@@ -11326,10 +11377,23 @@ public:
         // exit, stop() early-returns instead of joining a never-created
         // handle, and the library degrades to a plain allocator instead of
         // crashing at shutdown.
-        if (int err = createSmashThread(&coord_thread_, kSmashThreadStack, coordEntry, this);
-            err != 0) {
+        int coord_err = 0;
+#ifdef SMASH_TEST_HOOKS
+        if (test_fail_coord_create_.load(std::memory_order_relaxed)) coord_err = EAGAIN;
+#endif
+        if (coord_err == 0)
+            coord_err = createSmashThread(&coord_thread_, kSmashThreadStack, coordEntry, this);
+        if (int err = coord_err; err != 0) {
             running_.store(false, std::memory_order_release);
+            // Ended and joined here, since no stop() will (running_ is
+            // clear): left parked, a later start() cleared the exit flag
+            // under them and gave the node workers' stacks to new threads.
             releaseHelpers();
+            for (int i = 0; i < helpers_created_; ++i) pthread_join(helper_threads_[i], nullptr);
+            helpers_created_ = 0;
+#if defined(__linux__)
+            stopNodeThreads();
+#endif
             char buf[160];
             int n = smash::safe_snprintf(buf, sizeof(buf),
                 "[smash WARN] pthread_create(coordinator) failed (error %d: %s); "
@@ -14039,8 +14103,22 @@ public:
             // start() rolls running_ back when it cannot create a coordinator.
             if (!running_.load(std::memory_order_acquire)) return;
         }
+#ifdef SMASH_TEST_HOOKS
+        test_stop_waiting_.fetch_add(1, std::memory_order_relaxed);
+        while (test_hold_stop_.load(std::memory_order_relaxed)) usleep(1000);
+#endif
+        // An exchange, not a store after the check above (from upstream
+        // #143): of two callers that both read running_ set, exit() on two
+        // threads, one joins the threads and the other returns. Both
+        // joining is two pthread_joins of one thread.
         trace_msg("setting running=false");
-        running_.store(false, std::memory_order_release);
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+            trace_msg("another stop() has it, returning");
+            return;
+        }
+#ifdef SMASH_TEST_HOOKS
+        test_stop_joins_.fetch_add(1, std::memory_order_relaxed);
+#endif
         // The process-exit guard can call this from the coordinator itself
         // (its fallback path), and a thread cannot join itself: pthread_join
         // would return EDEADLK and leave the handle unjoined. Skip self — the
