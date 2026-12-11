@@ -31,6 +31,41 @@ extern "C" int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
 
 namespace smash {
 
+#if defined(__linux__)
+// smash's own futex calls, made with the system call instruction where
+// there is one for the ISA. libc's syscall() is libsmash's own function
+// since the port of upstream #148: it pins the page under the word of a
+// futex call that sleeps, which first asks whether the word is on a page
+// of smash's. These words never are, and the question cost every park of
+// a Spinlock a probe of the external table: larson 140 -> 134 M ops/s.
+inline long futexRaw(void* word, int op, uint32_t val, const struct timespec* ts) {
+#if defined(__x86_64__)
+    long ret;
+    register long r10 __asm__("r10") = reinterpret_cast<long>(ts);
+    register long r8 __asm__("r8") = 0;
+    register long r9 __asm__("r9") = 0;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(static_cast<long>(SYS_futex)), "D"(word), "S"(static_cast<long>(op)),
+                       "d"(static_cast<long>(val)), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+#elif defined(__aarch64__)
+    register long x8 __asm__("x8") = SYS_futex;
+    register long x0 __asm__("x0") = reinterpret_cast<long>(word);
+    register long x1 __asm__("x1") = op;
+    register long x2 __asm__("x2") = val;
+    register long x3 __asm__("x3") = reinterpret_cast<long>(ts);
+    register long x4 __asm__("x4") = 0;
+    register long x5 __asm__("x5") = 0;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+#else
+    return syscall(SYS_futex, word, op, val, ts, nullptr, 0);
+#endif
+}
+#endif
+
 // Sleeps while `word` holds `expected`.
 #if defined(__APPLE__)
 // <sys/ulock.h> is not in the SDK; these are its values.
@@ -41,7 +76,7 @@ inline constexpr uint32_t kUlfNoErrno = 0x01000000;
 
 inline void park(std::atomic<uint32_t>& word, uint32_t expected) {
 #if defined(__linux__)
-    syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+    futexRaw(&word, FUTEX_WAIT_PRIVATE, expected, nullptr);
 #elif defined(__APPLE__)
     (void)__ulock_wait(kUlCompareAndWait | kUlfNoErrno, &word, expected, 0);
 #else
@@ -60,7 +95,7 @@ inline void parkFor(std::atomic<uint32_t>& word, uint32_t expected, uint64_t tim
     struct timespec ts;
     ts.tv_sec = static_cast<time_t>(timeout_ms / 1000);
     ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000L;
-    syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
+    futexRaw(&word, FUTEX_WAIT_PRIVATE, expected, &ts);
 #elif defined(__APPLE__)
     // Microseconds, 0 = no limit; anything past ~71 minutes waits that long.
     const uint64_t us = timeout_ms * 1000;
@@ -75,7 +110,7 @@ inline void parkFor(std::atomic<uint32_t>& word, uint32_t expected, uint64_t tim
 // Wakes up to `count` threads parked on `word`.
 inline void unpark(std::atomic<uint32_t>& word, int count) {
 #if defined(__linux__)
-    syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
+    futexRaw(&word, FUTEX_WAKE_PRIVATE, static_cast<uint32_t>(count), nullptr);
 #elif defined(__APPLE__)
     // A ulock wakes one waiter or all of them.
     (void)__ulock_wake(kUlCompareAndWait | kUlfNoErrno | (count > 1 ? kUlfWakeAll : 0), &word, 0);

@@ -1972,6 +1972,11 @@ public:
     // compression_started_ is true) and the child runs with no compressor.
     void resetForFork() {
         hold_gen_ = (hold_gen_ + 1) & 0xff;   // the parent's waiters are not here (pinWaitPage)
+#ifdef __linux__
+        scan_pin_n_ = 0;                      // nor what the parent's scan held
+        scan_skip_ = 0;
+        scan_ns_total_ = scans_ = scan_threads_ = 0;
+#endif
         running_.store(false, std::memory_order_release);
         // A start() on another thread at the fork does not exist here.
         starting_.store(0, std::memory_order_release);
@@ -6235,11 +6240,11 @@ private:
     }
 
     static void futexWait(std::atomic<uint32_t>& word, uint32_t expected) {
-        syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+        futexRaw(&word, FUTEX_WAIT_PRIVATE, expected, nullptr);   // (not syscall(): see park.h)
     }
 
     static void futexWake(std::atomic<uint32_t>& word, int count) {
-        syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
+        futexRaw(&word, FUTEX_WAKE_PRIVATE, static_cast<uint32_t>(count), nullptr);
     }
 
     // Create a group for every memory node, once per process. Runs in start()
@@ -10271,6 +10276,9 @@ private:
         if (write_tracker_ == WriteTracker::kYt && yt_whole_ && idleSliceDue(0)) ytScanWhole(committed);
 #endif
         if (cfg_eager_fill_) updateGrowth(vm_->committedPages());
+        // Before anything of this tick can protect a page: the pages under
+        // futex words threads are blocked on, and under held robust mutexes.
+        scanFutexWaiters();
         dispatch(1);  // Phase 1: access tracking
         probeMigration();
 
@@ -11287,6 +11295,13 @@ public:
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
         v = std::getenv("SMASH_SHADOW_CAP_DIV");
         cfg_shadow_cap_div_ = (v && v[0]) ? std::max(0, std::atoi(v)) : 8;
+#ifdef __linux__
+        // The scan of blocked threads (scanFutexWaiters) is pins too.
+        v = std::getenv("SMASH_WAIT_SCAN");
+        cfg_wait_scan_ = !(v && v[0] == '0');
+        v = std::getenv("SMASH_WAIT_PIN");
+        if (v && v[0] == '0') cfg_wait_scan_ = false;
+#endif
         // Opt-in, from upstream #125: see fill_mark_ and guard_budget_.
         v = std::getenv("SMASH_EAGER_FILL");
         cfg_eager_fill_ = v && std::atoi(v) != 0;
@@ -11854,6 +11869,21 @@ public:
             if (n >= static_cast<int>(sizeof(buf))) n = static_cast<int>(sizeof(buf)) - 1;
             if (n > 0) (void)!write(2, buf, (size_t)n);
         }
+#ifdef __linux__
+        // The scan of blocked threads (from upstream #148), once it has run:
+        // scans, their mean time, threads read per scan, pages it holds now.
+        // Under a prefix of its own: tests and tools take the newest
+        // "[smash stats]" line for the one above (upstream prints it with
+        // that prefix).
+        if (self->scans_) {
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                "[smash waitscan] scans=%llu avg_us=%llu threads=%llu pins=%d\n",
+                (unsigned long long)self->scans_,
+                (unsigned long long)(self->scan_ns_total_ / self->scans_ / 1000),
+                (unsigned long long)(self->scan_threads_ / self->scans_), self->scan_pin_n_);
+            if (n > 0) (void)!write(2, buf, (size_t)n);
+        }
+#endif
 
         // SMASH_BUCKET_STATS=1: dump per-(arena, size_class) stats
         static const bool bucket_stats = []{
@@ -15188,6 +15218,196 @@ public:
         const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
         return waitPinnedWord(w) ? (w & hold::kWaitMask) >> 8 : 0;
     }
+
+    // ── The scan of blocked threads (from upstream #148) ────────────────
+    // The wrappers pin for a wait that goes through a pthread or semaphore
+    // function or through libc's syscall(). A futex call made inline never
+    // passes there: glibc's own locks (a stdio stream's), a statically
+    // linked runtime. And a robust mutex is no wait at all: when its
+    // holder dies the kernel writes the word itself, long after the holder
+    // last touched the page, and where it cannot it gives up, and the next
+    // thread to lock the mutex waits for a dead owner instead of getting
+    // EOWNERDEAD.
+    //
+    // So once a tick, before any phase, the coordinator reads what every
+    // thread of the application is blocked in (/proc/self/task/<tid>/
+    // syscall: the call and its arguments, or "running") and each thread's
+    // robust list, and holds a pin on every page under a futex word that a
+    // thread waits on and under every held robust mutex, until a scan no
+    // longer finds it. A page that is compressed already comes back
+    // (pinSettle). Smash's own threads are passed over: they wait on words
+    // in smash's own memory.
+    //
+    // Unlike the wrappers' pins this has a window: a thread that starts
+    // its wait after a tick's scan is not pinned before the next one. The
+    // page it waits on was written just before (a waiter stores to the
+    // word before it sleeps), so it is a tick or more from any floor,
+    // unless the tracker is PROT_READ and the page was armed before.
+    //
+    // A scan costs about 10 us per thread of the application (measured:
+    // 2.4 to list it, 5 to open and close its file in /proc, 0.5 to read
+    // it, 2.4 for its robust list), so 9 ms with 1000 threads. It waits
+    // one tick for each 2 ms it took, which keeps it under 2 ms a second,
+    // but never as long as half the cold floor: a page that a waiter wrote
+    // to before it slept, or a holder when it locked, is a whole floor
+    // from being protected. SMASH_WAIT_SCAN=0 switches it off, and so does
+    // SMASH_WAIT_PIN=0.
+#ifdef __linux__
+    static constexpr int kScanPinMax = 4096;
+    struct ScanWord { size_t idx; uintptr_t addr; };
+    size_t* scan_pins_ = nullptr;       // the pages the last scan holds, ascending
+    ScanWord* scan_new_ = nullptr;      // what this scan found
+    int scan_pin_n_ = 0;
+    bool cfg_wait_scan_ = true;
+    uint32_t scan_skip_ = 0;            // ticks to pass before the next scan
+    uint64_t scan_ns_total_ = 0, scans_ = 0, scan_threads_ = 0;
+
+    void scanAddWord(uintptr_t a, int& n) {
+        if (!a || n >= kScanPinMax || !vm_->contains(a)) return;
+        scan_new_[n++] = {vm_->pageIndex(a), a};
+    }
+    // The process's own memory, read so that a page that is gone is an
+    // error and not a fault (a thread's control block goes with the thread).
+    static bool scanRead(void* dst, uintptr_t src, size_t len) {
+        struct iovec l{dst, len}, r{reinterpret_cast<void*>(src), len};
+        return syscall(SYS_process_vm_readv, getpid(), &l, 1, &r, 1, 0) == static_cast<long>(len);
+    }
+    // The mutexes on a thread's robust list, and the one it is locking or
+    // unlocking. A list entry is inside its mutex: on a page that is
+    // compressed it cannot be read, so the page is brought back first (its
+    // word is in the set already, which is what keeps it).
+    void scanRobust(long tid, int& n) {
+        uintptr_t head = 0;
+        size_t len = 0;
+        if (syscall(SYS_get_robust_list, tid, &head, &len) != 0 || !head) return;
+        struct { uintptr_t next; long off; uintptr_t pending; } h{};
+        if (!scanRead(&h, head, sizeof(h))) return;
+        if (h.pending) scanAddWord(h.pending + static_cast<uintptr_t>(h.off), n);
+        uintptr_t e = h.next;
+        for (int k = 0; k < 1024 && e && e != head; ++k) {
+            scanAddWord(e + static_cast<uintptr_t>(h.off), n);
+            uintptr_t next = 0;
+            if (!scanRead(&next, e, sizeof(next))) {
+                size_t ix = 0;
+                if (!pinWaitPage(e, ix)) return;
+                const bool ok = scanRead(&next, e, sizeof(next));
+                unpinWaitPage(ix);
+                if (!ok) return;
+            }
+            e = next;
+        }
+    }
+    void scanFutexWaiters() {
+        if (!cfg_wait_scan_ || !vm_ || !hold_) return;
+        if (scan_skip_ > 0) { --scan_skip_; return; }
+        if (!scan_pins_) {
+            scan_pins_ = bootstrapArray<size_t>(kScanPinMax);
+            scan_new_ = bootstrapArray<ScanWord>(kScanPinMax);
+            if (!scan_pins_ || !scan_new_) { cfg_wait_scan_ = false; return; }
+        }
+        const uint64_t t0 = pstats::monoNs();
+        const int dfd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/task",
+                                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (dfd < 0) return;   // no /proc: the wrappers' pins are all there is
+        const long self = syscall(SYS_gettid);
+        int n = 0;
+        uint64_t threads = 0;
+        alignas(8) char dents[4096];
+        for (;;) {
+            const long got = syscall(SYS_getdents64, dfd, dents, sizeof(dents));
+            if (got <= 0) break;
+            for (long off = 0; off < got;) {
+                auto* d = reinterpret_cast<struct dirent64*>(dents + off);
+                off += d->d_reclen;
+                if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+                const long tid = std::atol(d->d_name);
+                if (tid <= 0 || tid == self || exit_guard::isSmashTid(static_cast<int>(tid))) continue;
+                ++threads;
+                char path[48], buf[256];
+                smash::safe_snprintf(path, sizeof(path), "%ld/syscall", tid);
+                const int fd = static_cast<int>(syscall(SYS_openat, dfd, path, O_RDONLY | O_CLOEXEC));
+                if (fd >= 0) {
+                    const long r = syscall(SYS_read, fd, buf, sizeof(buf) - 1);
+                    syscall(SYS_close, fd);
+                    if (r > 0) {
+                        buf[r] = 0;
+                        // "<nr> 0x<arg0> ... 0x<arg5> 0x<sp> 0x<pc>", or
+                        // "running", or "-1 ..." outside a system call.
+                        char* q = buf;
+                        const long nr = std::strtol(q, &q, 10);
+                        unsigned long a[6] = {};
+                        for (int k = 0; k < 6; ++k) a[k] = std::strtoul(q, &q, 16);
+                        if (nr == SYS_futex) {
+                            // The calls that sleep: WAIT, LOCK_PI, WAIT_BITSET,
+                            // WAIT_REQUEUE_PI (which also sleeps towards the
+                            // PI lock in its fifth argument), LOCK_PI2.
+                            const unsigned cmd = static_cast<unsigned>(a[1]) & 127;
+                            if (cmd == 0 || cmd == 6 || cmd == 9 || cmd == 11 || cmd == 13) {
+                                scanAddWord(a[0], n);
+                                if (cmd == 11) scanAddWord(a[4], n);
+                            }
+                        } else if (nr == 449 /* futex_waitv */ && a[1] && a[1] <= 128) {
+                            struct { uint64_t val, uaddr; uint32_t flags, rsv; } v[128];
+                            if (scanRead(v, a[0], a[1] * sizeof(v[0])))
+                                for (unsigned long k = 0; k < a[1]; ++k) scanAddWord(v[k].uaddr, n);
+                        }
+                    }
+                }
+                scanRobust(tid, n);
+            }
+        }
+        syscall(SYS_close, dfd);
+        std::sort(scan_new_, scan_new_ + n, [](const ScanWord& x, const ScanWord& y) { return x.idx < y.idx; });
+        n = static_cast<int>(std::unique(scan_new_, scan_new_ + n,
+                                         [](const ScanWord& x, const ScanWord& y) { return x.idx == y.idx; }) -
+                             scan_new_);
+        // What is new is pinned, what is gone is let go; a page found again
+        // keeps the pin it has.
+        int i = 0, j = 0;
+        while (i < n || j < scan_pin_n_) {
+            if (j >= scan_pin_n_ || (i < n && scan_new_[i].idx < scan_pins_[j])) {
+                size_t ix = 0;
+                const bool ok = pinWaitPage(scan_new_[i].addr, ix);
+                // (An external page untracked and tracked again since it
+                // was found has another slot: not the one in the set.)
+                if (ok && ix != scan_new_[i].idx) unpinWaitPage(ix);
+                if (!ok || ix != scan_new_[i].idx) scan_new_[i].addr = 0;   // not held
+                ++i;
+            } else if (i >= n || scan_pins_[j] < scan_new_[i].idx) {
+                unpinWaitPage(scan_pins_[j++]);
+            } else {
+                ++i; ++j;
+            }
+        }
+        int m = 0;
+        for (int k = 0; k < n; ++k)
+            if (scan_new_[k].addr) scan_pins_[m++] = scan_new_[k].idx;
+        scan_pin_n_ = m;
+        const uint64_t dt = pstats::monoNs() - t0;
+        scan_ns_total_ += dt;
+        scan_threads_ += threads;
+        ++scans_;
+        const uint64_t want = dt / (2ull * 1000 * 1000);
+        const uint32_t floor = effectiveColdFloor(ROIConfig::instance().cold_ticks_floor);
+        const uint64_t cap = floor >= 4 ? floor / 2 - 1 : 0;
+        scan_skip_ = static_cast<uint32_t>(want < cap ? want : cap);
+    }
+public:
+    // Test hooks: one scan now; and the scans so far, their time, the
+    // threads they read and the pages the last one holds.
+    void scanFutexWaitersForTest() { scan_skip_ = 0; scanFutexWaiters(); }
+    void waitScanInfo(uint64_t* scans, uint64_t* ns, uint64_t* threads, uint32_t* pins) const {
+        *scans = scans_; *ns = scan_ns_total_; *threads = scan_threads_;
+        *pins = static_cast<uint32_t>(scan_pin_n_);
+    }
+#else
+    void scanFutexWaiters() {}
+public:
+    void scanFutexWaitersForTest() {}
+    void waitScanInfo(uint64_t* scans, uint64_t* ns, uint64_t* threads, uint32_t* pins) const {
+        *scans = 0; *ns = 0; *threads = 0; *pins = 0;
+    }
+#endif
 
     // smash_hint_hot on a page that is compressed, in shadow, or on its way
     // there (the lock is the worker's until it is). As the kill switch's

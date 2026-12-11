@@ -3504,9 +3504,35 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # soft-dirty bit (arm64 kernels without it run this by default).
   smash_add_preload_test(test_futex_wait_protread futex_wait_test
     ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0" TIMEOUT 300)
+  # The scan of blocked threads off: every wait that a function of
+  # libsmash's makes (the pthread and semaphore wrappers, syscall()) must be
+  # held by that function alone. With the scan on it would cover for a
+  # wrapper that pins nothing.
+  smash_add_preload_test(test_futex_wait_noscan futex_wait_test ARGS wrapped
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_WAIT_SCAN=0" TIMEOUT 300)
   # The objects in a mapping of the program's own, tracked.
   smash_add_preload_test(test_futex_wait_external futex_wait_test ARGS all both map
     ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TRACK_EXTERNAL=1" TIMEOUT 300)
+  # Rust's std (Condvar, Mutex, thread::park) waits through libc's
+  # syscall(SYS_futex). Upstream #148's program and driver, where a Rust
+  # compiler is installed: the driver lets the program go cold, stops and
+  # continues it, attaches to and detaches from each of its threads, and
+  # the program counts wakeups with its predicate false (Rust takes a wait
+  # that fails with EFAULT for a spurious wakeup).
+  add_executable(futex_interrupt_driver futex_interrupt_driver.cpp)
+  find_program(SMASH_RUSTC rustc)
+  if(SMASH_RUSTC)
+    set(_rs ${CMAKE_CURRENT_SOURCE_DIR}/rust/condvar_wait.rs)
+    set(_rsbin ${CMAKE_CURRENT_BINARY_DIR}/condvar_wait_rs)
+    add_custom_command(OUTPUT ${_rsbin}
+      COMMAND ${SMASH_RUSTC} -O --edition 2021 -o ${_rsbin} ${_rs}
+      DEPENDS ${_rs} COMMENT "rustc condvar_wait.rs")
+    add_custom_target(rust_condvar_wait ALL DEPENDS ${_rsbin})
+    smash_add_preload_test(test_futex_rust futex_interrupt_driver ARGS 8 ${_rsbin}
+      ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
+    smash_add_preload_test(test_futex_rust_large_only futex_interrupt_driver ARGS 8 ${_rsbin}
+      ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
+  endif()
 endif()
 
 # ── Skips and the preload fixture (issue #12) ────────────────────────────────

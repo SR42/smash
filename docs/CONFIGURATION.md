@@ -33,6 +33,7 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_LARGE_ONLY_THRESHOLD=N` | 16384 | The small/large cutoff in bytes when `SMASH_LARGE_ONLY=1`. |
 | `SMASH_TRACK_EXTERNAL=1` | unset | Also track private anonymous `PROT_READ\|PROT_WRITE` memory the program maps itself (`mmap`, `sbrk`; `mach_vm_allocate`/`vm_allocate` on macOS), so the compressor sees it. This is how smash reaches a bundled allocator (jemalloc, mimalloc, tcmalloc) or CPython's obmalloc arenas. Shared, file-backed, read-only, executable, locked, stack and hugetlb mappings are never tracked; `munmap`, `madvise`, `mprotect`, `mremap` and `mlock` on tracked memory are handled. Up to 4 GiB tracked at a time. Opt-in; see [agents/external-tracking.md](../agents/external-tracking.md). |
 | `SMASH_WAIT_PIN=0` | on | Do not keep the pages under a mutex, condition variable, rwlock, barrier or semaphore accessible while a thread is blocked on it. Leave it on: without it a blocked thread whose wait is interrupted (a signal, a debugger attaching, `SIGSTOP`) on memory that has gone cold aborts the process. |
+| `SMASH_WAIT_SCAN=0` | on | Do not look, once a tick, for threads blocked on a futex outside the pthread functions (an inline system call, libc's internal locks, a robust mutex whose holder may die) to keep those pages accessible. Leave it on; it costs about 10 µs per thread per scan and spaces itself out in a process with many threads. `SMASH_WAIT_PIN=0` switches it off too. |
 
 ## When pages are compressed
 

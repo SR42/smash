@@ -853,6 +853,85 @@ by its test hook on a block with a pinned page in it: `armReadBatch`,
 `flushPhase3Run`, `escalateToDeepMonitoring`, `escalateBatch`, and a pin of
 a page the read check had armed before.
 
+## Futex waits past the pthread functions (2026-12-11, from upstream #148)
+
+The mechanism is in [syscall-compat.md](syscall-compat.md), "Futex waits
+past the pthread functions". Upstream's two C tests (`futex_raw_test`,
+`futex_internal_test`) are not taken: their cases are seven more kinds of
+`futex_wait_test`, which already has the cold wait that touches nothing, the
+kernel's own read and write of each page, both ways of interrupting, the
+fork child and the check that a pin ends with its wait.
+
+**The kinds** (24 now; `futex_wait_test [kind|all|pthread|syscall|wrapped|scan]`):
+
+| kind | the wait | seen by |
+|---|---|---|
+| `raw`, `raw_timed` | `syscall(SYS_futex, FUTEX_WAIT)`, `FUTEX_WAIT_BITSET` with a timeout | `syscall()` |
+| `waitv` | `syscall(SYS_futex_waitv)`; in the block its list is on a page of its own, two after the word's | `syscall()` |
+| `atomic` | `std::atomic<int>::wait` | `syscall()` |
+| `inline` | `FUTEX_WAIT` by a `syscall` / `svc 0` instruction in the test | the scan |
+| `stdio` | `flockfile` on a stream the main thread holds, one of 65 open on `/dev/null` (full mode only: a `FILE` is a small object) | the scan |
+| `robust` | no wait: a thread takes a `PTHREAD_MUTEX_ROBUST` mutex, sleeps elsewhere and exits with it; after the join `pthread_mutex_timedlock` must return `EOWNERDEAD` | the scan |
+
+`syscall` is the first four, `scan` the last three, `wrapped` everything but
+`scan`. `waitv` is left out where the kernel has no `futex_waitv` (5.16),
+`inline` on an ISA the test has no instruction for; a selection with no
+waiter in the mode exits 77.
+
+- **`test_futex_wait`, `_large_only`, `_protread`, `_external`** run `all`:
+  48 waiters in full mode, 24 otherwise.
+- **`test_futex_wait_noscan`** (`wrapped`, `SMASH_WAIT_SCAN=0`, full mode):
+  with the scan on, a wrapper that pins nothing passes, because the scan
+  finds its waiter a tick later. This is the registration that holds the
+  wrappers of the section before, and `syscall()`, to pinning by
+  themselves.
+- **The fork child** now also has a thread of its own that waits, inline, on
+  the word the parent's inline waiter is on: that page must stay resident in
+  the child while the others go, and the wait must survive a signal. The
+  parent's scan holds that page; a child that kept the parent's set would
+  take it for pinned.
+- **`test_futex_rust`, `_large_only`** (upstream's `tests/rust/condvar_wait.rs`
+  under upstream's `futex_interrupt_driver 8`; only where `rustc` is found).
+  A `Condvar` in a 2 MiB buffer, one in a small box and a parked thread; the
+  driver waits 8 s, stops and continues the process, waits 8 s, attaches to
+  and detaches from every thread, then lets the program finish. Rust takes
+  `EFAULT` from a wait for a spurious wakeup, so the program counts wakeups
+  with the predicate false. It does not check that anything went cold: the
+  control is what shows it tests something. 17 s each.
+
+Controls. **The library before the port** (the two fixes below in it):
+every one of the seven kinds fails alone: `raw`,
+`raw_timed`, `waitv` and `inline` return `EFAULT`, `atomic` terminates
+(`std::system_error`), `stdio` aborts in glibc, `robust` gets `ETIMEDOUT`.
+The Rust program: "4 wakeup(s) with the predicate false" in full mode, 2 in
+large-only. **Switches**: with `SMASH_WAIT_SCAN=0` each of `inline`, `stdio`,
+`robust` fails and `wrapped` passes. **Mutants** (`futex_wait_test scan`, and
+`syscall` with `SMASH_WAIT_SCAN=0`, full mode):
+
+| mutant | result |
+|---|---|
+| the tick makes no scan | `scan`: abort (the stream's lock) |
+| the scan never lets a page go | "a page a waiter was on is not reclaimed after its wait" |
+| robust lists are not read | "robust: locking after the holder's exit returned 110" |
+| the futex call a thread is in is not read | abort |
+| a fork child keeps the parent's scan set | "in a fork child the page a thread of the child's waits on was reclaimed" (passed before the child had a waiter of its own) |
+| `syscall()` pins nothing for `futex` | abort |
+| `syscall()` pins nothing for `futex_waitv` | "a wait ended before it was let go" |
+| `futex_waitv`: the words are not pinned | the same |
+| `futex_waitv`: the list is not pinned | the same (passed while the list was on the waiter's stack) |
+
+Not tested: the scan's own reading of `futex_waitv` and of
+`FUTEX_WAIT_REQUEUE_PI`'s second word and the PI calls (no kind makes those
+inline); that smash's own threads are passed over (an efficiency, nothing
+fails without it); the spacing rule (the tests' floor of 1 s gives a scan
+every tick); a process whose `/proc` files cannot be read.
+
+**Two defects of the heap's own came out of these tests**, each fixed in a
+commit of its own before the port, each with its test (listed with the fork
+tests): `test_fork_cold_stdio` (the `stdio` kind's fork child died inside
+`fork()`) and `test_thread_getattr` (the Rust program hung at its first
+`thread::spawn` in full mode).
+
 ## Eager fill and the peak guard (2026-12-10, from upstream #125)
 
 Mechanism and measurements: CLAUDE.md, "The peak", and [docs/PEAK.md](../docs/PEAK.md). One program, `peak_fill_test.cpp`, preloaded, 1 MiB blocks (arena blocks in both modes), a mode per registration. The counters come from `smash_peak_info` (pages raised, compressed after a raise, come back; the guard's turned-away pages), page states from `smash_page_info`. **Every block is allocated from one call site** (`block()`, noinline): what a bucket has learned is asserted, and blocks from two call sites are in two arenas three times out of four. The first version of `back` allocated from two loops, and whether it could fail depended on where the linker put them.

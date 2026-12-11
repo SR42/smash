@@ -94,6 +94,8 @@
     pthread_barrier_wait;
     sem_wait;
     sem_timedwait;
+    # Futex waits made through libc's syscall() (from upstream #148).
+    syscall;
     xxthread_init;
     xxthread_cleanup;
     xxthread_created_flag;

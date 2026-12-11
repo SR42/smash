@@ -2154,6 +2154,12 @@ __asm__(".symver pthread_exit_234,pthread_exit@GLIBC_2.34");
 // four threads fight over 68.6 -> 62 M pairs a second, the same with the
 // pins switched off (SMASH_WAIT_PIN=0): it is the try's exchange on the
 // lock word, not the pin.
+// Sending a lock that is not on a page of smash's straight to glibc, with
+// no try, was measured and is not done: with the full membership test (a
+// probe of the external table for each end) a pair on a static mutex took
+// 8.0 ns and four threads made 41 M pairs a second on it; with the arena's
+// range and the count of tracked pages alone, 5.3 ns on a static mutex but
+// 6.2 on one in the arena, and 54 to 61 M contended pairs against 62 to 65.
 //
 // The three that every lock of a program goes through bind glibc's own
 // second names for them at load time, so they never resolve anything at
@@ -2404,6 +2410,103 @@ __asm__(".symver pthread_barrier_wait_234,pthread_barrier_wait@GLIBC_2.34");
 __asm__(".symver sem_wait_234,sem_wait@GLIBC_2.34");
 __asm__(".symver sem_timedwait_234,sem_timedwait@GLIBC_2.34");
 __asm__(".symver sem_clockwait_234,sem_clockwait@GLIBC_2.34");
+
+// ── syscall(): futex waits past the pthread functions ──────────────────────
+// From upstream #148. Rust's std (Mutex, Condvar, Once, thread parking),
+// std::atomic::wait in libstdc++ and libc++, abseil and folly wait through
+// libc's syscall(SYS_futex, ...) or syscall(SYS_futex_waitv, ...), and no
+// pthread wrapper sees those waits. Measured here before this wrapper, a
+// waiter per kind on a block that went cold: the raw calls return EFAULT,
+// std::atomic::wait throws std::system_error. The wrapper pins the word's
+// page for a futex call that sleeps, as the pthread wrappers do.
+//
+// It makes the system call itself, with libc's contract (six arguments,
+// -1 and errno for a result in [-4095, -1]): there is nothing to look up,
+// and smash's own syscall() calls, which bind here, stay safe wherever
+// they are made from, the fault handler included.
+#if defined(__x86_64__) || defined(__aarch64__)
+namespace {
+inline long rawSyscall6(long n, long a, long b, long c, long d, long e, long f) {
+#if defined(__x86_64__)
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+#else
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc 0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+#endif
+}
+inline long syscallResult(long r) {
+    if (static_cast<unsigned long>(r) > static_cast<unsigned long>(-4096L)) {
+        errno = static_cast<int>(-r);
+        return -1;
+    }
+    return r;
+}
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+// The futex calls that sleep, which are the ones the kernel may start
+// again: FUTEX_WAIT (0), LOCK_PI (6), WAIT_BITSET (9), WAIT_REQUEUE_PI (11,
+// which also sleeps towards the PI lock in its fifth argument), LOCK_PI2 (13).
+inline bool futexSleeps(int cmd) {
+    return cmd == 0 || cmd == 6 || cmd == 9 || cmd == 11 || cmd == 13;
+}
+struct FutexWaitv {   // struct futex_waitv (Linux 5.16)
+    uint64_t val;
+    uint64_t uaddr;
+    uint32_t flags;
+    uint32_t reserved;
+};
+// Out of line: the frame for 128 words' pins is not every call's. The
+// list is pinned with its words (this branch's): a restarted call reads
+// it again as well.
+__attribute__((noinline)) long futexWaitvPinned(long nr, long a, long b, long c, long d, long e, long f) {
+    const auto* v = reinterpret_cast<const FutexWaitv*>(a);
+    const auto nv = static_cast<unsigned long>(b);
+    smash::waitpin::GuardN<258> g;
+    g.add(v, nv * sizeof(FutexWaitv));
+    for (unsigned long k = 0; k < nv; ++k)
+        g.add(reinterpret_cast<const void*>(static_cast<uintptr_t>(v[k].uaddr)), sizeof(uint32_t));
+    return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+}
+}  // namespace
+
+SMASH_VISIBLE long syscall(long nr, ...) noexcept {
+    va_list ap;
+    va_start(ap, nr);
+    const long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long);
+    const long d = va_arg(ap, long), e = va_arg(ap, long), f = va_arg(ap, long);
+    va_end(ap);
+    if (__builtin_expect(nr == SYS_futex, 0)) {
+        const int cmd = static_cast<int>(b) & 127;   // FUTEX_CMD_MASK
+        if (futexSleeps(cmd)) {
+            smash::waitpin::Guard g(reinterpret_cast<const void*>(a), sizeof(uint32_t),
+                                    cmd == 11 ? reinterpret_cast<const void*>(e) : nullptr, sizeof(uint32_t));
+            return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+        }
+    } else if (__builtin_expect(nr == SYS_futex_waitv, 0)) {
+        if (a && b > 0 && b <= 128 && smash::g_smash_vm_region) return futexWaitvPinned(nr, a, b, c, d, e, f);
+    }
+    return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+}
+#endif  // x86_64 || aarch64
 
 // ── getcwd wrapper ──────────────────────────────────────────────────────────
 // getcwd writes the current working directory path into a user-provided buffer.

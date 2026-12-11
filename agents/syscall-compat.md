@@ -766,18 +766,37 @@ a malloc'd block):
 
 The 10 % on the mutex that is fought over is the try (a second exchange on
 the lock word's cache line), not the pin: with `SMASH_WAIT_PIN=0` it is the
-same 62 M. Upstream's wrapper has the same shape. Whether the uncontended
-lock needs a wrapper at all is to be looked at again with upstream #148,
-whose per-tick scan of blocked threads finds a waiter without one.
+same 62 M. Upstream's wrapper has the same shape.
+
+The wrappers stay with upstream #148's scan of blocked threads in place (the
+next section): the scan finds a waiter at the next tick, a wrapper before
+the wait begins. Sending a lock that is not on a page of smash's straight to
+glibc, with no try, was measured for #148 and is not done (9 runs
+interleaved; "static" is a mutex in static storage, the other in a 2 MiB
+block):
+
+| | glibc | try first (as it is) | full membership test, then try | arena range and tracked-page count, then try |
+|---|---|---|---|---|
+| lock + unlock, arena | 4.7 ns | 5.7 | 6.2 | 6.2 |
+| lock + unlock, static | 4.6 ns | 5.7 | 8.0 | 5.3 |
+| 4 threads, arena | 70 M pairs/s | 61.5 | 56.4 | 56.6 |
+| 4 threads, static | 70 M | 64-65 | 40.8 | 60.9 |
+| 2 threads, static | 62 M | 61.8 | 36.4 | 54.1 |
+
+The full test (`VmRegion::contains`) probes the external table for an
+address outside the arena, once for each end of the object. The cheap one
+gains 0.4 ns where the lock is not smash's and loses as much where it is,
+and the hammered mutex is slower either way.
 
 `SMASH_WAIT_PIN=0` switches the pins off (the wrappers stay). Read once, when
 the heap starts.
 
-**Not covered** (upstream #148 is about these): a futex wait that goes
-through none of these functions: a raw `syscall(SYS_futex)` (Rust's `std`,
-C++20 `std::atomic::wait`, abseil, folly), glibc's own internal locks (a
-`FILE`'s), C11 `mtx_lock`/`cnd_wait`, `pthread_join`, `pthread_once`. And a
-robust mutex whose owner dies while the page is inaccessible. In a fork
+**Not covered by the wrappers** (the next section is about these): a futex
+wait that goes through none of these functions: a raw `syscall(SYS_futex)`
+(Rust's `std`, C++20 `std::atomic::wait`, abseil, folly), glibc's own
+internal locks (a `FILE`'s), C11 `mtx_lock`/`cnd_wait`, `pthread_join`,
+`pthread_once`. And a robust mutex whose owner dies while the page is
+inaccessible. In a fork
 child the parent's counts mean nothing (the generation): the child's own
 waiters pin as they go. A wait that is left by `longjmp` out of a signal
 handler keeps its pin (the page is not compressed again; nothing fails); a
@@ -785,6 +804,97 @@ cancelled wait gives it back (the guard's destructor runs in the unwind).
 
 Not run here: under `idle`/`yt` (root), and with `SMASH_THP_UNIT` (a unit
 with a pinned page is refused whole, by the claim).
+
+## Futex waits past the pthread functions (fixed 2026-12-11, from upstream #148)
+
+Measured on this branch before the fix, the same test, one waiter per kind
+on a page that goes cold:
+
+| wait | what happens |
+|---|---|
+| `syscall(SYS_futex, FUTEX_WAIT)`, untimed and timed; `syscall(SYS_futex_waitv)` | the call returns `EFAULT` |
+| `std::atomic<int>::wait` (libstdc++) | terminates: `std::system_error` |
+| a futex call made inline (`syscall` instruction, no libc function) | `EFAULT` |
+| `flockfile` on a stream another thread holds (glibc's own lock, inline) | abort: "The futex facility returned an unexpected error code" |
+| a robust mutex whose holder exits | the next `pthread_mutex_timedlock` returns `ETIMEDOUT`, never `EOWNERDEAD`: the kernel could not write the word when the holder died, and gave up |
+
+Two mechanisms, both on the pin of the section before.
+
+**`syscall()` is libsmash's** (x86-64 and aarch64; `linux_syscall_wrappers.cpp`,
+"syscall(): futex waits past the pthread functions"). It makes the system
+call itself, with libc's contract, and for a futex call that sleeps
+(`FUTEX_WAIT`, `LOCK_PI`, `WAIT_BITSET`, `WAIT_REQUEUE_PI` with both its
+words, `LOCK_PI2`) and for `futex_waitv` holds a guard over the word's page.
+For `futex_waitv` the list is pinned with its words (this branch's: a
+restarted call reads the list again). Exported at the base version, which
+is the one libc gives it (`test_symbol_versions`). smash's own `syscall()`
+calls bind to it, the fault handler's included: it looks nothing up and
+touches no state for any other call number.
+
+smash's own futex calls do not go through it (`futexRaw` in `util/park.h`:
+the system call instruction). Through it, every park of a `Spinlock` or a
+page lock asked whether its word was on a page of smash's, which is a probe
+of the external table for an address outside the arena: the step's gate
+showed larson at 129-134 M ops/s against 140 and the scalability benchmark
+at 787 against 818, both back with the raw call (141.6, 817; 9 runs
+interleaved). The guard's membership test also starts with the arena's
+range and the count of tracked pages now (`VmRegion::mayContain`), so an
+application's futex wait on a word that is not smash's costs two compares.
+
+**A scan of blocked threads, once a tick** (`CompressorThread::scanFutexWaiters`)
+for what no function of libsmash's sees. The coordinator reads
+`/proc/self/task/<tid>/syscall` of every thread of the application (the call
+a blocked thread is in, with its arguments) and each thread's robust list
+(`get_robust_list`, `process_vm_readv`), and keeps a pin on every page under
+a futex word a thread waits on and under every held robust mutex, until a
+scan no longer finds it. A list entry on a compressed page cannot be read:
+the page is brought back first.
+
+Differences from upstream:
+
+- **Before Phase 1**, not after it: this branch's Phase 1 arms the read check
+  (`PROT_NONE`), so a scan after it would pin a page the tick has just
+  protected and then bring it back.
+- smash's own threads are passed over (`exit_guard::isSmashTid`): they wait
+  on words in smash's memory.
+- A pin is taken by address, so a tracked external page that was untracked
+  and tracked again between two scans is not mistaken for its old slot.
+- Spacing: one tick for each 2 ms a scan took (upstream: each 10 ms), never
+  as long as half the cold floor.
+
+**What the scan costs** (dev box, threads blocked in `pthread_cond_wait`):
+about 10 us per thread per scan, in the kernel: 2.4 to list the thread, 5.0
+to open and close its file, 0.5 to read it, 2.4 for the robust list. Process
+CPU over 20 s, scan on / off: 8 threads 72 / 73 ms, 100 threads 105 / 80 ms
+(a scan every tick, 1.1 ms), 1000 threads 220 / 173 ms (a scan every fifth
+tick, 9.8 ms), 4000 threads 669 / 524 ms. With `SMASH_STATS_SIGNAL=1` a
+line `[smash waitscan] scans= avg_us= threads= pins=` follows the stats line
+(its own prefix: tests and tools take the newest `[smash stats]` line for
+the main one, and `test_codec_env` failed on upstream's `[smash stats]
+waitscan`).
+
+**The scan's window.** A thread that starts its wait after a tick's scan is
+not pinned before the next scan. What stands between that and a failure: a
+waiter that stores to the word before it sleeps (a contended lock does), and
+a holder when it takes a robust mutex, put the page a whole cold floor away
+from any protection, and the scan's spacing is under half of that. A waiter
+that only reads the word first (a condition wait on a counter) has until the
+page reaches its floor, which may be the next tick. That is why the wrappers
+stay: what goes through them has no window.
+
+`SMASH_WAIT_SCAN=0` switches the scan off; `SMASH_WAIT_PIN=0` switches off
+both.
+
+**Not covered**: a process whose `/proc/self/task/<tid>/syscall` cannot be
+read (no `/proc` in the container; a process that is not dumpable,
+`prctl(PR_SET_DUMPABLE, 0)` or a set-id program, whose files there belong
+to root): the scan finds nothing, silently, and the wrappers are all there
+is. Not tested here. A 32-bit `int $0x80`
+call on x86-64 (its number is not `SYS_futex`). More than 4096 pages waited
+on at once: the rest are not pinned. `FUTEX_WAIT_REQUEUE_PI`, the PI calls
+and `futex_waitv` are covered by reading the code, not by a test (the
+`waitv` kind goes through `syscall()`; an inline one would be seen by the
+scan alone).
 
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
@@ -807,9 +917,10 @@ neither, and smash has no answer for them yet:
   wrapper for `process_vm_readv` covers the calling process's own buffers
   only). gdb, py-spy and core dumps of a process under smash misreport its
   compressed heap.
-- **`futex` on a heap word** (documented above): no libc symbol to interpose.
-  The waits that go through pthread and semaphore functions are covered
-  since 2026-12-11 (the section before this one); a raw `futex` is not.
+- **`futex` on a heap word** (documented above): covered since 2026-12-11,
+  through the pthread and semaphore wrappers, `syscall()` and the scan of
+  blocked threads (the two sections before this one), with the scan's
+  window.
 
 In `SMASH_LARGE_ONLY=1` every I/O buffer over 1 MiB is a smash page, so the
 first two are the ones a 128-core NUMA deployment is likely to meet. The

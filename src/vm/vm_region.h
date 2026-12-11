@@ -1450,6 +1450,16 @@ public:
         return rs.residentBytes(track_hash_, kTrackHashCap * sizeof(TrackEntry));
     }
 
+    // False only when no byte of [addr, addr+len) can be on a page of
+    // smash's: outside the arena, with no external page tracked. Two
+    // compares and a load; contains() probes the external table for an
+    // address outside the arena.
+    bool mayContain(uintptr_t addr, size_t len) const {
+        const auto b = reinterpret_cast<uintptr_t>(base_);
+        if (addr + len > b && addr < b + contig_pages_ * kPageSize) return true;
+        return external_live_.load(std::memory_order_relaxed) != 0;
+    }
+
     bool contains(uintptr_t addr) const {
         if (tracking_mode_) {
             return lookupIdx(addr) != 0;
