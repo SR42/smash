@@ -750,11 +750,20 @@ inline bool getProfileFileRW() {
     }
     return v == 1;
 }
+// What a fault on a compressed page restores besides that page
+// (SMASH_PREFETCH=fixed|adaptive|off; from upstream #149). fixed: the window
+// below on each side of every fault, inside the page's span. adaptive: only
+// along a sequence of faults that looks like a scan, ahead of it, 2 pages,
+// then 4, up to SMASH_PREFETCH_MAX. The window is SMASH_PREFETCH_WINDOW at
+// run time (0 switches every mode off); this is its default.
 #ifndef SMASH_PREFETCH_WINDOW
 inline constexpr int kPrefetchWindow = 2;         // pages each direction on fault
 #else
 inline constexpr int kPrefetchWindow = SMASH_PREFETCH_WINDOW;
 #endif
+inline constexpr int kPrefetchMaxWindowDefault = 8;   // adaptive: SMASH_PREFETCH_MAX
+inline constexpr int kPrefetchMaxWindowCap = 64;
+inline constexpr int kPrefetchStreams = 16;           // adaptive: streams followed at once
 inline constexpr int kZstdFastLevel = 1;            // fast tier (replaces LZ4)
 inline constexpr int kZstdNormalLevel = 3;
 inline constexpr int kZstdDeepLevel = 9;

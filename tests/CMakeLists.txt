@@ -1159,6 +1159,9 @@ foreach(lo 0 1)
   # budget from 200 to 50 for that: 182-196/s on its macOS CI). 50 only
   # there: on 4 KiB pages this branch's controller needs a floor of 26 ticks
   # and a minute to hold 50, and the test's 40 s rate window comes before.
+  # SMASH_PREFETCH=fixed: the storm reads its chunks in order, which under
+  # the default policy is one stream per chunk and a ninth of the faults,
+  # under the budget; the floor has nothing to rise for.
   if(APPLE)
     set(_slo_budget 50)
   else()
@@ -1168,6 +1171,7 @@ foreach(lo 0 1)
     ARGS controller
     ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=${_slo_budget}"
+        "SMASH_PREFETCH=fixed"
     TIMEOUT 300)
 endforeach()
 
@@ -1183,7 +1187,8 @@ smash_add_preload_test(test_watchdog_decomp_fail storm_test
 smash_add_preload_test(test_slo_floor_cap storm_test
   ARGS controller-cap
   ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
-      "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=1")
+      "SMASH_RECOMPRESS_BACKOFF=0" "SMASH_READ_CHECK=0" "SMASH_MAX_FAULT_RATE=1"
+      "SMASH_PREFETCH=fixed")
 # Idle counts across the switch; off from the start; the protection sweep.
 smash_add_preload_test(test_kill_switch_restart kill_switch_test
   ARGS restart
@@ -2502,6 +2507,12 @@ if(NOT APPLE)
     "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
     $<TARGET_FILE:prefetch_large_test>)
   set_tests_properties(test_prefetch_large PROPERTIES TIMEOUT 180)
+  # The fixed window, which was the only policy until upstream #149.
+  add_test(NAME test_prefetch_large_fixed COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_STATS_SIGNAL=1"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH=fixed"
+    $<TARGET_FILE:prefetch_large_test>)
+  set_tests_properties(test_prefetch_large_fixed PROPERTIES TIMEOUT 180)
 endif()
 
 # Pages inside a large block are counted in the block's own bucket statistics

@@ -14,7 +14,7 @@
 //       shadow-discard                compressed copy invalidated before its
 //                                     RSS was ever reclaimed (pure waste)
 //       prefetch                      decompressed as a neighbor of a fault
-//                                     (prefetchAdjacent)
+//                                     (prefetchAfterFault)
 //       restored                      moved back to ACTIVE by some other
 //                                     compressor path, without a fault
 //       freed                         page released (EMPTY) while still

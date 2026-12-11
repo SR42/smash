@@ -617,12 +617,88 @@ class CompressorThread {
     // application had 481k mappings, 397k of them smash's.
     size_t watch_group_ = 1;
     // Compressed neighbours a fault restores on each side of the faulting
-    // page (prefetchAdjacent). SMASH_PREFETCH_WINDOW=N (0 = off, at most
+    // page (prefetchAfterFault, the fixed policy). SMASH_PREFETCH_WINDOW=N (0 = off, at most
     // kMaxPrefetchWindow); the default is kPrefetchWindow. Each one costs a
     // decompress and two syscalls on the faulting thread: 53 us per random
     // fault at 2 against 15 us at 0, measured.
     long prefetch_window_ = kPrefetchWindow;
     static constexpr long kMaxPrefetchWindow = 64;
+
+    // ── What a fault restores besides its page (from upstream #149) ──────
+    // SMASH_PREFETCH=fixed: the window above on each side of every fault,
+    // within the faulting page's span. off: nothing. adaptive: only along
+    // a sequence of faults that looks like a scan (the stream table
+    // below), ahead of it, 2 pages, then 4, up to SMASH_PREFETCH_MAX; and
+    // the fixed window for a fault outside any stream where the faults of
+    // its bucket are usually followed by one next to them (pf_adj_).
+    // SMASH_PREFETCH_WINDOW=0 switches every mode off. Under coarse
+    // watching the unit restored is the watch group, whatever the mode.
+    enum class PrefetchMode : uint8_t { kOff = 0, kFixed = 1, kAdaptive = 2 };
+    PrefetchMode pf_mode_ = PrefetchMode::kAdaptive;
+    int pf_max_ = kPrefetchMaxWindowDefault;
+    // SMASH_PREFETCH_FAST_RECOMPRESS (default 1): a page that prefetch
+    // restored and that no scan has seen accessed since goes back at the
+    // cold floor, without its bucket's and its own back-offs. Prefetch was
+    // a guess, not a sign that the page is in use.
+    bool pf_fast_recompress_ = true;
+    // SMASH_PREFETCH_SPAN_ONLY=1: a stream stops at its span's end. By
+    // default it goes on through whatever arena pages follow: the faults
+    // are the evidence of a scan, and a scan over small objects otherwise
+    // stops every few pages.
+    bool pf_cross_span_ = true;
+    // SMASH_PREFETCH_STREAM_SEEN (default 1; this branch's): a page that a
+    // stream restored ahead of itself and has since moved past was read:
+    // the scan got to the stream's next fault through it. It counts as a
+    // page that came back, for itself and for its bucket, as if it had
+    // faulted (noteStreamPassed). Without that a prefetched page never
+    // backs off where the tracker sees no reads: a heap scanned every 6 s
+    // at a 2 s floor had 9 of 10 pages compressed again before every scan,
+    // 467 000 compressions in 8 scans against 200 000 with no prefetch.
+    bool pf_stream_seen_ = true;
+    // Per page: restored by prefetch and not seen accessed since. Fresh
+    // until the first Phase 1 scan after the restore, which reports the
+    // restore's own write; armed from then on: an access a later scan
+    // reports clears it (a prefetch that was used), compressPage clears it
+    // (one that was not). Allocated when a mode that prefetches is chosen;
+    // read by Phase 1 only once a mark has been set (pf_marked_).
+    // kPfMarkEager beside either: the page was an eager fill page when it
+    // was restored (eagerPage), which is asked then: the next scan that
+    // sees the page resident makes it an ordinary one.
+    static constexpr uint8_t kPfMarkArmed = 1, kPfMarkFresh = 2, kPfMarkState = 3, kPfMarkEager = 4;
+    Relaxed<uint8_t>* pf_mark_ = nullptr;
+    std::atomic<bool> pf_marked_{false};
+    // The stream table. An entry is the range of pages [lo, hi] its recent
+    // faults covered (at most window + 2 wide), how many faults joined it
+    // (depth) and which way it grows (trend, +-3). A fault within reach of
+    // an entry (window + 2 pages past either end) joins it; any other
+    // replaces the entry used longest ago and prefetches nothing. A range
+    // and not a last page: allocators hand consecutive objects out locally
+    // permuted (page order 1,0,3,2,...), which a strict direction never
+    // confirms. Taken with an exchange and never waited for: a fault that
+    // finds it busy prefetches nothing.
+    struct PfStream {
+        size_t lo = 0, hi = 0;
+        uint32_t stamp = 0;      // 0 = empty
+        int8_t trend = 0;        // > 0 forward, < 0 backward
+        int8_t last_dir = 0;
+        uint8_t depth = 0;
+        uint8_t probe = 0;       // made by a probe fault, not yet credited
+        uint32_t bucket = UINT32_MAX;
+    };
+    PfStream pf_streams_[kPrefetchStreams] = {};
+    uint32_t pf_clock_ = 0;
+    std::atomic<uint32_t> pf_busy_{0};
+    // Speculation by bucket (SMASH_PREFETCH_SPECULATE=0 switches it off):
+    // pf_adj_ is an average (1/16 per sample, 0..255) of "a probe fault was
+    // followed by a fault next to it", taken on probe faults, which
+    // prefetch nothing: every fault outside a stream while the bucket does
+    // not speculate, one in 8 while it does, so that what speculation
+    // restores does not hide the faults that would say it is not needed.
+    bool pf_speculate_ = true;
+    std::atomic<uint8_t>* pf_adj_ = nullptr;
+    std::atomic<uint8_t>* pf_adj_n_ = nullptr;
+    std::atomic<uint32_t> pf_probe_ctr_{1};
+    static constexpr uint8_t kPfMinProbes = 16, kPfAdjOn = 102;   // 40 %
     // SMASH_LARGE_STATS=0: pages inside large blocks keep finding no span
     // (no bucket statistics), as before spanOfPage().
     bool large_stats_ = true;
@@ -901,6 +977,12 @@ class CompressorThread {
         std::atomic<uint64_t> p2_at_floor{0}, p2_escalated{0}, p2_eligible{0},
                               p2_hint_skip{0}, p2_routed{0};
         std::atomic<uint64_t> cp_attempts{0}, cp_stored{0}, cp_gate_fail{0};
+        // Prefetch: faults that restored a neighbour and the pages they
+        // restored; faults that joined a stream; faults given the window
+        // by their bucket; prefetched pages a scan then saw accessed, and
+        // those compressed again with no access seen.
+        std::atomic<uint64_t> pf_faults{0}, pf_pages{0}, pf_stream_hits{0}, pf_speculative{0},
+                              pf_touched{0}, pf_wasted{0};
         // Page bytes of the compressions that were stored, and the blob bytes
         // they produced (0 for a page stored as the all-zero mark): what
         // SMASH_REPORT and the metrics file print as the run's ratio.
@@ -1974,6 +2056,10 @@ public:
         hold_gen_ = (hold_gen_ + 1) & 0xff;   // the parent's waiters are not here (pinWaitPage)
 #ifdef __linux__
         scan_pin_n_ = 0;                      // nor what the parent's scan held
+        // The stream table may have been in a fault handler's hands at the
+        // clone: nothing here will let it go.
+        for (auto& st : pf_streams_) st = PfStream{};
+        pf_busy_.store(0, std::memory_order_relaxed);
         scan_skip_ = 0;
         scan_ns_total_ = scans_ = scan_threads_ = 0;
 #endif
@@ -2830,6 +2916,7 @@ private:
         const size_t wg = idle_track ? 1 : watch_group_;
         const bool mig = mig_on_.load(std::memory_order_relaxed);
         const bool hints = hint_on_.load(std::memory_order_relaxed);
+        const bool pf_marks = pf_mark_ && pf_marked_.load(std::memory_order_relaxed);
         // A hinted page is put one tick short of the floor, so the count
         // reaches it in this scan like any page's that has waited (Phase 2
         // escalates a watched page only when the count equals the floor).
@@ -2957,6 +3044,18 @@ private:
                 // a write from a read.
                 if (obs_stage_) [[unlikely]]
                     obsPhase1(i, accessed && !own_read, written && !idle_track && !hinted);
+                // A page prefetch restored: the first scan after the restore
+                // reports the restore's own write and only arms the mark; an
+                // access a later scan reports is a prefetch that was used.
+                if (pf_marks) {
+                    const uint8_t pfm = pf_mark_[i];
+                    if ((pfm & kPfMarkState) == kPfMarkFresh) {
+                        pf_mark_[i] = static_cast<uint8_t>((pfm & ~kPfMarkState) | kPfMarkArmed);
+                    } else if ((pfm & kPfMarkState) == kPfMarkArmed && accessed && !own_read) {
+                        pf_mark_[i] = 0;
+                        pc_.pf_touched.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 if (accessed) {
                     ++n_accessed;
                     // Refault probation lasts the restore window: an access
@@ -3193,6 +3292,12 @@ private:
     // 0 = go, 1 = a bucket hint says never to try (counted), 2 = skip.
     int phase2Floors(size_t i, CompressWorker& worker, uint32_t floor, bool backoff_enabled,
                      uint32_t& profile_floor, uint32_t& eff_floor) {
+        // A page prefetch restored and no scan has seen accessed since
+        // (SMASH_PREFETCH_FAST_RECOMPRESS): it came back on a guess, so it
+        // waits the plain floor, not its bucket's thrash floor and not a
+        // back-off (from upstream #149). The hints that say never to try
+        // still hold.
+        const bool pf_quick = pf_fast_recompress_ && pf_mark_ && pf_mark_[i] != 0;
         // P3: persisted profile fast-path skip. If a prior run marked
         // this (arena, size_class) bucket as ALWAYS_SKIP (mean ratio
         // < 5%), don't even attempt compression — saves the per-page
@@ -3255,7 +3360,7 @@ private:
         // stable_cold and high-thrash are mutually exclusive by
         // construction (stable_cold requires thrash < 26/255 ≈ 10%).
         profile_floor = floor;
-        if (page_map_) {
+        if (page_map_ && !pf_quick) {
             void* page_addr_pf = vm_->pageAddress(i);
             (void)page_addr_pf;
             Span* sp_pf = spanOfPage(i, &worker.span_cache);
@@ -3297,7 +3402,7 @@ private:
         // from the per-bucket outcomes — fresh pages from a known-thrashy
         // call site inherit the wait without needing their own history.
         eff_floor = profile_floor;
-        if (backoff_enabled) {
+        if (backoff_enabled && !pf_quick) {
             uint8_t rc = recompress_count_[i];
             uint8_t bucket_bias = 0;
             if (page_map_) {
@@ -5374,6 +5479,10 @@ private:
             compressed_[page_idx].set(stored, comp_size, alloc_size, algo);
         }
         pc_.cp_stored.fetch_add(1, std::memory_order_relaxed);
+        if (pf_mark_ && pf_mark_[page_idx]) {   // prefetched, never seen accessed
+            pf_mark_[page_idx] = 0;
+            pc_.pf_wasted.fetch_add(1, std::memory_order_relaxed);
+        }
         pc_.cp_in_bytes.fetch_add(kPageSize, std::memory_order_relaxed);
         pcAdd(pc_.cp_out_bytes, zero_page ? 0 : alloc_size);
         tick_compressed_.fetch_add(1, std::memory_order_relaxed);
@@ -5769,75 +5878,302 @@ private:
         }
     }
 
-    // ── Prefetch adjacent compressed pages ────────────────────────────────
+    // ── Prefetch: what a fault restores besides its page ─────────────────
+    // (The policy is from upstream #149; the restore is this branch's.)
 
-    void prefetchAdjacent(size_t page_idx) {
-        size_t committed = vm_->committedPages();
+    // The window after `depth` faults have joined a stream: 0, 2, 4, 8, ...
+    // up to SMASH_PREFETCH_MAX.
+    int adaptiveWindow(uint8_t depth) const {
+        if (depth == 0) return 0;
+        const int w = depth >= 7 ? 128 : (1 << depth);
+        return w < pf_max_ ? w : pf_max_;
+    }
 
+    // Adaptive mode: the pages to restore behind (*back) and ahead of
+    // (*fwd) a fault on page p, from the stream table. True when the fault
+    // joined a stream. `bucket`, `probe`: the fault's bucket and whether
+    // it is a probe (pf_adj_); a probe that starts a stream is counted as
+    // a miss now and credited when a fault joins the stream. Runs in the
+    // fault handler: no allocation, and the table is taken or left.
+    bool prefetchWindow(size_t p, int* back, int* fwd, size_t bucket, bool probe,
+                        size_t* passed_lo, size_t* passed_hi) {
+        *back = *fwd = 0;
+        *passed_lo = *passed_hi = 0;
+        if (pf_busy_.exchange(1, std::memory_order_acquire) != 0) return false;
+        const uint32_t now = ++pf_clock_ ? pf_clock_ : ++pf_clock_;   // 0 means empty
+        int hit = -1, victim = 0;
+        uint32_t oldest = UINT32_MAX;
+        for (int k = 0; k < kPrefetchStreams; ++k) {
+            const PfStream& st = pf_streams_[k];
+            if (st.stamp == 0) {
+                if (oldest) { victim = k; oldest = 0; }
+                continue;
+            }
+            // Reach: what the stream's last fault can have restored, and
+            // two more (a gap of pages that were not compressed).
+            const size_t reach = static_cast<size_t>(adaptiveWindow(st.depth)) + 2;
+            const size_t lo = st.lo > reach ? st.lo - reach : 0;
+            if (p >= lo && p <= st.hi + reach && !(p == st.lo && p == st.hi)) {
+                hit = k;
+                break;
+            }
+            if (st.stamp < oldest) { victim = k; oldest = st.stamp; }
+        }
+        int fwd_n = 0, back_n = 0;
+        if (hit >= 0) {
+            PfStream& st = pf_streams_[hit];
+            if (st.probe) {   // the probe fault was followed by one next to it
+                st.probe = 0;
+                if (pf_adj_ && st.bucket < kBucketTableLen) {
+                    const int a = pf_adj_[st.bucket].load(std::memory_order_relaxed);
+                    pf_adj_[st.bucket].store(static_cast<uint8_t>(a + 16 > 255 ? 255 : a + 16),
+                                             std::memory_order_relaxed);
+                }
+            }
+            if (st.depth < 30) ++st.depth;
+            const size_t old_lo = st.lo, old_hi = st.hi;
+            if (p > st.hi) { st.hi = p; st.last_dir = 1; if (st.trend < 3) ++st.trend; }
+            else if (p < st.lo) { st.lo = p; st.last_dir = -1; if (st.trend > -3) --st.trend; }
+            st.stamp = now;
+            const int w = adaptiveWindow(st.depth);
+            const int dir = st.trend > 0 ? 1 : st.trend < 0 ? -1 : st.last_dir;
+            // What the stream has moved past: its range behind this fault.
+            if (dir >= 0) { *passed_lo = old_lo; *passed_hi = p; }
+            else { *passed_lo = p + 1; *passed_hi = old_hi + 1; }
+            // The range stays local: at most w + 2 pages behind the front.
+            const size_t width = static_cast<size_t>(w) + 2;
+            if (dir >= 0) { if (st.hi - st.lo > width) st.lo = st.hi - width; }
+            else if (st.hi - st.lo > width) st.hi = st.lo + width;
+            // w pages ahead of the fault, and what is still compressed
+            // behind it inside the range (pages a locally permuted scan
+            // has not reached yet).
+            const size_t behind = dir >= 0 ? p - st.lo : st.hi - p;
+            const int holes = static_cast<int>(behind < static_cast<size_t>(w) ? behind : static_cast<size_t>(w));
+            if (dir >= 0) { fwd_n = w; back_n = holes; }
+            else { back_n = w; fwd_n = holes; }
+        } else {
+            const bool counted = probe && pf_adj_ && bucket < kBucketTableLen;
+            pf_streams_[victim] = PfStream{p, p, now, 0, 0, 0, static_cast<uint8_t>(counted),
+                                           counted ? static_cast<uint32_t>(bucket) : UINT32_MAX};
+            if (counted) {
+                const int a = pf_adj_[bucket].load(std::memory_order_relaxed);
+                pf_adj_[bucket].store(static_cast<uint8_t>(a - a / 16), std::memory_order_relaxed);
+                const uint8_t n = pf_adj_n_[bucket].load(std::memory_order_relaxed);
+                if (n < 255) pf_adj_n_[bucket].store(static_cast<uint8_t>(n + 1), std::memory_order_relaxed);
+            }
+        }
+        pf_busy_.store(0, std::memory_order_release);
+        if (hit >= 0) pc_.pf_stream_hits.fetch_add(1, std::memory_order_relaxed);
+        *fwd = fwd_n;
+        *back = back_n;
+        return hit >= 0;
+    }
+
+public:
+    // The prefetch counters (the report's and the metrics file's line).
+    struct PrefetchCounts { uint64_t faults, pages, stream_hits, speculative, touched, wasted; };
+    PrefetchCounts prefetchCounts() const {
+        auto v = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+        return {v(pc_.pf_faults), v(pc_.pf_pages), v(pc_.pf_stream_hits), v(pc_.pf_speculative),
+                v(pc_.pf_touched), v(pc_.pf_wasted)};
+    }
+private:
+
+    // Pages [lo, hi) lie behind a stream's newest fault. Those of them that
+    // prefetch restored and that still carry its mark were read on the way
+    // here (pf_stream_seen_): each counts as a page that came back.
+    void noteStreamPassed(size_t lo, size_t hi) {
+        uint64_t n = 0;
+        for (size_t q = lo; q < hi; ++q) {
+            const uint8_t m = pf_mark_[q];
+            if (m == 0) continue;
+            pf_mark_[q] = 0;
+            const uint8_t rc = recompress_count_[q];
+            if (rc < 255) recompress_count_[q] = static_cast<uint8_t>(rc + 1);
+            const size_t b = bucketOfPage(q);
+            // (An eager fill page says nothing of its bucket: see the fault.)
+            if (b < kBucketTableLen && !(m & kPfMarkEager)) noteBucketOutcome(b, true);
+            ++n;
+        }
+        if (n) pc_.pf_touched.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    const char* prefetchModeName() const {
+        if (prefetch_window_ <= 0) return "off";
+        switch (pf_mode_) {
+        case PrefetchMode::kOff: return "off";
+        case PrefetchMode::kFixed: return "fixed";
+        case PrefetchMode::kAdaptive: return "adaptive";
+        }
+        return "?";
+    }
+
+    // SMASH_PREFETCH and its companions. In init(), before any fault.
+    void initPrefetchPolicy(size_t max_pages) {
+        pf_mode_ = PrefetchMode::kAdaptive;
+        if (const char* e = std::getenv("SMASH_PREFETCH"); e && *e) {
+            if (std::strcmp(e, "fixed") == 0) pf_mode_ = PrefetchMode::kFixed;
+            else if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) pf_mode_ = PrefetchMode::kOff;
+            else if (std::strcmp(e, "adaptive") == 0) pf_mode_ = PrefetchMode::kAdaptive;
+            else {
+                char b[160];
+                const int n = smash::safe_snprintf(b, sizeof(b),
+                    "[smash WARN] SMASH_PREFETCH=%.40s is not adaptive, fixed or off; using %s\n", e,
+                    prefetchModeName());
+                if (n > 0) (void)!::write(2, b, static_cast<size_t>(n) < sizeof(b) ? static_cast<size_t>(n) : sizeof(b) - 1);
+            }
+        }
+        if (prefetch_window_ <= 0) pf_mode_ = PrefetchMode::kOff;
+        pf_max_ = kPrefetchMaxWindowDefault;
+        if (const char* e = std::getenv("SMASH_PREFETCH_MAX"); e && *e) {
+            const int v = std::atoi(e);
+            pf_max_ = v < 1 ? 1 : v > kPrefetchMaxWindowCap ? kPrefetchMaxWindowCap : v;
+        }
+        pf_fast_recompress_ = true;
+        if (const char* e = std::getenv("SMASH_PREFETCH_FAST_RECOMPRESS"); e && *e) pf_fast_recompress_ = std::atoi(e) != 0;
+        pf_cross_span_ = true;
+        if (const char* e = std::getenv("SMASH_PREFETCH_SPAN_ONLY"); e && *e) pf_cross_span_ = std::atoi(e) == 0;
+        pf_stream_seen_ = true;
+        if (const char* e = std::getenv("SMASH_PREFETCH_STREAM_SEEN"); e && *e) pf_stream_seen_ = std::atoi(e) != 0;
+        pf_speculate_ = true;
+        if (const char* e = std::getenv("SMASH_PREFETCH_SPECULATE"); e && *e) pf_speculate_ = std::atoi(e) != 0;
+        pf_probe_ctr_.store(1, std::memory_order_relaxed);
+        if (pf_mode_ == PrefetchMode::kAdaptive && pf_speculate_ && !pf_adj_) {
+            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+            if (!pf_adj_ || !pf_adj_n_) pf_adj_ = pf_adj_n_ = nullptr;
+        }
+        for (auto& st : pf_streams_) st = PfStream{};
+        pf_clock_ = 0;
+        pf_busy_.store(0, std::memory_order_relaxed);
+        if (pf_mode_ != PrefetchMode::kOff && !pf_mark_) pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+    }
+
+    // After a fault has restored page_idx, whose bucket is `bucket`
+    // (kBucketTableLen: unknown).
+    void prefetchAfterFault(size_t page_idx, size_t bucket) {
+        const size_t committed = vm_->committedPages();
         // Coarse watching restores the faulting page's whole group, so the
-        // group comes back as one instead of one page inside it.
-        const long lo = watch_group_ > 1
-            ? -static_cast<long>(page_idx % watch_group_) : -prefetch_window_;
-        const long hi = watch_group_ > 1
-            ? static_cast<long>(watch_group_ - 1 - page_idx % watch_group_) : prefetch_window_;
-        for (long delta = lo; delta <= hi; ++delta) {
-            if (delta == 0) continue;
+        // group comes back as one instead of one page inside it, even
+        // across two blocks (only live compressed pages are restored). In
+        // every mode: the group is the unit there, not a guess.
+        if (watch_group_ > 1) {
+            const size_t g0 = page_idx - page_idx % watch_group_;
+            for (size_t adj = g0; adj < g0 + watch_group_ && adj < committed; ++adj)
+                if (adj != page_idx) (void)prefetchPage(page_idx, adj, /*any=*/true, /*guess=*/false);
+            return;
+        }
+        if (pf_mode_ == PrefetchMode::kOff || prefetch_window_ <= 0 || !page_map_) return;
+        // A tracked external page has no neighbours by index.
+        const size_t contig = vm_->contigPages();
+        if (page_idx >= contig) return;
+        int back = 0, fwd = 0;
+        bool stream = false;
+        if (pf_mode_ == PrefetchMode::kFixed) {
+            back = fwd = static_cast<int>(prefetch_window_);
+        } else {
+            // Is this a bucket whose faults are usually followed by one
+            // next to them? A probe fault restores nothing and keeps
+            // measuring that.
+            bool speculating = false, probe = false;
+            if (pf_adj_ && bucket < kBucketTableLen) {
+                speculating = pf_adj_n_[bucket].load(std::memory_order_relaxed) >= kPfMinProbes &&
+                              pf_adj_[bucket].load(std::memory_order_relaxed) >= kPfAdjOn;
+                probe = !speculating || (pf_probe_ctr_.fetch_add(1, std::memory_order_relaxed) & 7) == 0;
+            }
+            size_t passed_lo = 0, passed_hi = 0;
+            stream = prefetchWindow(page_idx, &back, &fwd, bucket, probe, &passed_lo, &passed_hi);
+            if (stream && pf_stream_seen_ && pf_mark_ && passed_lo < passed_hi)
+                noteStreamPassed(passed_lo, passed_hi < contig ? passed_hi : contig);
+            if (!stream && speculating && !probe) {
+                back = fwd = static_cast<int>(prefetch_window_);
+                pc_.pf_speculative.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (back == 0 && fwd == 0) return;
+        // The fixed window and speculation stay inside the faulting page's
+        // span (one allocation, related data). A stream follows the scan
+        // through whatever arena pages come next, unless
+        // SMASH_PREFETCH_SPAN_ONLY=1.
+        const bool any = stream && pf_cross_span_;
+        const size_t end = committed < contig ? committed : contig;
+        uint64_t n = 0;
+        // Nearest first, ahead and then behind.
+        for (int k = 1; k <= fwd; ++k) {
+            const size_t adj = page_idx + static_cast<size_t>(k);
+            if (adj >= end) break;
+            const int r = prefetchPage(page_idx, adj, any, true);
+            if (r < 0) break;
+            n += static_cast<uint64_t>(r);
+        }
+        for (int k = 1; k <= back; ++k) {
+            if (static_cast<size_t>(k) > page_idx) break;
+            const int r = prefetchPage(page_idx, page_idx - static_cast<size_t>(k), any, true);
+            if (r < 0) break;
+            n += static_cast<uint64_t>(r);
+        }
+        if (n) {
+            pc_.pf_faults.fetch_add(1, std::memory_order_relaxed);
+            pc_.pf_pages.fetch_add(n, std::memory_order_relaxed);
+        }
+    }
 
-            size_t adj = page_idx + static_cast<size_t>(delta);
-            if (delta < 0 && static_cast<size_t>(-delta) > page_idx) continue;
-            if (adj >= committed) continue;
+    // Restores page adj if it is COMPRESSED and, unless `any`, in the span
+    // of page `from`. 1: restored; 0: not; -1: past the span (the caller
+    // stops in that direction). `guess`: the page is marked as restored by
+    // prefetch (not a watch group's page, which comes back as part of its
+    // unit).
+    int prefetchPage(size_t from, size_t adj, bool any, bool guess) {
+        if (!any && !sameSpan(from, adj)) return -1;
+        // A unit's pages come back together or not at all (restoreUnit).
+        if (unitWhole(adj)) return 0;
+        // Never waited for: the fault handler holds no lock here, but the
+        // page's own fault may be on its way.
+        if (!locks_->tryLock(adj)) return 0;
+        int restored_n = 0;
+        if (states_->get(adj) == PageState::COMPRESSED && compressed_[adj].data) {
+            void* adj_addr = vm_->pageAddress(adj);
+            CompressAlgo algo = compressed_[adj].algorithm();
+            uint8_t sc = lookupSizeClass(adj);
 
-            // Only prefetch pages in the same span — except under coarse
-            // watching, where the group is the unit even across two blocks
-            // (prefetch only ever restores live compressed pages).
-            if (watch_group_ <= 1 && !sameSpan(page_idx, adj)) continue;
-            // A unit's pages come back together or not at all (restoreUnit).
-            if (unitWhole(adj)) continue;
-
-            // Non-blocking lock to avoid deadlock
-            if (!locks_->tryLock(adj)) continue;
-
-            if (states_->get(adj) == PageState::COMPRESSED && compressed_[adj].data) {
-                void* adj_addr = vm_->pageAddress(adj);
-                CompressAlgo algo = compressed_[adj].algorithm();
-                uint8_t sc = lookupSizeClass(adj);
-
-                // Try to acquire a fault slot. If none available, skip this prefetch
-                // (it's just an optimization - the page will be decompressed on demand).
-                int slot = acquireFaultSlot();
-                if (slot < 0) {
-                    locks_->unlock(adj);
-                    continue;
-                }
-
-                noteDecompressed(engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
-                    compressed_[adj].data, fault_slots_[slot].buf,
-                    compressed_[adj].compressedSize(), kPageSize,
-                    algo, sc));
-                // Populate backing before the page becomes readable so a
-                // concurrent app load never sees a readable-but-empty page.
-                const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf);
-                releaseFaultSlot(slot);
-                if (!restored) {   // VMA cap: prefetch is optional, keep it compressed
-                    locks_->unlock(adj);
-                    continue;
-                }
-
-                // Release compressed blob (sharded by page index)
-                releaseBlob(adj);
-                compressed_[adj] = {};
-
-                // Restore to active
-                pstats::onExit(adj, pstats::kPrefetch);
-                // ACTIVE last: see releaseCompressedPages.
-                cold_count_[adj] = refaultColdStart();
-                noteRestored(adj);
-                states_->set(adj, PageState::ACTIVE);
+            // No fault slot free: the page is restored when it is needed.
+            int slot = acquireFaultSlot();
+            if (slot < 0) {
+                locks_->unlock(adj);
+                return 0;
             }
 
-            locks_->unlock(adj);
+            noteDecompressed(engine_->decompressWithDCtx(
+                fault_slots_[slot].dctx,
+                compressed_[adj].data, fault_slots_[slot].buf,
+                compressed_[adj].compressedSize(), kPageSize,
+                algo, sc));
+            // Populate backing before the page becomes readable so a
+            // concurrent app load never sees a readable-but-empty page.
+            const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf);
+            releaseFaultSlot(slot);
+            if (!restored) {   // VMA cap: prefetch is optional, keep it compressed
+                locks_->unlock(adj);
+                return 0;
+            }
+
+            // Release compressed blob (sharded by page index)
+            releaseBlob(adj);
+            compressed_[adj] = {};
+
+            pstats::onExit(adj, pstats::kPrefetch);
+            cold_count_[adj] = refaultColdStart();
+            noteRestored(adj);
+            if (pf_mark_ && guess) {
+                pf_mark_[adj] = static_cast<uint8_t>(kPfMarkFresh | (eagerPage(adj) ? kPfMarkEager : 0));
+                if (!pf_marked_.load(std::memory_order_relaxed)) pf_marked_.store(true, std::memory_order_relaxed);
+            }
+            // ACTIVE last: see releaseCompressedPages.
+            states_->set(adj, PageState::ACTIVE);
+            restored_n = 1;
         }
+        locks_->unlock(adj);
+        return restored_n;
     }
 
     // ── stdio buffer warming ──────────────────────────────────────────────
@@ -10890,6 +11226,7 @@ public:
                                                      ? static_cast<size_t>(len) : sizeof(buf) - 1);
             }
         }
+        initPrefetchPolicy(max_pages);   // (after the window: 0 switches every mode off)
         if (const char* g = std::getenv("SMASH_WATCH_GROUP_PAGES"); g && *g) {
             const long n = std::atol(g);
             size_t p2 = 1;
@@ -13791,6 +14128,9 @@ private:
             // a raise does not outlast the count it raised.
             if (fill_mark_ && __atomic_load_n(&fill_mark_[i], __ATOMIC_RELAXED) > kFillSeen)
                 __atomic_store_n(&fill_mark_[i], uint8_t{kFillSeen}, __ATOMIC_RELAXED);
+            // A prefetch mark is the quick way back to a count that has
+            // just been set to 0, for a restore from before the switch.
+            if (pf_mark_ && pf_mark_[i]) pf_mark_[i] = 0;
 #ifdef __linux__
             if (idle_armed_ && idle_armed_[i]) idle_armed_[i] = 0;
 #endif
@@ -13982,6 +14322,8 @@ public:
         auto z = [](std::atomic<uint64_t>& a) { a.store(0, std::memory_order_relaxed); };
         z(pc_.cp_stored); z(pc_.cp_gate_fail); z(pc_.cp_roi_skip);
         z(pc_.cp_in_bytes); z(pc_.cp_out_bytes);
+        z(pc_.pf_faults); z(pc_.pf_pages); z(pc_.pf_stream_hits); z(pc_.pf_speculative);
+        z(pc_.pf_touched); z(pc_.pf_wasted);
         z(pc_.f_monitor); z(pc_.f_shadow); z(pc_.f_compressed); z(pc_.f_active);
         for (int k = 0; k < PipelineCounters::kFaultKinds; ++k) {
             z(pc_.ft_count[k]); z(pc_.ft_ns[k]); z(pc_.ft_max_ns[k]);
@@ -14199,6 +14541,18 @@ public:
         put("smash_compress_rejected_total %llu\n", (unsigned long long)ld(pc_.cp_gate_fail));
         metric("smash_tracking_faults_total", "counter", "Faults handled without decompression (tracking, first touch).");
         put("smash_tracking_faults_total %llu\n", (unsigned long long)trackingFaults());
+        metric("smash_prefetch_faults_total", "counter", "Decompression faults that also restored at least one neighbour.");
+        put("smash_prefetch_faults_total %llu\n", (unsigned long long)ld(pc_.pf_faults));
+        metric("smash_prefetch_pages_total", "counter", "Pages restored by fault prefetch.");
+        put("smash_prefetch_pages_total %llu\n", (unsigned long long)ld(pc_.pf_pages));
+        metric("smash_prefetch_stream_hits_total", "counter", "Adaptive prefetch: faults that joined a sequential stream.");
+        put("smash_prefetch_stream_hits_total %llu\n", (unsigned long long)ld(pc_.pf_stream_hits));
+        metric("smash_prefetch_speculative_total", "counter", "Adaptive prefetch: faults outside a stream given the fixed window by their bucket.");
+        put("smash_prefetch_speculative_total %llu\n", (unsigned long long)ld(pc_.pf_speculative));
+        metric("smash_prefetch_touched_total", "counter", "Prefetched pages later seen accessed (writes; reads where the tracker sees them).");
+        put("smash_prefetch_touched_total %llu\n", (unsigned long long)ld(pc_.pf_touched));
+        metric("smash_prefetch_wasted_total", "counter", "Prefetched pages compressed again with no access seen.");
+        put("smash_prefetch_wasted_total %llu\n", (unsigned long long)ld(pc_.pf_wasted));
         metric("smash_compressor_cpu_seconds_total", "counter", "CPU time of the compressor threads.");
         put("smash_compressor_cpu_seconds_total %.6f\n", ld(g.compressor_cpu_ns) / 1e9);
 
@@ -14333,6 +14687,12 @@ public:
         }
         put("[smash report]   tracking faults (no decompression): %llu\n",
             (unsigned long long)trackingFaults());
+        put("[smash report]   prefetch (%s, window %ld, max %d): %llu pages on %llu faults; stream hits %llu, "
+            "speculative %llu; seen accessed %llu, compressed again with no access seen %llu\n",
+            prefetchModeName(), prefetch_window_, pf_max_,
+            (unsigned long long)ld(pc_.pf_pages), (unsigned long long)ld(pc_.pf_faults),
+            (unsigned long long)ld(pc_.pf_stream_hits), (unsigned long long)ld(pc_.pf_speculative),
+            (unsigned long long)ld(pc_.pf_touched), (unsigned long long)ld(pc_.pf_wasted));
         put("[smash report]   compressor CPU: %.2f s\n", ld(g.compressor_cpu_ns) / 1e9);
 
         // Why nothing was compressed, most specific cause first.
@@ -14854,8 +15214,8 @@ public:
                         1, std::memory_order_relaxed);
             }
 
-            // Prefetch adjacent compressed pages
-            prefetchAdjacent(page_idx);
+            // What else comes back with it (the policy: prefetchAfterFault).
+            prefetchAfterFault(page_idx, bidx);
 
             return true;
         }

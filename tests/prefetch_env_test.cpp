@@ -1,5 +1,6 @@
-// prefetch_env_test.cpp - SMASH_PREFETCH_WINDOW must set how many compressed
-// neighbours a fault restores on each side of the faulting page.
+// prefetch_env_test.cpp - SMASH_PREFETCH must choose what a fault restores
+// besides its page, SMASH_PREFETCH_WINDOW how many neighbours the fixed
+// policy takes on each side, SMASH_PREFETCH_MAX how far a stream reads ahead.
 //
 // Added because the window was a build option only (-DSMASH_PREFETCH_WINDOW,
 // default 2): a fault restores up to 4 neighbours one page at a time, which
@@ -10,11 +11,19 @@
 // child writes 16 MiB, every page different and compressible, waits until no
 // page of it is resident, reads one byte in the middle, and counts the
 // block's resident pages: the faulting page plus the neighbours prefetched.
+// Then it reads two pages next to each other a quarter into the block and
+// counts how many more pages are resident ("pair"): 2 with no prefetch, 4
+// where the second fault joins a stream and reads 2 ahead, 3 with
+// SMASH_PREFETCH_MAX=1, and the fixed window's 2N+1 (the second page comes
+// back with the first).
 // Checks:
-//   - unset: 5 pages (the default window, 2 each side);
-//   - SMASH_PREFETCH_WINDOW=0: 1 page; =4: 9 pages; =1000: capped at 64
-//     each side, 129 pages;
-//   - SMASH_PREFETCH_WINDOW=abc: a [smash WARN] and the default 5;
+//   - unset (adaptive): 1 page, pair 4; SMASH_PREFETCH_MAX=1: pair 3;
+//   - SMASH_PREFETCH=off, and SMASH_PREFETCH_WINDOW=0 under either policy:
+//     1 page, pair 2;
+//   - SMASH_PREFETCH=fixed: 5 pages (the default window, 2 each side);
+//     with SMASH_PREFETCH_WINDOW=4: 9 pages; =1000: capped at 64 each side,
+//     129 pages; =abc: a [smash WARN] and the default 5;
+//   - SMASH_PREFETCH=sometimes: a [smash WARN] and the default policy;
 //   - every child reads its block back intact.
 #include <cerrno>
 #include <climits>
@@ -57,10 +66,13 @@ int child() {
     const size_t mid = kPages / 2;
     const volatile unsigned char got = b[mid * kPage + 1];
     const size_t after = left == 0 ? resident(b) : 0;
-    size_t bad = got != want(mid, 1);
+    const size_t q = kPages / 4;
+    const volatile unsigned char got2 = b[q * kPage + 1], got3 = b[(q + 1) * kPage + 1];
+    const size_t pair = left == 0 ? resident(b) - after : 0;
+    size_t bad = (got != want(mid, 1)) + (got2 != want(q, 1)) + (got3 != want(q + 1, 1));
     for (size_t p = 0; p < kPages; ++p)
         for (size_t i = 0; i < kPage; ++i) bad += b[p * kPage + i] != want(p, i);
-    std::printf("left=%zu after=%zu bad=%zu\n", left, after, bad);
+    std::printf("left=%zu after=%zu pair=%zu bad=%zu\n", left, after, pair, bad);
     free(b);
     return 0;
 }
@@ -99,24 +111,28 @@ void showTail(const std::string& out) {
     std::printf("    child output (last lines, status above):\n%s\n", out.substr(at).c_str());
 }
 
-struct Result { bool ok = false; size_t left = 0, after = 0, bad = 0; bool warned = false; };
+struct Result { bool ok = false; size_t left = 0, after = 0, pair = 0, bad = 0; std::string warned; };
 
 Result run(const char* self, const char* env) {
     Result r;
     // stderr too: smash reads the variable, and warns, before the child runs.
-    const std::string cmd = std::string("timeout 120 env -u SMASH_PREFETCH_WINDOW ") + env + " '" + self +
+    const std::string cmd = std::string("timeout 120 env -u SMASH_PREFETCH_WINDOW -u SMASH_PREFETCH "
+                                        "-u SMASH_PREFETCH_MAX ") + env + " '" + self +
                             "' child 2>&1";
     int st = 0;
     const std::string out = runChild(cmd, &st);
-    r.warned = out.find("[smash WARN] SMASH_PREFETCH_WINDOW") != std::string::npos;
+    // The variable a warning names, if there was one.
+    if (const size_t w = out.find("[smash WARN] SMASH_PREFETCH"); w != std::string::npos)
+        r.warned = out.substr(w + 13, out.find('=', w) - (w + 13));
     size_t at = out.rfind("\nleft=");
     at = at != std::string::npos ? at + 1 : (out.compare(0, 5, "left=") == 0 ? 0 : std::string::npos);
     if (at != std::string::npos &&
-        std::sscanf(out.c_str() + at, "left=%zu after=%zu bad=%zu", &r.left, &r.after, &r.bad) == 3)
+        std::sscanf(out.c_str() + at, "left=%zu after=%zu pair=%zu bad=%zu", &r.left, &r.after, &r.pair, &r.bad) == 4)
         r.ok = true;
     r.ok = r.ok && st == 0;
-    std::printf("%-28s -> %zu pages resident after one fault (%zu left before it), %zu bad bytes, warned=%d "
-                "(status %d)\n", env, r.after, r.left, r.bad, r.warned ? 1 : 0, st);
+    std::printf("%-48s -> %zu pages resident after one fault (%zu left before it), %zu more after a pair, "
+                "%zu bad bytes, warned=%s (status %d)\n", env, r.after, r.left, r.pair, r.bad,
+                r.warned.empty() ? "no" : r.warned.c_str(), st);
     if (!r.ok) showTail(out);
     return r;
 }
@@ -131,13 +147,18 @@ int main(int argc, char** argv) {
     if (n <= 0) return 1;
     self[n] = '\0';
 
-    struct Case { const char* env; size_t pages; bool warn; };
+    struct Case { const char* env; size_t pages, pair; const char* warn; };
     const Case cases[] = {
-        {"", 5, false},
-        {"SMASH_PREFETCH_WINDOW=0", 1, false},
-        {"SMASH_PREFETCH_WINDOW=4", 9, false},
-        {"SMASH_PREFETCH_WINDOW=1000", 129, false},
-        {"SMASH_PREFETCH_WINDOW=abc", 5, true},
+        {"", 1, 4, ""},
+        {"SMASH_PREFETCH_MAX=1", 1, 3, ""},
+        {"SMASH_PREFETCH=off", 1, 2, ""},
+        {"SMASH_PREFETCH_WINDOW=0", 1, 2, ""},
+        {"SMASH_PREFETCH=sometimes", 1, 4, "SMASH_PREFETCH"},
+        {"SMASH_PREFETCH=fixed", 5, 5, ""},
+        {"SMASH_PREFETCH=fixed SMASH_PREFETCH_WINDOW=0", 1, 2, ""},
+        {"SMASH_PREFETCH=fixed SMASH_PREFETCH_WINDOW=4", 9, 9, ""},
+        {"SMASH_PREFETCH=fixed SMASH_PREFETCH_WINDOW=1000", 129, 129, ""},
+        {"SMASH_PREFETCH=fixed SMASH_PREFETCH_WINDOW=abc", 5, 5, "SMASH_PREFETCH_WINDOW"},
     };
     int failures = 0;
     for (const Case& c : cases) {
@@ -148,7 +169,12 @@ int main(int argc, char** argv) {
         else if (r.bad) why = std::to_string(r.bad) + " bytes read back wrong";
         else if (r.after != c.pages)
             why = std::to_string(r.after) + " pages resident after the fault, want " + std::to_string(c.pages);
-        else if (r.warned != c.warn) why = c.warn ? "no [smash WARN]" : "an unexpected [smash WARN]";
+        else if (r.pair != c.pair)
+            why = std::to_string(r.pair) + " more pages resident after two faults side by side, want " +
+                  std::to_string(c.pair);
+        else if (r.warned != c.warn)
+            why = *c.warn ? "no [smash WARN] for " + std::string(c.warn)
+                          : "an unexpected [smash WARN] for " + r.warned;
         if (!why.empty()) {
             std::printf("FAIL: %s: %s\n", *c.env ? c.env : "unset", why.c_str());
             ++failures;

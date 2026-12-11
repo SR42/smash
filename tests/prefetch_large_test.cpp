@@ -9,6 +9,7 @@
 // SMASH_LARGE_ONLY=1 heap. Reading a compressed 2 MiB block in order took
 // 512 faults, one per page.
 //
+// The checks, under SMASH_PREFETCH=fixed (test_prefetch_large_fixed):
 //   1. one read in the middle of a compressed 2 MiB block restores its
 //      neighbours too (3 to 5 pages resident);
 //   2. reading the whole block in order takes at most half as many faults
@@ -16,6 +17,10 @@
 //   3. two adjacent compressed blocks: a read of A's last page restores
 //      nothing of B (skipped, with a note, if malloc did not place them
 //      next to each other).
+// Under the default policy (adaptive, test_prefetch_large): one read
+// restores its page alone; the block read in order is one stream, at most a
+// fault per four pages (59 for 512, measured: the window grows 2, 4, 8 and
+// stays); 3 as above, the read of a last page being a lone fault.
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -95,19 +100,24 @@ int main() {
         return 1;
     }
     volatile uint64_t sink = 0;
+    const char* mode = std::getenv("SMASH_PREFETCH");
+    const bool fixed = mode && std::strcmp(mode, "fixed") == 0;
 
     // 1. One read in the middle of A.
     sink += *reinterpret_cast<volatile uint64_t*>(a + 200 * 4096 + 64);
     const size_t one = resident(a, kLen);
     dprintf(saved, "1. one read in the middle of a compressed block: %zu pages resident\n", one);
-    if (one < 3 || one > 5) fail("one read restored %zu pages, want 3-5 (the page and its neighbours)", one);
+    if (fixed && (one < 3 || one > 5)) fail("one read restored %zu pages, want 3-5 (the page and its neighbours)", one);
+    if (!fixed && one != 1) fail("one read restored %zu pages, want the page alone (no stream yet)", one);
 
     // 2. Read all of C in order.
     const unsigned long long f0 = compressedFaults(fd);
     for (size_t pg = 0; pg < kPages; ++pg) sink += *reinterpret_cast<volatile uint64_t*>(c + pg * 4096);
     const unsigned long long f1 = compressedFaults(fd);
     dprintf(saved, "2. reading %zu compressed pages in order: %llu faults\n", kPages, f1 - f0);
-    if ((f1 - f0) * 2 > kPages) fail("%llu faults for %zu pages read in order: no prefetch", f1 - f0, kPages);
+    if ((f1 - f0) * (fixed ? 2 : 4) > kPages)
+        fail("%llu faults for %zu pages read in order: %s", f1 - f0, kPages,
+             fixed ? "no prefetch" : "no stream, or one that never widened");
     if (!same(c, kLen, 3)) fail("block C's bytes changed");
 
     // 3. The last page of A, next to B.

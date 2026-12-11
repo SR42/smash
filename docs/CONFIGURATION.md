@@ -32,6 +32,13 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_LARGE_ONLY=1` | unset | Pass allocations of 16 KB or less to the system allocator; only larger ones go through smash. For runtimes with an optimized small-object allocator (Python 3.13+ uses mimalloc). |
 | `SMASH_LARGE_ONLY_THRESHOLD=N` | 16384 | The small/large cutoff in bytes when `SMASH_LARGE_ONLY=1`. |
 | `SMASH_TRACK_EXTERNAL=1` | unset | Also track private anonymous `PROT_READ\|PROT_WRITE` memory the program maps itself (`mmap`, `sbrk`; `mach_vm_allocate`/`vm_allocate` on macOS), so the compressor sees it. This is how smash reaches a bundled allocator (jemalloc, mimalloc, tcmalloc) or CPython's obmalloc arenas. Shared, file-backed, read-only, executable, locked, stack and hugetlb mappings are never tracked; `munmap`, `madvise`, `mprotect`, `mremap` and `mlock` on tracked memory are handled. Up to 4 GiB tracked at a time. Opt-in; see [agents/external-tracking.md](../agents/external-tracking.md). |
+| `SMASH_PREFETCH=adaptive\|fixed\|off` | adaptive | What a fault on a compressed page brings back besides that page. `adaptive`: nothing for a lone access; along a run of faults that looks like a scan, the pages ahead of it (2, then 4, then `SMASH_PREFETCH_MAX`). `fixed`: `SMASH_PREFETCH_WINDOW` pages on each side of every fault. `off`: nothing. |
+| `SMASH_PREFETCH_MAX=N` | 8 | Adaptive: the most pages restored ahead of a scan per fault (at most 64). |
+| `SMASH_PREFETCH_WINDOW=N` | 2 | Fixed: pages on each side of a fault (at most 64). `0` switches prefetch off under every policy. |
+| `SMASH_PREFETCH_SPECULATE=0` | on | Adaptive: do not give lone faults the fixed window in size classes whose faults usually come in adjacent pairs. |
+| `SMASH_PREFETCH_SPAN_ONLY=1` | unset | Adaptive: a scan's read-ahead stops at the end of its block instead of going on into the next. |
+| `SMASH_PREFETCH_FAST_RECOMPRESS=0` | on | A page that was brought back ahead of need and not seen used since waits its bucket's back-off before it is compressed again, like any page, instead of only the cold timeout. |
+| `SMASH_PREFETCH_STREAM_SEEN=0` | on | Adaptive: do not count the pages a scan was read ahead of and has passed as used. Leave it on: without it a heap that is scanned again and again is compressed again before every scan. |
 | `SMASH_WAIT_PIN=0` | on | Do not keep the pages under a mutex, condition variable, rwlock, barrier or semaphore accessible while a thread is blocked on it. Leave it on: without it a blocked thread whose wait is interrupted (a signal, a debugger attaching, `SIGSTOP`) on memory that has gone cold aborts the process. |
 | `SMASH_WAIT_SCAN=0` | on | Do not look, once a tick, for threads blocked on a futex outside the pthread functions (an inline system call, libc's internal locks, a robust mutex whose holder may die) to keep those pages accessible. Leave it on; it costs about 10 µs per thread per scan and spaces itself out in a process with many threads. `SMASH_WAIT_PIN=0` switches it off too. |
 
@@ -196,7 +203,8 @@ From [`include/smash/config.h`](../include/smash/config.h):
 | `kCompressIntervalMs` | 1000 | Compressor tick interval (ms) |
 | `kColdTicksDefault` | 10 | Default cold threshold in ticks |
 | `kMinCompressRatio` | 0.75 | Keep a compressed page only below this ratio |
-| `kPrefetchWindow` | 2 | Neighboring pages restored in each direction on a fault (`SMASH_PREFETCH_WINDOW=N` at run time; 0 = off) |
+| `kPrefetchWindow` | 2 | Neighboring pages the fixed prefetch policy restores in each direction on a fault (`SMASH_PREFETCH_WINDOW=N` at run time; 0 = off) |
+| `kPrefetchMaxWindowDefault` | 8 | Pages the adaptive prefetch policy restores ahead of a scan, at most (`SMASH_PREFETCH_MAX=N`) |
 | `kDictTrainSamples` | 0 | Pages sampled before training a dictionary (0 = off) |
 | `kNumClasses` | 52 | Small-object size classes (16 B–16 KB): steps of 16 B up to 128 B, then 4 per doubling up to 1 KiB and 8 per doubling above. Built with `-DSMASH_FINE_1K_CLASSES=ON`: 60, with 16 per doubling between 1 and 2 KiB |
 | `kMaxArenas` | 128 | Upper bound on call-site arenas |

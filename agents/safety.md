@@ -127,8 +127,11 @@ Decompressions are checked at every restore: the fault, its prefetch,
 `restoreRange`, a unit's restore, and the drain. A fork child's counts start
 at 0 and its watchdog with them.
 
-A fault restores up to five pages (`SMASH_PREFETCH_WINDOW`), so the rate is
-faults, not pages.
+A fault restores more than its page along a scan (eight more ahead of it with
+the default prefetch policy; four more on every fault with
+`SMASH_PREFETCH=fixed`), so the rate
+is faults, not pages. The storm tests run the fixed policy: their storm is a
+read in order, and under the default it is a ninth of the faults.
 
 **The read check changes what a storm looks like here.** With it (the
 default), a page that is read is not compressed, so reads alone do not make

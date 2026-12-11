@@ -1402,6 +1402,94 @@ against 7.1 for its siblings: the fast path's sensitivity to placement again
 ("The lean entries' alignment"), not looked into since that variant is not
 the one taken.
 
+## What a fault restores besides its page (2026-12-11, upstream #149)
+
+Until this step a fault on a compressed page also restored two compressed
+pages on each side, inside the block (`SMASH_PREFETCH_WINDOW`), whatever the
+access looked like. Upstream #149 adds a policy that restores nothing for a
+lone fault and reads ahead of a sequence of faults that looks like a scan
+(`SMASH_PREFETCH=adaptive`; the rules are in [config.md](config.md)), and
+makes it the default. Whether it should be the default here was a question
+for measurement; it is, with one rule added.
+
+All on the 8-CPU development host, soft-dirty tracking, cold timeout 2 s.
+"before" is the library of the step before (fixed window, no mark on a
+prefetched page); the other columns are this step's library under
+`SMASH_PREFETCH=fixed`, the default, and `off`.
+
+**Upstream's benchmark** (`bench_prefetch_scan --cool 10`: 256 MiB is
+filled, goes cold, is read once in allocation order, goes cold again, and 5 %
+of the objects are then read in random order; medians of 3):
+
+| 512 B objects, full mode | before | fixed | adaptive | off |
+|---|---|---|---|---|
+| scan, s | 0.75 | 0.75 | 0.68 | 0.97 |
+| scan, faults | 16 727 | 16 727 | 6 673 | 66 561 |
+| random reads, s | 0.84 | 0.80 | 0.35 | 0.36 |
+| random reads, p99 µs | 186 | 178 | 36 | 44 |
+| RSS after the random reads, MB | 226 | 226 | 118 | 115 |
+
+| 2 MiB blocks, large-only | before | fixed | adaptive | off |
+|---|---|---|---|---|
+| scan, s | 0.62 | 0.62 | 0.58 | 0.76 |
+| scan, faults | 22 400 | 22 400 | 7 793 | 66 048 |
+| RSS after 6 random blocks, MB | 117 | 117 | 36 | 36 |
+
+A scan is a tenth faster and takes 40 % of the faults; random reads take 42 %
+of the time and bring back half the memory, because four of the five pages
+the fixed window restored for each of them were never read.
+
+**A heap that is read again and again** is where upstream's policy loses,
+and where the fixed window already did (a scratch program: 256 MiB of 512 B
+objects, read in allocation order every 6 s, eight times; whole-process CPU):
+
+| eight scans | fixed | adaptive as upstream has it | adaptive | off |
+|---|---|---|---|---|
+| time in the scans, s | 5.47 | 5.60 | 3.36 | 4.17 |
+| faults | 154 000 | 53 000 | 20 000 | 200 000 |
+| pages compressed | 317 000 | 467 000 | 200 000 | 200 000 |
+| CPU, user + system, s | 6.5 + 17.9 | 7.5 + 13.7 | 4.3 + 2.0 | 4.4 + 2.6 |
+
+With no prefetch every page faults, so every page backs off: after the first
+scan the heap stays resident past the next one, and it is compressed in
+every second or third interval only. A page that prefetch restores does not
+fault. Where the tracker sees writes only (soft-dirty, uffd) nothing says
+that it was read, it carries no back-off, and it is compressed again before
+the next scan, every time: under upstream's rule nine pages in ten, for good
+(6 670 faults in each of the eight scans), and each scan pays for 58 000
+decompressions and the compressor for as many compressions. The fixed window
+has the same defect for three pages in four. The system time in those
+columns is the price of a heap whose pages are in different states page by
+page: one `mprotect` per page where a contiguous run takes one.
+
+**The rule added here** (`noteStreamPassed`, `SMASH_PREFETCH_STREAM_SEEN`):
+when a fault joins a stream, the pages the stream restored and has now moved
+past were read, since the scan got to this fault through them. Each counts as
+a page that came back, for itself (`recompress_count_`) and for its bucket,
+as a fault would have counted. The pages restored ahead of a stream's last
+fault are never confirmed and stay guesses (at most `SMASH_PREFETCH_MAX` per
+stream). An eager fill page is excepted for its bucket, as in the fault path,
+and whether a page is one is recorded when it is restored
+(`test_peak_fill_back` found that: asked later, the scan in between has made
+the page ordinary). With the rule the repeated scan costs 20 000 faults, a
+tenth of what it costs with no prefetch at all, and no more compressions.
+
+Random reads repeated the same way (5 % of the objects every 6 s, eight
+times): fixed 4.15 s in the reads, 188 MB resident on average, 364 000
+compressions, 25.5 s of CPU; adaptive 3.01 s, 139 MB, 180 000, 13.4 s, which
+is what no prefetch gives (2.76 s, 138 MB, 178 000, 12.9 s).
+
+**The gate** (previous step against this one): cold restore 8.37 → 7.68 µs
+per page, `bench_sqlite` cold p99 86.9 → 79.6 µs, everything else within
+1-2 %.
+
+What the default does not do that the fixed window did: bring back the pages
+around a lone fault. An object of three pages read once costs two faults
+where it cost one; a bucket where that is the usual case is found by the
+probe (`pf_adj_`) and given the fixed window. The storm tests of the refault
+budget run `SMASH_PREFETCH=fixed`: their storm is a read in order, and a
+ninth of the faults is under their budget.
+
 ## Large-block entries on a line (2026-12-11)
 
 The same thing as the lean entries, one level down. The harness's `mid64k`

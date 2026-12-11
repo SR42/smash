@@ -181,11 +181,12 @@ int main() {
     // one whole chunk, let it go cold until its pages leave RSS, grow the
     // first block, and require the others to stay out of RSS. A copy of the
     // right length touches only the first block — plus what the fault handler
-    // prefetches around it: up to kPrefetchWindow (2) pages either side,
-    // within the span, and a chunk is one span. As root that prefetch shows
-    // up as exactly 2 neighbour pages (claudepc, 2026-09-23), so pages within
-    // two of the block are allowed; the defect brought back a whole neighbour
-    // (60 pages).
+    // prefetches around it, and a chunk is one span: the copy reads the block
+    // in order, which is a stream, and a stream reads up to SMASH_PREFETCH_MAX
+    // (8) pages ahead of its last fault, 3 of them past this block's end as
+    // the faults fall (the fixed window before upstream #149 took exactly 2,
+    // as root, 2026-09-23). So pages within eight of the block
+    // are allowed; the defect brought back a whole neighbour (60 pages).
     if (bins_on) {
         constexpr size_t kSz = 240u << 10;       // a class nothing above uses: 8 per chunk
         constexpr int kN = 8;
@@ -196,7 +197,7 @@ int main() {
             if (!nb[i]) { fail("malloc(240 KiB) returned nullptr"); break; }
             for (size_t o = 0; o < kSz; ++o) nb[i][o] = static_cast<unsigned char>(i * 17 + o / 4096);
         }
-        constexpr size_t kPrefetchWindow = 2;    // include/smash/config.h default
+        constexpr size_t kPrefetchWindow = 8;    // kPrefetchMaxWindowDefault, include/smash/config.h
         // Resident pages of the neighbours, excluding those within the
         // prefetch window of the first block (nb[0] as it was, before realloc).
         const auto* first = nb[0];

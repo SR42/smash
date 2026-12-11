@@ -245,6 +245,10 @@ smash_add_standalone_bench(bench_zipf_reaccess bench_zipf_reaccess.cpp)
 # ML model serving scenario (multiple models, sparse activation)
 smash_add_standalone_bench(bench_model_serving bench_model_serving.cpp)
 
+# Fault-prefetch workload (sequential scan vs random access); run under the
+# preloaded libsmash.
+smash_add_standalone_bench(bench_prefetch_scan bench_prefetch_scan.cpp)
+
 # Concurrent builds scenario (multiple jobs with cold IR heaps)
 smash_add_standalone_bench(bench_concurrent_builds bench_concurrent_builds.cpp)
 
