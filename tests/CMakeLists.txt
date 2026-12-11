@@ -702,6 +702,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_page_idle PROPERTIES TIMEOUT 30)
 endif()
 
+# Which pages hold a frame of the process's own (vm::ResidentScan, from
+# upstream #134; the RSS breakdown counts with it): a written page does, a
+# page that was only read (the shared zero page) does not.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  smash_add_test(test_resident_scan test_resident_scan.cpp)
+  set_tests_properties(test_resident_scan PROPERTIES TIMEOUT 30)
+endif()
+
 # Observe mode's READ tracking through the idle-page bitmap (from upstream
 # #133; root, or `sudo -n`; CONFIG_IDLE_PAGE_TRACKING; exit 77 otherwise): a
 # region that is read all the time must not be projected, and reads of a

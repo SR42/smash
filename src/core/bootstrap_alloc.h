@@ -31,6 +31,22 @@ class BootstrapAlloc {
 
     Region regions_[kBootstrapMaxRegions];
     std::atomic<size_t> num_regions_{0};
+
+    // The direct maps of allocateZeroed() (64 KiB and up: the per-page
+    // arrays), recorded so that resident() can count them (from upstream
+    // #134). Never unmapped. Past kMaxDirect they are not recorded, and the
+    // RSS breakdown reports them under "other".
+    static constexpr size_t kMaxDirect = 256;
+    struct Direct { std::atomic<char*> base{nullptr}; size_t len = 0; };
+    Direct direct_[kMaxDirect];
+    std::atomic<size_t> num_direct_{0};
+
+    void noteDirect(void* p, size_t len) {
+        const size_t i = num_direct_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= kMaxDirect) return;
+        direct_[i].len = len;
+        direct_[i].base.store(static_cast<char*>(p), std::memory_order_release);
+    }
     Spinlock expand_lock_;
 
     // Address bounds covering all regions added so far.  Lets owns()
@@ -208,11 +224,14 @@ public:
             void* p = reinterpret_cast<void*>(
                 syscall(SYS_mmap, nullptr, rounded, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANON, -1, 0));
-            return (p == MAP_FAILED) ? nullptr : p;
+            if (p == MAP_FAILED) return nullptr;
 #else
             // macOS: use vm::mapPages which doesn't go through our interposer
-            return vm::mapPages(rounded);
+            void* p = vm::mapPages(rounded);
+            if (!p) return nullptr;
 #endif
+            noteDirect(p, rounded);
+            return p;
         }
         // Small allocation: bump-allocate and memset
         void* p = allocate(size, align);
@@ -231,6 +250,22 @@ public:
             c += regions_[i].capacity;
         }
         *used = u; *capacity = c; *regions = n;
+    }
+
+    // Resident bytes of the bootstrap memory: the handed-out part of every
+    // bump region and the recorded direct maps. Diagnostics (the RSS
+    // breakdown); no allocation, no lock.
+    size_t resident() const {
+        vm::ResidentScan rs;
+        size_t total = 0;
+        const size_t n = num_regions_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n; ++i)
+            total += rs.residentBytes(regions_[i].base, regions_[i].offset.load(std::memory_order_relaxed));
+        size_t d = num_direct_.load(std::memory_order_relaxed);
+        if (d > kMaxDirect) d = kMaxDirect;
+        for (size_t i = 0; i < d; ++i)
+            if (char* b = direct_[i].base.load(std::memory_order_acquire)) total += rs.residentBytes(b, direct_[i].len);
+        return total;
     }
 
     [[gnu::always_inline, gnu::hot]]

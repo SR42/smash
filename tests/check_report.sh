@@ -15,7 +15,7 @@ else
 fi
 "$@" SMASH_LARGE_ONLY="$lo" SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
     SMASH_REPORT="$dir/report.%p" SMASH_METRICS_FILE="$dir/metrics.%p.prom" \
-    SMASH_METRICS_INTERVAL_SEC=1 "$prog" || fail "workload exited $?"
+    SMASH_METRICS_INTERVAL_SEC=1 SMASH_METRICS_RSS_PARTS=1 "$prog" || fail "workload exited $?"
 
 report=$(ls "$dir"/report.* 2>/dev/null | head -n 1)
 metrics=$(ls "$dir"/metrics.*.prom 2>/dev/null | head -n 1)
@@ -59,5 +59,27 @@ positive() { awk -v v="${1:-0}" 'BEGIN { exit !(v + 0 > 0) }'; }
 positive "$(val smash_compressor_cpu_seconds_total)" || fail "smash_compressor_cpu_seconds_total not above 0"
 positive "$(sed -n 's/.*compressor CPU: \([0-9.]*\) s.*/\1/p' "$report")" || fail "compressor CPU 0 in the report"
 [ "$(val smash_managed_bytes)" -gt 0 ] || fail "smash_managed_bytes"
+# RSS by owner (SMASH_METRICS_RSS_PARTS=1, from upstream #134): every part
+# is there, smash's metadata and its store are resident, and on Linux the
+# parts stay below the RSS. Counted with mincore they did not: a read of
+# never-written metadata maps the shared zero page, which mincore reports
+# and RSS does not hold.
+part() { sed -n "s/^smash_rss_part_bytes{part=\"$1\"} \([0-9]*\)$/\1/p" "$metrics"; }
+for p in data_live data_shadow data_pending_madvise data_compressed_resident data_empty \
+         store_header store_data metadata other; do
+    [ -n "$(part $p)" ] || fail "smash_rss_part_bytes{part=$p} missing"
+done
+[ "$(part metadata)" -gt 0 ] || fail "metadata part is 0"
+[ "$(part store_header)" -gt 0 ] || fail "store_header part is 0"
+if [ "$(uname -s)" = Linux ]; then
+    [ "$(part other)" -gt 0 ] || fail "accounted RSS parts exceed the RSS (other = 0)"
+fi
+# This branch: the 32 MiB the workload read back are somewhere, a frame the
+# scan of the arena found or a page that was compressed again since. With no
+# scan of the arena every data part was 0 and all of the above still held.
+data=$(( $(part data_live) + $(part data_shadow) + $(part data_pending_madvise) + $(part data_compressed_resident) ))
+[ $(( data + $(val smash_compressed_bytes) )) -ge $(( 32 * 1024 * 1024 )) ] ||
+    fail "data parts $data + compressed $(val smash_compressed_bytes) below the 32 MiB live"
+[ "$data" -le "$(val smash_resident_bytes)" ] || fail "data parts $data above the RSS"
 ls "$dir"/*.tmp.* >/dev/null 2>&1 && fail "temp file left behind (rename not atomic?)"
 echo "PASS: report + metrics (SMASH_LARGE_ONLY=$lo)"

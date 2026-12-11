@@ -590,6 +590,29 @@ public:
 #endif
         return touched;
     }
+
+    // Resident bytes of the store's mappings: the pages of the region
+    // headers, and the data pages. Data less the live blob bytes is the
+    // store's fragmentation, freed slots and partly used pages that still
+    // hold a frame (from upstream #134; diagnostics). The whole of each
+    // region is read: a region that was reset starts filling at kDataStart
+    // again while pages past that may still be resident. No lock: the chain
+    // is walked as keepWarm() walks it.
+    struct Resident { size_t header = 0, data = 0, live = 0, regions = 0; };
+    Resident resident() const {
+        Resident out;
+        vm::ResidentScan rs;
+        const size_t ps = rs.pageSize();
+        const size_t first = (kDataStart + ps - 1) / ps;
+        for (const Shard& shard : shards_) {
+            for (Region* r = __atomic_load_n(&shard.current, __ATOMIC_ACQUIRE); r; r = r->next) {
+                out.live += r->live_bytes.load(std::memory_order_relaxed);
+                ++out.regions;
+                rs.scan(r->base, r->capacity / ps, [&](size_t p) { (p < first ? out.header : out.data) += ps; });
+            }
+        }
+        return out;
+    }
 };
 
 } // namespace smash
