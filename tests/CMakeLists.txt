@@ -78,6 +78,10 @@ smash_add_test(test_worker_scaling worker_scaling_test.cpp)
 # VM region test (no LZ4 dependency)
 smash_add_test(test_vm_region test_vm_region.cpp)
 
+# A thread's exit leaves no alternate signal stack of smash's registered, and
+# unmaps it only then (from upstream #141; Linux).
+smash_add_test(test_altstack_release test_altstack_release.cpp)
+
 # PageRunMap (coalescing free page runs) against a trivially correct model.
 smash_add_test(test_page_run_map test_page_run_map.cpp)
 

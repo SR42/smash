@@ -756,18 +756,46 @@ public:
     }
 
     // Thread exit: put the application's stack back (or none) and unmap ours.
+    //
+    // Unmapped only once the kernel no longer has it registered (from
+    // upstream #141, where macOS 26 refused a disable that carried no size
+    // and the stack was unmapped all the same): a thread left with a
+    // registered stack that is not mapped is killed at its next signal,
+    // SIGSEGV or not, with nothing to say why. Where the stack cannot be
+    // taken out of use it is left mapped: 256 KiB of address space. Linux
+    // takes a disable of any size, and a thread that leaves from a handler
+    // has been unwound onto its own stack before this runs, so no case of it
+    // is known here.
     static void releaseAltStackForThread() {
-        if (!g_altstack_base) return;
-        stack_t ss{};
-        if (g_app_altstack_flags != SS_DISABLE) {
-            ss.ss_sp = g_app_altstack_sp;
-            ss.ss_size = g_app_altstack_size;
-        } else {
-            ss.ss_flags = SS_DISABLE;
+        void* const m = g_altstack_base;
+        if (!m) return;
+        stack_t cur{};
+        if (syscall(SYS_sigaltstack, nullptr, &cur) != 0) return;
+        if (!(cur.ss_flags & SS_DISABLE) && cur.ss_sp == m) {
+            if (cur.ss_flags & SS_ONSTACK) return;   // running on it
+            stack_t ss{};
+            if (g_app_altstack_flags != SS_DISABLE) {
+                ss.ss_sp = g_app_altstack_sp;
+                ss.ss_size = g_app_altstack_size;
+            } else {
+                ss.ss_sp = m;
+                ss.ss_size = kAltStackBytes;
+                ss.ss_flags = SS_DISABLE;
+            }
+            if (syscall(SYS_sigaltstack, &ss, nullptr) != 0) {
+                // The application's stack was refused (it may be gone):
+                // none, then.
+                stack_t off{};
+                off.ss_sp = m;
+                off.ss_size = kAltStackBytes;
+                off.ss_flags = SS_DISABLE;
+                if (syscall(SYS_sigaltstack, &off, nullptr) != 0) return;
+            }
+            if (syscall(SYS_sigaltstack, nullptr, &cur) != 0) return;
+            if (!(cur.ss_flags & SS_DISABLE) && cur.ss_sp == m) return;
         }
-        syscall(SYS_sigaltstack, &ss, nullptr);
-        syscall(SYS_munmap, g_altstack_base, kAltStackBytes);
         g_altstack_base = nullptr;
+        syscall(SYS_munmap, m, kAltStackBytes);
     }
 
     // sigaltstack() for the application. On a thread with smash's stack the

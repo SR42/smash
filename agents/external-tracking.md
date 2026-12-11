@@ -33,6 +33,12 @@ is not in use. External indices are **not in address order**: anything that
 walks neighbours (`restoreWholeVma`, `inaccessibleNeighbors`, batched
 `mprotect`) is the arena's, and the external case needs its own code.
 
+The hash places a 64-page group of addresses together, its pages in adjacent
+slots (`trackHashSlot`, from upstream #141). Each page used to be hashed by
+itself, and every tracked page then made 4 KiB of the 32 MiB table resident:
+16 MiB for 4096 pages of one mapping, 256 KiB now (`test_vm_region`); upstream
+measured 21 MB of extra metadata on RocksDB's 4.7K external pages.
+
 `kTrackMaxPages` is 4 GiB of **live** tracked memory (1M slots at 4 KiB). It
 was 128K slots that were never given back: a process that maps and unmaps
 1 MiB arenas (CPython) used them up, and tracking ended for the rest of the

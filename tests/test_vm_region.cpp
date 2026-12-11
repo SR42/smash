@@ -5,6 +5,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace smash;
 
@@ -127,7 +129,41 @@ static void testPageLockTable() {
     plt.unlock(1);
 }
 
+// The external-page hash (from upstream #141): tracking a few thousand
+// pages of one mapping must not make a page of the 32 MiB table resident
+// for each of them, which it did while every page was hashed by itself;
+// lookups and untracking still work.
+static void testTrackHashLocality() {
+    VmRegion vm;
+    if (!vm.init(64 * kPageSize)) { CHECK(false, "init"); return; }
+    constexpr size_t kN = 4096;
+    void* r = mmap(nullptr, kN * kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(r != MAP_FAILED, "reserve");
+    if (r == MAP_FAILED) return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r);
+    const size_t before = vm.trackHashResidentBytes();
+    for (size_t i = 0; i < kN; ++i)
+        CHECK(vm.trackExternalPage(base + i * kPageSize) != 0, "track page %zu", i);
+    const size_t grown = vm.trackHashResidentBytes() - before;
+    const size_t os_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    fprintf(stderr, "vm_region: tracking %zu pages made %zu bytes (%zu OS pages) of the hash resident\n", kN,
+            grown, grown / os_page);
+    CHECK(grown > 0, "the hash's resident bytes did not move: the count is not working");
+    // At least 32 tracked pages for each resident page of the table.
+    CHECK(grown / os_page <= kN / 32, "tracking %zu pages made %zu bytes of the hash table resident", kN, grown);
+    for (size_t i = 0; i < kN; ++i) {
+        const size_t idx = vm.pageIndex(base + i * kPageSize);
+        CHECK(idx >= vm.contigPages() && vm.pageAddress(idx) == reinterpret_cast<void*>(base + i * kPageSize),
+              "lookup of page %zu", i);
+    }
+    for (size_t i = 0; i < kN; i += 2) vm.untrackExternalPage(base + i * kPageSize, true);
+    for (size_t i = 0; i < kN; ++i)
+        CHECK(vm.contains(base + i * kPageSize) == (i % 2 == 1), "contains after untrack, page %zu", i);
+    munmap(r, kN * kPageSize);
+}
+
 int main() {
+    testTrackHashLocality();
     testBasicAlloc();
     testContains();
     testReleaseAndReuse();

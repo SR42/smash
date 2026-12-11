@@ -495,8 +495,19 @@ class VmRegion {
     static constexpr int kTrackHashBits = __builtin_ctzll(kTrackHashCap);
     static_assert((kTrackHashCap & kTrackHashMask) == 0, "hash cap must be a power of 2");
     static constexpr uintptr_t kTombstone = ~uintptr_t{0};
+    // A 64-page group of addresses hashes to one place, and its pages take
+    // adjacent slots there (from upstream #141). With every page hashed by
+    // itself, a mapping's pages were spread over the whole 32 MiB table and
+    // each tracked page made 4 KiB of it resident: RocksDB, some 4.7K
+    // external pages over its run, carried 21 MB more of smash's metadata
+    // under SMASH_TRACK_EXTERNAL=1 (upstream's measurement). A group is
+    // 1 KiB of table, and the lookup of a neighbour finds the same cache
+    // lines. Larger groups make colliding groups probe further.
+    static constexpr int kTrackGroupBits = 6;
     static size_t trackHashSlot(uintptr_t key) {
-        return static_cast<size_t>(key * 0x9E3779B97F4A7C15ULL) >> (64 - kTrackHashBits);
+        const size_t group = static_cast<size_t>((key >> kTrackGroupBits) * 0x9E3779B97F4A7C15ULL) >>
+                             (64 - (kTrackHashBits - kTrackGroupBits));
+        return (group << kTrackGroupBits) | (key & ((uintptr_t{1} << kTrackGroupBits) - 1));
     }
 
     struct TrackEntry {
@@ -1428,6 +1439,16 @@ public:
     }
 
     size_t externalLivePages() const { return external_live_.load(std::memory_order_relaxed); }
+
+    // Tests: the bytes of the tracking hash that hold a frame of the
+    // process's own (the table is zero pages until a slot is written; a
+    // slot that was only read maps the kernel's zero page, which is not
+    // counted).
+    size_t trackHashResidentBytes() const {
+        if (!track_hash_) return 0;
+        vm::ResidentScan rs;
+        return rs.residentBytes(track_hash_, kTrackHashCap * sizeof(TrackEntry));
+    }
 
     bool contains(uintptr_t addr) const {
         if (tracking_mode_) {
