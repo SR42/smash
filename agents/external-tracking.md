@@ -212,6 +212,16 @@ only), which is how the tests wait for compression.
   registered again. An arena page under one of #141's calls is **held**,
   which upstream has no counterpart of (its guards are for external
   mappings only).
+- From #141's tests: the external memory in `soak_test` and
+  `fork_stress_test` (registered here as tests of their own, with slow
+  extents so that a purge meets a compressed page: [tests.md](tests.md)),
+  the option that forces tracking on for the whole suite, and
+  `bench/fork_stress_loop.sh`, `bench/paper_te_ab.sh` and the VMA counts in
+  `bench/bench_bundled_alloc.py` as they are (not run here: they need the
+  benchmark applications). Their setting `auto` leaves the variable unset,
+  which on this branch is off; upstream's `bench/te_auto_chain.sh`, the
+  measurement chain for its default of on-under-userfaultfd, waits with
+  that default.
 - Not taken from #141 yet, all of its userfaultfd mode: reclaim of external
   pages by `UFFDIO_MOVE`, tracking on by default (`auto`) where that mode
   works, its fork paths, `test_te_auto*` and `test_move_refused`.

@@ -1206,6 +1206,16 @@ foreach(lo 0 1)
         "SMASH_SOAK_TOGGLE=1"
     TIMEOUT 180)
   set_tests_properties(test_soak${_sfx} PROPERTIES LABELS "soak")
+  # The same with the test's own mappings tracked (from upstream #141, which
+  # leaves this to a suite run with tracking forced: see the end of this
+  # file): a cold set and per-worker extents from mmap, purged and unmapped
+  # under the kill switch's toggling.
+  smash_add_preload_test(test_soak${_sfx}_external soak_test
+    ARGS 20 8
+    ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_SOAK_TOGGLE=1" "SMASH_TRACK_EXTERNAL=1"
+    TIMEOUT 180)
+  set_tests_properties(test_soak${_sfx}_external PROPERTIES LABELS "soak")
 endforeach()
 
 # fork() safety under threads (upstream's issue #61): Linux only (macOS
@@ -1224,6 +1234,11 @@ if(NOT APPLE)
     smash_add_preload_test(test_fork_stress${_sfx} fork_stress_test
       ARGS 120 6
       ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      TIMEOUT 300)
+    smash_add_preload_test(test_fork_stress${_sfx}_external fork_stress_test
+      ARGS 120 6
+      ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+          "SMASH_TRACK_EXTERNAL=1"
       TIMEOUT 300)
   endforeach()
 endif()
@@ -3418,3 +3433,16 @@ get_property(_cg_tests GLOBAL PROPERTY SMASH_CGROUP_POLICY_TESTS)
 foreach(_t ${_cg_tests})
   set_property(TEST ${_t} APPEND PROPERTY FIXTURES_REQUIRED ${_t}_dir)
 endforeach()
+
+# SMASH_TEST_FORCE_TRACK_EXTERNAL=ON (from upstream #141): every test runs
+# with SMASH_TRACK_EXTERNAL=1 in its environment, so each test program's own
+# mappings (and those of the libraries it loads) are tracked while it runs.
+# A test that sets the variable itself (cmake -E env) keeps its own value.
+# Not part of an ordinary run: configure a second build directory with it.
+option(SMASH_TEST_FORCE_TRACK_EXTERNAL "Run every test with SMASH_TRACK_EXTERNAL=1" OFF)
+if(SMASH_TEST_FORCE_TRACK_EXTERNAL)
+  get_property(_smash_te_tests DIRECTORY PROPERTY TESTS)
+  foreach(_t ${_smash_te_tests})
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT "SMASH_TRACK_EXTERNAL=1")
+  endforeach()
+endif()

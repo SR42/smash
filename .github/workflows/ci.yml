@@ -188,6 +188,64 @@ jobs:
           setarch -R ctest --test-dir build-tsan --output-on-failure --timeout 900 -j8 -FA '.*'
           -R '^(test_size_classes|test_bootstrap|test_span|test_slab|test_vm_region|test_spill_store|test_integration|test_compression|test_dictionary|test_prefetch|test_compression_ratio|test_profile_(unset|balanced|latency|memory|explicit_wins|cold_ticks_wins|dict_persistence)|test_safety|test_contention|test_stop_no_drain|test_start_stop_race|test_cgroup_monitor|test_page_run_map|test_spinlock_park|test_worker_scaling)$'
 
+  # ── SMASH_TRACK_EXTERNAL=1 forced (from upstream #141) ────────────────
+  # The whole suite with SMASH_TRACK_EXTERNAL=1 in every test's environment
+  # (tests/CMakeLists.txt: SMASH_TEST_FORCE_TRACK_EXTERNAL), so every test
+  # program's own mappings are tracked while it runs, then the long soak and
+  # fork-under-threads forms with the variable set. Upstream runs this as
+  # evidence for making external tracking the default; here it is opt-in
+  # and stays so. Report-only until it has been seen green on these
+  # runners: the suite passed this way on x86-64 (gcc 13, kernel 6.8,
+  # unprivileged) and nowhere else, and the macOS interposers for tracked
+  # mappings have never been run on this branch.
+  te-forced:
+    name: TRACK_EXTERNAL=1 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smash
+      - name: Configure + build
+        working-directory: smash
+        run: |
+          extra=""
+          if [ "$RUNNER_OS" = "macOS" ]; then extra="-DCMAKE_OSX_ARCHITECTURES=arm64"; fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
+            -DSMASH_TEST_FORCE_TRACK_EXTERNAL=ON $extra
+          cmake --build build -j
+      - name: Run tests (SMASH_TRACK_EXTERNAL=1)
+        working-directory: smash
+        run: ctest --test-dir build --output-on-failure --timeout 120
+      - name: Soak, both modes, SMASH_TRACK_EXTERNAL=1
+        working-directory: smash
+        run: |
+          set -e
+          if [ "$RUNNER_OS" = "macOS" ]; then pre="DYLD_INSERT_LIBRARIES=$PWD/build/libsmash.dylib MallocNanoZone=0"
+          else pre="LD_PRELOAD=$PWD/build/libsmash.so"; fi
+          # macOS runners have no coreutils timeout: perl's alarm survives the
+          # exec. env runs inside it, so the preload variable reaches soak_test.
+          if command -v timeout >/dev/null 2>&1; then to() { timeout "$@"; }
+          else to() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$@"; }; fi
+          for lo in 0 1; do
+            to 300 env $pre SMASH_TRACK_EXTERNAL=1 SMASH_LARGE_ONLY=$lo SMASH_DEFER_PHASES_MS=0 \
+              SMASH_COLD_TIMEOUT_SEC=1 SMASH_SOAK_TOGGLE=1 build/tests/soak_test 60 8
+          done
+      - name: fork() under threads, both modes, SMASH_TRACK_EXTERNAL=1
+        if: runner.os == 'Linux'
+        working-directory: smash
+        run: |
+          set -e
+          for lo in 0 1 0 1; do
+            env LD_PRELOAD="$PWD/build/libsmash.so" SMASH_TRACK_EXTERNAL=1 SMASH_LARGE_ONLY=$lo \
+              SMASH_DEFER_PHASES_MS=0 SMASH_COLD_TIMEOUT_SEC=1 \
+              timeout 600 build/tests/fork_stress_test 300 6
+          done
+
   # ── Packages + oldest supported glibc ────────────────────────────────────
   # Builds libsmash and its .deb/.rpm/.tar.gz exactly as release.yml does
   # (manylinux_2_28, packaging/linux/build-manylinux.sh), then installs the
