@@ -1889,6 +1889,15 @@ if(NOT APPLE)
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0"
     "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_PHASES_MS=0" $<TARGET_FILE:fork_cold_stdio_test>)
   set_tests_properties(test_fork_cold_stdio PROPERTIES TIMEOUT 200)
+  # A thread whose first allocation is made inside pthread_getattr_np
+  # (what a thread spawned by Rust's std does first).
+  add_executable(thread_getattr_test thread_getattr_test.cpp)
+  target_link_libraries(thread_getattr_test PRIVATE Threads::Threads)
+  add_test(NAME test_thread_getattr COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" $<TARGET_FILE:thread_getattr_test>)
+  add_test(NAME test_thread_getattr_large_only COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" $<TARGET_FILE:thread_getattr_test>)
+  set_tests_properties(test_thread_getattr test_thread_getattr_large_only PROPERTIES TIMEOUT 120)
   # The most locks a process can have: the fork lock set must still hold them.
   add_test(NAME test_fork_many_arenas COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_SUBARENAS=1" "SMASH_NUM_ARENAS=128"

@@ -3041,6 +3041,18 @@ public:
         if (!isCompressOnlyMode()) {
             getOrCreateThreadCache();
         }
+#if defined(__linux__)
+        // The thread's stack base, now, before any code of the program's
+        // runs on it. Found at the thread's first allocation instead, it
+        // could be asked for from inside the program's own
+        // pthread_getattr_np: glibc holds the thread's lock there while it
+        // reallocs the affinity mask, and computeThreadStackBase, called
+        // for that allocation, calls pthread_getattr_np for the same
+        // thread and waits for the lock for ever. Rust's std asks for a
+        // new thread's stack as the first thing the thread does: every
+        // thread a Rust program spawned hung there, in full mode.
+        if (!g_smash_thread && !isCompressOnlyMode() && g_arena_stack_base == 0) (void)threadStackBase();
+#endif
         // Start compression after the second thread init call on macOS.
         // The first call is the main thread during early DYLD_INSERT init
         // (before _objc_init). Subsequent calls happen after init is safe.

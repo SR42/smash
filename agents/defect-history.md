@@ -2135,3 +2135,41 @@ of a raw `clone` still has every other piece of the parent's state (locks
 held by threads that are not there, the trackers' descriptors).
 
 Test: `test_fork_cold_stdio` (see [tests.md](tests.md)).
+
+## A thread whose first allocation is inside pthread_getattr_np hung (fixed 2026-12-11)
+
+Found by upstream #148's Rust test, which hangs in full mode on this branch
+with or without that step, and on upstream's code as well: it is the same
+there.
+
+**Symptom.** Full mode, Linux. A new thread calls `pthread_getattr_np` on
+itself before it has allocated anything, and never returns. Rust's `std`
+does exactly that at the start of every spawned thread (to 1.76 at least:
+`thread::guard::current`), so a Rust program hung at its first
+`thread::spawn`.
+
+**Cause.** glibc's `pthread_getattr_np` takes the thread's lock and, holding
+it, `realloc`s the buffer for the affinity mask. That `realloc` was the
+thread's first allocation routed by call site, so `callsiteArenaSlow` asked
+for the thread's stack base (the depth bucket), and
+`computeThreadStackBase` gets it from `pthread_getattr_np(pthread_self())`:
+the lock its own caller holds, which is not recursive. The reentrancy guard
+there covers the other direction only (smash's call allocating).
+
+**Fix.** `SmashHeap::threadInit` finds the stack base when the thread
+starts, before any code of the program's runs on it (Linux; not for a
+thread of smash's own, which never allocates from the heap).
+
+**What it costs.** A thread that allocates paid for the lookup at its first
+allocation and pays the same now (create + join 45.6 / 45.3 us before /
+after, 7 runs interleaved). A thread that never allocates pays it for
+nothing: 41.9 -> 44.9 us. `pthread_getattr_np` itself is 1.9 us a call here
+(the affinity system call and the `realloc`).
+
+**Not covered.** A thread that does not come through the thread hook (a raw
+`clone`, `SMASH_NO_THREAD_HOOKS=1`) and whose first allocation is inside
+`pthread_getattr_np`. Two threads that each ask for the other's attributes
+as their first allocation would wait for each other the same way; with the
+base found at thread start neither asks.
+
+Test: `test_thread_getattr` (see [tests.md](tests.md)).
