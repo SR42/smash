@@ -1731,6 +1731,40 @@ addresses pins one arena size on one CPU. **A difference of 3 % on this
 benchmark between two builds whose per-page arrays are not mapped at the
 same distances is not evidence about the code.**
 
+The same thing at the next commit (arena spans in the flat table alone):
+9.54 -> 9.81 us as built and 9.47 -> 9.70 aligned, for a change that makes
+an arena block's `set()` do less. That commit no longer maps the 2 MiB
+radix table the arena's first span used to bring; with an untouched
+mapping of that size made at the same moment the library measures 9.50
+against 9.59 before the commit and 9.74 without the mapping (11 runs).
+
+## The page map's writes outside the arena (2026-12-12, upstream #153)
+
+Upstream d4f9a3e keeps the spans of the contiguous arena in the flat table
+alone: `set`, `setRange` and `get` test for the arena first and leave the
+radix tree to everything else. Ported as written, 64 KiB churn (direct
+mappings through the block cache: one `set` in `malloc`, one in `free`, one
+`get`) went from 34.4 to 37.5 ns, in the layout that ships and with every
+function on a cache line alike (9 interleaved runs each, no overlap).
+
+By variants: with the writes as before and only `get` testing for the
+arena, 35.2; with `set` forced inline, 39.1. What the test in front had
+changed is `set`'s tail, `mirrorFlat`, which asks the region whether the
+address has a page index outside the arena (a tracked external page) and
+writes the flat table there too. That is a probe of the external-page hash,
+made for every direct-mapped block and finding nothing unless
+`SMASH_TRACK_EXTERNAL` has registered something. It was inline before; now
+`set` was a function of its own that called `contains()` and then
+`pageIndex()`, and `LargeAlloc::deallocate` called `set`.
+
+The probe is now made only when something is tracked outside the arena
+(`VmRegion::tracksOutsideArena`: one load), out of line, and `set` is
+inline at its three sites in `LargeAlloc`: **33.3 ns** (34.5 before the
+port, 9 runs, no overlap), so the probe had cost about a nanosecond per
+operation all along. A getter without the second arena test for the heap's
+own lookups, which test first themselves, measured as nothing (35.2
+against 34.9) and was not kept.
+
 ## The slab's written counters on their own line; larson and where statics land (2026-12-10, upstream #110)
 
 Upstream #110 pads `Slab::resident_empty_bytes_` and `slab_tick_`, which

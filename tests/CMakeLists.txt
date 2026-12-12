@@ -65,6 +65,9 @@ smash_add_test(test_size_classes test_size_classes.cpp)
 smash_add_test(test_bootstrap test_bootstrap.cpp)
 smash_add_test(test_span test_span.cpp)
 smash_add_test(test_slab test_slab.cpp)
+# PageMap with a region attached: arena spans in the flat table alone
+# (tests/page_map_flat_test.cpp).
+smash_add_test(test_page_map_flat page_map_flat_test.cpp)
 # Spinlock: a waiter sleeps after a bounded spin and every sleeper is woken
 # (tests/spinlock_park_test.cpp, issue #49).
 smash_add_test(test_spinlock_park spinlock_park_test.cpp)

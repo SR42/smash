@@ -1443,6 +1443,16 @@ public:
 
     size_t externalLivePages() const { return external_live_.load(std::memory_order_relaxed); }
 
+    // Whether an address outside the contiguous arena can have a page index
+    // at all: a tracked external page, or any page in compress-only mode.
+    // What PageMap asks before it looks an address up in the tracking table:
+    // with nothing tracked, the default, a direct-mapped block's set() made
+    // that probe for nothing, twice per malloc and free of a cached block.
+    [[gnu::always_inline]]
+    bool tracksOutsideArena() const {
+        return tracking_mode_ || external_live_.load(std::memory_order_relaxed) != 0;
+    }
+
     // Tests: the bytes of the tracking hash that hold a frame of the
     // process's own (the table is zero pages until a slot is written; a
     // slot that was only read maps the kernel's zero page, which is not

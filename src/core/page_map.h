@@ -28,7 +28,9 @@ class PageMap {
 
     std::atomic<L2Table>* level1_;   // kPageMapL1Size entries, from bootstrap
     Spinlock l2_lock_;
-    // Optional VmRegion whose flat page→Span table mirrors radix writes.
+    // Optional VmRegion. Where it has a flat page→Span table, that table
+    // alone holds the spans of the contiguous arena (flatOnly); the radix
+    // tree holds everything else and mirrors external pages into it.
     // Set via attachVmRegion(); nullptr falls back to radix-only behavior.
     VmRegion* vm_region_ = nullptr;
 
@@ -61,19 +63,36 @@ class PageMap {
                                      span->size_class);
     }
 
-    // If the address falls inside the attached VmRegion, mirror the write
-    // into its flat table. Always also update the radix tree so external
-    // (non-VmRegion) callers continue to resolve via PageMap::get().
+    // A write the radix tree has taken, for an address outside the arena
+    // that has a page index in the attached VmRegion all the same (a tracked
+    // external page): the flat table gets it too, at that index. Asked for
+    // only where such an index can exist (tracksOutsideArena), and out of
+    // line: the lookup is a hash probe, which every set() of a direct-mapped
+    // block made for nothing, and behind flatOnly()'s test the compiler made
+    // it two calls, contains() and pageIndex(): 64 KiB churn 34.4 -> 37.5 ns.
+    // With the test in front and set() inline, 33.3. (An arena page without
+    // a flat table gets nothing here: there is no table to write.)
     [[gnu::always_inline]]
     void mirrorFlat(uintptr_t addr, Span* span) {
-        if (!vm_region_) return;
+        if (!vm_region_ || !vm_region_->tracksOutsideArena()) [[likely]] return;
+        mirrorTracked(addr, span);
+    }
+    [[gnu::noinline]]
+    void mirrorTracked(uintptr_t addr, Span* span) {
         if (!vm_region_->contains(addr)) return;
-        size_t idx = vm_region_->pageIndex(addr);
         // pageIndex() returns 0 for "not present in tracking mode"; in full
         // mode index 0 is a legitimate contig-arena page, but contains()
-        // gates entry — so a 0 here is fine because we only land here when
-        // the address is inside the region.
-        vm_region_->setSpan(idx, span, pageTag(span));
+        // gates entry.
+        vm_region_->setSpan(vm_region_->pageIndex(addr), span, pageTag(span));
+    }
+
+    // Addresses whose Span only the VmRegion's flat table holds: the
+    // contiguous arena, when the table exists (from upstream #153). The
+    // radix tree had every one of them too, 8 bytes a page beside the flat
+    // table's 8: 700 KiB of L2 tables under Redis with a million values.
+    [[gnu::always_inline]]
+    bool flatOnly(uintptr_t addr) const {
+        return vm_region_ && vm_region_->hasSpanTable() && vm_region_->inContigArena(addr);
     }
 
 public:
@@ -90,13 +109,23 @@ public:
                 alignof(std::atomic<L2Table>)));
     }
 
-    // Attach a VmRegion so subsequent set/setRange/clearRange operations
-    // also update its flat page→Span table. Must be called before any
-    // allocation activity routes through this PageMap if the flat table
-    // is to be consistent with the radix tree.
+    // Attach a VmRegion: from then on set/setRange/clearRange/get use its
+    // flat page→Span table for the contiguous arena. Must be called before
+    // any span of that arena is set: one set before it is in the radix tree,
+    // where get() no longer looks for an arena address.
     void attachVmRegion(VmRegion* vr) { vm_region_ = vr; }
 
+    // Whether the radix tree has a table for this address (tests).
+    bool radixTableForTest(uintptr_t addr) const {
+        return level1_[(addr >> kPageShift) >> kPageMapL2Bits].load(std::memory_order_acquire) != nullptr;
+    }
+
+    [[gnu::always_inline]]
     void set(uintptr_t addr, Span* span) {
+        if (flatOnly(addr)) {
+            vm_region_->setSpan(vm_region_->contigPageIndex(addr), span, pageTag(span));
+            return;
+        }
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);
@@ -108,9 +137,8 @@ public:
 
     // Same resolution free() uses on its fast path: one load from the flat
     // per-page table when the address is inside the contiguous arena, and the
-    // two-level radix walk only for everything else. get() alone always walks
-    // the radix, which costs two dependent loads where one would do — and the
-    // drain path resolves a whole lane of pointers at a time.
+    // two-level radix walk only for everything else, without get()'s bound.
+    // The drain path resolves a whole lane of pointers at a time.
     [[gnu::always_inline]]
     inline Span* getFast(uintptr_t addr) const {
         if (vm_region_ && vm_region_->inContigArena(addr) &&
@@ -144,6 +172,7 @@ public:
     // an address has no Span.
     Span* get(uintptr_t addr) const {
         if (addr >> kAddressBits) [[unlikely]] return nullptr;
+        if (flatOnly(addr)) return vm_region_->getSpan(vm_region_->contigPageIndex(addr));
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);
@@ -157,9 +186,14 @@ public:
     // (num_pages × set()) redundantly re-derives the L2 table and re-runs the
     // VmRegion dispatch for every page; here we resolve the radix L2 table(s)
     // once and mirror the whole run into the flat table in a single batched
-    // store loop. Correctness is identical to looping set().
+    // store loop (an arena run: the flat table alone). Correctness is
+    // identical to looping set().
     void setRange(uintptr_t addr, size_t num_pages, Span* span) {
         if (num_pages == 0) return;
+        if (flatOnly(addr)) {   // a span never reaches past the arena's end
+            vm_region_->setSpanRange(vm_region_->contigPageIndex(addr), num_pages, span, pageTag(span));
+            return;
+        }
         const auto first_page = addr >> kPageShift;
         const auto last_page  = first_page + num_pages - 1;
 
@@ -184,7 +218,7 @@ public:
         }
 
         // Flat table mirror: one bounds-checked batched store run.
-        if (vm_region_ && vm_region_->contains(addr)) {
+        if (vm_region_ && vm_region_->tracksOutsideArena() && vm_region_->contains(addr)) {
             vm_region_->setSpanRange(vm_region_->pageIndex(addr), num_pages, span, pageTag(span));
         }
     }
