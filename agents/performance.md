@@ -622,7 +622,7 @@ on every large allocation): the same pattern, one global list, justified in
 its comment by "span creation is rare next to object allocation", which is
 false for churned large blocks. It is sharded the same way now, 64 per-CPU
 shards, and a descriptor returns to the shard it was taken from
-(`Span::free_shard`, a byte of existing padding — `sizeof(Span)` stays 112).
+(`Span::free_shard`, one byte of the descriptor).
 Returning it to the freeing thread's shard instead would let a
 producer/consumer pattern drain one shard into another and make the empty
 side mint descriptors from BootstrapAlloc, which never frees. Neutral at 8

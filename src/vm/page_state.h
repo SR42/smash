@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include "../util/park.h"
+#include "../util/relaxed.h"
 #include "../util/spinlock.h"
 #include <pthread.h>
 
@@ -52,6 +53,13 @@ class PageStateTable {
     // the bitmap names, as it always had to (pages free mid-tick).
     std::atomic<uint64_t>* live_ = nullptr;
     size_t num_pages_;
+    // What every slab span of the heap needs besides the states: where the
+    // region starts (a page's index is its distance from there) and the
+    // compressor's cold counts. One copy here, not one in each span
+    // descriptor (Span::firstPageVmIdx, Span::coldCounts). Written by
+    // Slab::init with the same values for every slab of a heap.
+    std::atomic<uintptr_t> span_base_{0};
+    std::atomic<Relaxed<uint8_t>*> span_cold_{nullptr};
 
     void noteState(size_t i, PageState st) {
         auto& w = live_[i >> 6];
@@ -71,6 +79,17 @@ public:
 
     // 64 pages per word, bit b of word w: page 64w + b is not EMPTY.
     const std::atomic<uint64_t>* liveWords() const { return live_; }
+
+    // Stored only where it changes: every slab of a heap calls this with the
+    // same values, and the line is read by every allocation from a span.
+    void setSpanView(uintptr_t region_base, Relaxed<uint8_t>* cold_counts) {
+        if (span_base_.load(std::memory_order_relaxed) != region_base)
+            span_base_.store(region_base, std::memory_order_relaxed);
+        if (cold_counts && span_cold_.load(std::memory_order_relaxed) != cold_counts)
+            span_cold_.store(cold_counts, std::memory_order_relaxed);
+    }
+    uintptr_t spanBase() const { return span_base_.load(std::memory_order_relaxed); }
+    Relaxed<uint8_t>* spanColdCounts() const { return span_cold_.load(std::memory_order_relaxed); }
 
     PageState get(size_t page_idx) const {
         return static_cast<PageState>(states_[page_idx].load(std::memory_order_acquire));

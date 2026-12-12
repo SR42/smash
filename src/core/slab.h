@@ -564,9 +564,7 @@ private:
         // page it just handed a chunk out on.
         if (from_region && page_states_) {
             span->page_states = page_states_;
-            span->first_page_vm_idx = static_cast<uint32_t>(
-                vm_region_->pageIndex(reinterpret_cast<uintptr_t>(mem)));
-            span->cold_counts = cold_counts_;
+            span->cold_tracked = cold_counts_ != nullptr;
             // Page ranges recycle across spans: clear any stale cold streak
             // so the fresh span's pages classify as warm, not cooling.
             resetColdCounts(span);
@@ -725,6 +723,8 @@ public:
         vm_region_ = vr;
         page_states_ = ps;
         cold_counts_ = cold_counts;
+        // Spans reach the region's base and the cold counts through the table.
+        if (ps && vr) ps->setSpanView(reinterpret_cast<uintptr_t>(vr->base()), cold_counts);
         release_hook_ = hook;
         release_ctx_ = hook_ctx;
     }

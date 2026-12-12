@@ -72,78 +72,94 @@ static_assert(sizeof(PlacementConfig) == 64 && alignof(PlacementConfig) == 64,
 
 struct Span {
     void* base;                 // start of data pages
-    uint64_t* bitmap;           // 1 = free, 0 = allocated; from BootstrapAlloc
-    uint32_t page_count;
-    uint32_t object_size;
-    static constexpr int kDivShift = kSpanDivShift;
-    // Slots that *could* exist in the span's pages (pages*kPageSize/object_size).
-    // Bitmap is always sized for this.  Under a per-page cap, most of these bits
-    // are held at 0 and never handed out.  allocate() must scan the full bitmap
-    // — not just (object_count+63)/64 words — because the live bits are spread
-    // across every page, not packed at the front.
-    uint32_t full_capacity;
-    uint16_t object_count;      // currently usable slots (grows with widenCap)
-    uint16_t allocated_count;
-    uint8_t size_class;
-    bool is_large;              // true for mmap-backed large allocations
-    bool is_mid;                // true for a MidAlloc chunk (see mid_alloc.h)
-    uint8_t arena_id;           // which arena this span belongs to
-    uint16_t free_hint_word;    // word index to start bitmap scan from
-    // Per-page cap currently encoded in the bitmap.  0 = no cap (dense).
-    // Slab::widenCapIfNeeded() compares this to the current adaptive cap and
-    // unlocks additional slots when the cap has relaxed since span init.
-    uint16_t current_cap_per_page;
+    // 1 = free, 0 = allocated; from BootstrapAlloc. The storage stays with
+    // the descriptor across recycling: empty slab spans go back to the arena
+    // and their descriptors are reused, so a fresh bitmap per init would
+    // leak metadata on every span churn. Sized to the class that first used
+    // this descriptor and grown only when a later class needs more (sizing
+    // every bitmap for the largest span instead wasted 248 bytes on a
+    // 16 KiB class and cut the heap the metadata arena can cover by 3x,
+    // 329 GB -> 102 GB). So a large span's descriptor may hold the bitmap
+    // of the slab span it was before: it means something for a slab span
+    // only. (This was two pointers, the storage and the bitmap in use,
+    // which a slab span always had equal.)
+    uint64_t* bitmap;
 
-    // Intrusive list pointers (used by Slab's partial/full/empty lists)
-    Span* list_prev;
+    // Intrusive list pointers (used by Slab's partial/full/empty lists).
+    // next_free links a descriptor nobody uses in the descriptor cache
+    // (spanFreeList): it is on no slab list then.
+    union {
+        Span* list_prev;
+        Span* next_free;
+    };
     Span* list_next;
 
     // For large allocations: actual requested size
     size_t large_size;
 
-    // For thread cache pool recycling
-    Span* next_free;
-
     // Optional: page-state lookup so allocate() can skip slots whose page
     // is currently COMPRESSED. Set by Slab::allocateNewSpan when a
     // VmRegion is in use; null otherwise (large allocs, no-vm fallback).
-    // The slab pre-computes first_page_vm_idx (= vm_region_->pageIndex(base))
-    // so the inner allocate loop doesn't have to call back into VmRegion.
+    // The table also says where the region starts and where the
+    // compressor's cold counts are (PageStateTable::setSpanView), which
+    // every span of a heap had its own copy of: a pointer and a page index,
+    // 12 bytes of each descriptor.
     PageStateTable* page_states;
-    uint32_t        first_page_vm_idx;
-    uint8_t         free_shard;      // descriptor-cache shard it returns to (fills padding)
-    // The two flags and empty_tick below sit in what was padding, so Span
-    // stays at its pinned size.
+
+    uint32_t page_count;
+    uint32_t object_size;
+    // Slab tick at which the span became resident_empty.
+    uint32_t empty_tick;
+
+    static constexpr int kDivShift = kSpanDivShift;
+    // Slots that *could* exist in the span's pages (pages*kPageSize/object_size).
+    // Bitmap is always sized for this.  Under a per-page cap, most of these bits
+    // are held at 0 and never handed out.  allocate() must scan the full bitmap
+    // — not just (object_count+63)/64 words — because the live bits are spread
+    // across every page, not packed at the front. 16 bits: the longest span
+    // of 16-byte objects holds 3840 (spanCapacityFits16 below).
+    uint16_t full_capacity;
+    uint16_t object_count;      // currently usable slots (grows with widenCap)
+    uint16_t allocated_count;
+    uint16_t free_hint_word;    // word index to start bitmap scan from
+    // Per-page cap currently encoded in the bitmap.  0 = no cap (dense).
+    // Slab::widenCapIfNeeded() compares this to the current adaptive cap and
+    // unlocks additional slots when the cap has relaxed since span init.
+    uint16_t current_cap_per_page;
+    uint16_t bitmap_words;      // words `bitmap` has room for
+
+    uint8_t size_class;
+    bool is_large;              // true for mmap-backed large allocations
+    bool is_mid;                // true for a MidAlloc chunk (see mid_alloc.h)
+    uint8_t arena_id;           // which arena this span belongs to
+    uint8_t free_shard;         // descriptor-cache shard it returns to
     // Empty span whose pages are still resident (decommit deferred; see
     // Slab::retireEmptySpan); empty_tick is the slab tick it became empty at.
-    bool            resident_empty;
+    bool resident_empty;
     // Large span from LargeAlloc::allocate() whose size is on the block
     // cache's grid: deallocate() may cache it (LargeBlockCache). Never set
     // for a malloc_numa block, which must not be handed to another caller.
-    bool            block_cacheable;
+    bool block_cacheable;
     // SMASH_AGE_ORDER 1, 2 and 4 (Slab::ageOrderEnabled, densityEnabled): the
     // span has been full since it last left the empty list; its freed slots
     // are not handed out again as they would be otherwise. `parked`
-    // (SMASH_AGE_ORDER=4): on Slab::aged_, with no reusable slot. Two bits
-    // of the one byte of padding left here; both written under the slab's
-    // lock only, and by nothing for a large span.
-    bool            aged : 1;
-    bool            parked : 1;
-    // Optional: per-page cold-tick counter array owned by CompressorThread.
-    // allocate() resets the counter for the page that just received a chunk,
-    // so phase2 doesn't compress pages that are still being filled.
-    Relaxed<uint8_t>* cold_counts;
+    // (SMASH_AGE_ORDER=4): on Slab::aged_, with no reusable slot. Both
+    // written under the slab's lock only, and by nothing for a large span.
+    bool aged : 1;
+    bool parked : 1;
+    // The slab has the compressor's cold counts (set with page_states, under
+    // the slab's lock, before the span is published).
+    bool cold_tracked : 1;
 
-    // Bitmap storage that stays with the descriptor across recycling: empty
-    // slab spans go back to the arena and their descriptors are reused, so a
-    // fresh bitmap per init would leak metadata on every span churn. Sized to
-    // the class that first used this descriptor and grown only when a later
-    // class needs more — sizing every bitmap for the largest span instead
-    // wasted 248 bytes on a 16 KiB class and cut the heap the metadata arena
-    // can cover by 3x (329 GB -> 102 GB).
-    uint64_t*       bitmap_store;
-    uint32_t        bitmap_store_words;
-    uint32_t        empty_tick;
+    // The page index of the span's first page in page_states' tables.
+    size_t firstPageVmIdx() const {
+        return (reinterpret_cast<uintptr_t>(base) - page_states->spanBase()) / kPageSize;
+    }
+    // The compressor's cold-tick counters, indexed like page_states, or
+    // null (not in the region, or no compressor).
+    Relaxed<uint8_t>* coldCounts() const {
+        return cold_tracked && page_states ? page_states->spanColdCounts() : nullptr;
+    }
 
     // Initialize a slab span for the given size class.
     //
@@ -173,7 +189,7 @@ struct Span {
         parked = false;
         arena_id = arena;
         object_size = explicit_object_size ? explicit_object_size : kSizeClasses[sc].size;
-        full_capacity = (pages * kPageSize) / object_size;
+        full_capacity = static_cast<uint16_t>((pages * kPageSize) / object_size);
 
         allocated_count = 0;
         free_hint_word = 0;
@@ -182,18 +198,15 @@ struct Span {
         list_prev = nullptr;
         list_next = nullptr;
         large_size = 0;
-        next_free = nullptr;
         page_states = nullptr;
-        first_page_vm_idx = 0;
-        cold_counts = nullptr;
+        cold_tracked = false;
 
         size_t num_words = (full_capacity + 63) / 64;
-        if (bitmap_store_words < num_words) {
-            bitmap_store = static_cast<uint64_t*>(BootstrapAlloc::instance().allocate(
+        if (bitmap_words < num_words) {
+            bitmap = static_cast<uint64_t*>(BootstrapAlloc::instance().allocate(
                 num_words * sizeof(uint64_t), alignof(uint64_t), "span_bitmap"));
-            bitmap_store_words = bitmap_store ? static_cast<uint32_t>(num_words) : 0;
+            bitmap_words = bitmap ? static_cast<uint16_t>(num_words) : 0;
         }
-        bitmap = bitmap_store;
         if (!bitmap) return false;   // metadata arena exhausted; caller bails
 
         const bool cap_active = max_slots_per_page > 0 && object_size < kPageSize;
@@ -315,14 +328,12 @@ struct Span {
         free_hint_word = 0;
         resident_empty = false;
         empty_tick = 0;
-        bitmap = nullptr;
+        // bitmap, bitmap_words: kept for the descriptor's next slab span.
         list_prev = nullptr;
         list_next = nullptr;
         large_size = size;
-        next_free = nullptr;
         page_states = nullptr;
-        first_page_vm_idx = 0;
-        cold_counts = nullptr;
+        cold_tracked = false;
     }
 
     // Reset the cold-tick counter for the page containing the slot we just
@@ -336,9 +347,10 @@ struct Span {
     // with closing disabled still count the re-heats closing would prevent.
     inline void resetColdCountForSlot(size_t slot_byte_offset,
                                       int telemetry_ticks) {
+        Relaxed<uint8_t>* const cold_counts = coldCounts();
         if (!cold_counts) return;
         size_t page_off = slot_byte_offset / kPageSize;
-        size_t page_idx = static_cast<size_t>(first_page_vm_idx) + page_off;
+        size_t page_idx = firstPageVmIdx() + page_off;
         if (telemetry_ticks > 0 && cold_counts[page_idx] >= telemetry_ticks)
             g_reheat_events.fetch_add(1, std::memory_order_relaxed);
         cold_counts[page_idx] = 0;
@@ -365,8 +377,7 @@ struct Span {
         // loads. Same latch rationale as the old slotPageCompressed().
         if (!g_any_page_compressed.load(std::memory_order_relaxed))
             return SlotPageClass::WARM;
-        size_t page_idx = static_cast<size_t>(first_page_vm_idx)
-                        + slot_byte_offset / kPageSize;
+        size_t page_idx = firstPageVmIdx() + slot_byte_offset / kPageSize;
         PageState st = page_states->get(page_idx);
         if (st == PageState::COMPRESSED)
             return SlotPageClass::COMPRESSED_PAGE;
@@ -379,9 +390,10 @@ struct Span {
         // fallback, same as before this classification existed).
         if (st == PageState::COMPRESSING)
             return SlotPageClass::COOLING;
-        if (close_ticks > 0 && cold_counts &&
-            cold_counts[page_idx] >= close_ticks)
-            return SlotPageClass::COOLING;
+        if (close_ticks > 0) {
+            const Relaxed<uint8_t>* const cold_counts = coldCounts();
+            if (cold_counts && cold_counts[page_idx] >= close_ticks) return SlotPageClass::COOLING;
+        }
         return SlotPageClass::WARM;
     }
 
@@ -489,8 +501,8 @@ struct Span {
     // utilization.
     void* allocateWarm(AllocFallback* fb) {
         size_t num_words = (full_capacity + 63) / 64;
-        const int close_ticks = cold_counts ? getCoolingCloseTicks() : 0;
-        const int telem_ticks = cold_counts ? coolingCloseDefaultTicks() : 0;
+        const int close_ticks = coldCounts() ? getCoolingCloseTicks() : 0;
+        const int telem_ticks = coldCounts() ? coolingCloseDefaultTicks() : 0;
         size_t cache_page = SIZE_MAX;
         bool cache_dense = false;
 
@@ -529,7 +541,7 @@ struct Span {
     void* allocateAligned(uint32_t stride) {
         if (stride <= 1) return allocate();
         const size_t num_words = (full_capacity + 63) / 64;
-        const int telem_ticks = cold_counts ? coolingCloseDefaultTicks() : 0;
+        const int telem_ticks = coldCounts() ? coolingCloseDefaultTicks() : 0;
         if (stride >= 64) {
             // Only slot 0 of every (stride/64)-th word qualifies.
             const size_t wstep = stride / 64;
@@ -555,7 +567,7 @@ struct Span {
     // first access will fault and decompress; cold_counts untouched — the
     // fault handler resets it). Returns nullptr if fb is empty (span full).
     void* consumeFallback(const AllocFallback& fb) {
-        const int telem_ticks = cold_counts ? coolingCloseDefaultTicks() : 0;
+        const int telem_ticks = coldCounts() ? coolingCloseDefaultTicks() : 0;
         if (fb.cool_word >= 0)
             return takeSlot(fb.cool_word, fb.cool_bit, true, telem_ticks);
         if (fb.comp_word >= 0)
@@ -659,7 +671,13 @@ struct Span {
 // bootstrap arena, which is never freed — so this size is what bounds the heap
 // smash can cover (see "The metadata arena bounds how large a heap smash can
 // manage"). Pin it so a new field is a decision, not an accident.
-static_assert(sizeof(Span) <= 112,
+constexpr bool spanCapacityFits16() {
+    for (int sc = 0; sc < kNumClasses; ++sc)
+        if ((static_cast<uint64_t>(kSizeClasses[sc].pages) * kPageSize) / kSizeClasses[sc].size > 0xFFFFu) return false;
+    return true;
+}
+static_assert(spanCapacityFits16(), "a size class holds more objects than Span::full_capacity can count");
+static_assert(sizeof(Span) <= 80,
               "Span grew: that shrinks the coverable heap proportionally");
 
 // Span descriptor cache: recycled descriptors, reused before BootstrapAlloc.
@@ -700,12 +718,12 @@ inline Span* newSpanDescriptor() {
     if (!s) s = static_cast<Span*>(
         BootstrapAlloc::instance().allocate(sizeof(Span), alignof(Span), "span"));
     if (!s) return nullptr;   // metadata arena exhausted (it reports that)
-    // Keep the bitmap storage across the reset (see Span::bitmap_store).
-    uint64_t* store = s->bitmap_store;
-    const uint32_t words = s->bitmap_store_words;
+    // Keep the bitmap storage across the reset (see Span::bitmap).
+    uint64_t* store = s->bitmap;
+    const uint16_t words = s->bitmap_words;
     __builtin_memset(s, 0, sizeof(Span));
-    s->bitmap_store = store;
-    s->bitmap_store_words = words;
+    s->bitmap = store;
+    s->bitmap_words = words;
     s->free_shard = static_cast<uint8_t>(shard);
     return s;
 }
