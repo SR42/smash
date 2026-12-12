@@ -1699,6 +1699,38 @@ two libraries** (a disassembly with addresses and padding stripped). An
 inlining decision that flips in an untouched function shows up there and
 nowhere in the diff.
 
+## Where the per-page arrays are mapped, and 2 MiB churn (2026-12-12, upstream #153)
+
+The page lock went from a byte and a `pthread_t` per page, two mappings of
+n and 8n bytes, to one 32-bit word, one mapping of 4n. Everything in the
+gate stayed level except `malloc(2 MiB)` + first byte + `free`: 9.27 ->
+9.55 us as built and 9.26 -> 9.51 with every function on a cache line
+(9 interleaved runs each), 9.34 -> 9.48 in the gate's own run.
+
+The walk a 2 MiB free makes (`releaseCompressedPages`) takes no page lock
+for a page that is ACTIVE, and the lock's code is not what changed its
+time: with the locked path out of line in both libraries the two differ as
+before (9.26 and 9.55). What did it is where the arrays mapped after the
+lock table land. A library with the new word and, after it, two mappings
+of n and 4n bytes that nothing ever touches (the address space the old
+arrays took) measures as the old one: 9.32 against 9.34 and 9.63, and
+again 9.33 / 9.40 / 9.53 and 9.30 / 9.36 / 9.64 in two more sessions.
+Nine other placements, made with one untouched mapping of 1 to 33 333
+pages after the lock table (6400, the same total, among them), all
+measure as the new library, 9.47 to 9.80.
+
+So the old placement was a fast one and the new one is what most
+placements give; the mappings are not laid end to end (later ones fill
+holes), so two paddings of the same total are not the same layout. Which
+resource it is has not been found: `perf stat` slows this benchmark to
+50 us and its counts vary more between runs than between libraries. The
+host is a Zen 3, whose L1 predicts the way from a hash of the address's
+bits 12-27, which would make the distance between two mappings matter;
+that is a guess. Nothing was done about it: a padding that keeps the old
+addresses pins one arena size on one CPU. **A difference of 3 % on this
+benchmark between two builds whose per-page arrays are not mapped at the
+same distances is not evidence about the code.**
+
 ## The slab's written counters on their own line; larson and where statics land (2026-12-10, upstream #110)
 
 Upstream #110 pads `Slab::resident_empty_bytes_` and `slab_tick_`, which

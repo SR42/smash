@@ -1162,6 +1162,19 @@ used to collide. `test_page_lock_park`: 16 threads waiting out a 1 s hold
 cost 0.01 s of CPU and run 1 ms after the release; the library before,
 5.21 s of CPU on 8 CPUs.
 
+Since 2026-12-12 (the word from upstream #153) the byte and the owner's
+`pthread_t` beside it, 9 bytes a page in two arrays, are one 32-bit word:
+0 free, otherwise the holder's token shifted left by one, and bit 0 set once
+a waiter has parked. A waiter sets the bit with a CAS on the word it read
+(a plain store would bring back a lock released in between), and whoever
+takes the lock after a wake takes it without the bit, so every waiter sets
+it again before it sleeps. The token is the thread's kernel id, kept in
+initial-exec TLS and asked for again in a fork child; upstream's is a
+counter, which repeats after 2^32 threads, and its lock spins. Redis with a
+million 256-byte values: 772 -> 344 KiB for the locks. A fault back costs
+what it did at 1 and at 8 threads (8.7-8.9 us and 67-81 us before, 8.6-8.9
+and 69-76 after; `test_page_lock_word`).
+
 ## Under the idle and yt trackers every snapshot was two reads through /proc/self/mem (fixed 2026-10-29)
 
 `compressPage` read a candidate page through `/proc/self/mem` so that a

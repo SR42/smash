@@ -17,6 +17,10 @@
 #include "../util/relaxed.h"
 #include "../util/spinlock.h"
 #include <pthread.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace smash {
 
@@ -191,34 +195,73 @@ private:
     }
 };
 
+// The calling thread's token for PageLockTable: not zero, at most 31 bits,
+// unique among the threads alive, and readable in a signal handler without
+// allocating (the idea from upstream #153).
+//   Linux: the thread's kernel id, kept in initial-exec TLS (a fixed offset
+//     from the thread pointer, no __tls_get_addr) from the first use on.
+//     Upstream hands out a counter's values, which repeat once 2^32 threads
+//     have taken a lock; the id is never shared by two living threads, and a
+//     lock word names its holder to whoever looks at a stuck process. The
+//     forking thread has a new id in the child and asks again there
+//     (pageLockTokenResetForFork): the id it had can be given to a thread
+//     the child creates once the parent's thread is gone.
+//   macOS: the thread's Mach port name, unique in the task while the thread
+//     lives (an inserted dylib gets no initial-exec TLS there). Not compiled
+//     on this branch.
+#if !defined(__linux__)
+inline uint32_t pageLockToken() {
+    const uint32_t t = static_cast<uint32_t>(pthread_mach_thread_np(pthread_self())) & 0x7fffffffu;
+    return t ? t : 1u;
+}
+inline void pageLockTokenResetForFork() {}
+#else
+inline __attribute__((tls_model("initial-exec"))) constinit thread_local uint32_t t_page_lock_token = 0;
+inline uint32_t pageLockToken() {
+    uint32_t t = t_page_lock_token;
+    if (t == 0) [[unlikely]] {
+        t = static_cast<uint32_t>(::syscall(SYS_gettid));
+        t_page_lock_token = t;
+    }
+    return t;
+}
+inline void pageLockTokenResetForFork() { t_page_lock_token = 0; }
+#endif
+
 // Per-page lock table for compression synchronization.
-// Fine-grained: one byte per page (0 free, 1 held, 2 held with a waiter
-// parked), plus an owner-TID slot so the fault handler can detect when the
-// current thread already holds the lock (and bail out instead of
-// self-deadlocking).
+// Fine-grained: one 32-bit word per page (0 free; otherwise the holder's
+// token, and a bit that says a waiter has parked). The token is how the
+// fault handler detects that the current thread already holds the lock (and
+// bails out instead of self-deadlocking).
 //
 // A waiter spins for about the microseconds a normal hold lasts (a restore:
 // decompress, a write through /proc/self/mem, an mprotect) and then parks on
 // a futex: the wait words are a small hashed table (util/park.h), the unlock
-// of a lock whose byte says 2 bumps the page's word and wakes everyone on it.
-// Before, the byte was a test-and-set spun on for ever, and it is faulting
-// application threads that wait on it: a thread waiting a second for a
-// stalled holder burnt a CPU for that second, 128 of them 128 CPUs. The
-// protocol is the three-state mutex with the futex word kept apart: a waiter
-// reads the word, then exchanges the byte to 2; if that found the lock free
-// it owns it, otherwise it sleeps while the word is unchanged. An unlock
-// that ran in between saw the 2, so it changed the word, and the sleep
-// returns at once. Waiters parked on a colliding word wake spuriously and
-// re-check.
-//
-// Portability: pthread_t is available on both Linux and macOS, compares
-// with pthread_equal. The owner slot is a plain (non-atomic) pthread_t --
-// only the lock owner reads/writes it, so no atomicity needed beyond the
-// release fence implied by the byte's release store.
+// of a lock whose word has the parked bit bumps the page's wait word and
+// wakes everyone on it. Before, the lock was a test-and-set spun on for ever,
+// and it is faulting application threads that wait on it: a thread waiting a
+// second for a stalled holder burnt a CPU for that second, 128 of them 128
+// CPUs. The protocol is the three-state mutex with the futex word kept
+// apart: a waiter reads the wait word, then sets the parked bit in the lock
+// word while that is held (a lock found free it takes instead), and sleeps
+// while the wait word is unchanged. An unlock that ran in between either
+// saw the bit, so it changed the wait word and the sleep returns at once, or
+// came before the bit was set, and then the waiter's CAS fails and it looks
+// again. Waiters parked on a colliding word wake spuriously and re-check.
+// Whoever takes the lock after a wake takes it without the bit, while
+// others may have gone back to sleep on the same wait word: they set the
+// bit again before they sleep, each of them, so no sleeper is without it.
 class PageLockTable {
-    std::atomic<uint8_t>* locks_;
-    pthread_t* owners_;
+    // One word per page: 0 is free; otherwise the holder's token in bits
+    // 1-31, and bit 0 set once a waiter has parked (or is about to). It was
+    // a byte with those three states and beside it a pthread_t for the
+    // owner, in an array of its own: 9 bytes a page and two cache lines a
+    // lock; 4 and one now (from upstream #153, whose lock spins; the parked
+    // bit is this branch's). The owner is what the fault handler asks for
+    // (heldByThisThread).
+    std::atomic<uint32_t>* locks_;
     size_t num_pages_;
+    static constexpr uint32_t kParked = 1;
     static constexpr size_t kWaitWords = 1024;
     std::atomic<uint32_t>* wait_words_;
     // About 20 us of read-spinning before parking (pause/yield is tens of
@@ -234,14 +277,10 @@ public:
     void init(size_t num_pages) {
         num_pages_ = num_pages;
         // bootstrap returns zeroed memory (= free state)
-        locks_ = static_cast<std::atomic<uint8_t>*>(
+        locks_ = static_cast<std::atomic<uint32_t>*>(
             BootstrapAlloc::instance().allocateZeroed(
-                num_pages * sizeof(std::atomic<uint8_t>),
-                alignof(std::atomic<uint8_t>), "page_lock"));
-        owners_ = static_cast<pthread_t*>(
-            BootstrapAlloc::instance().allocateZeroed(
-                num_pages * sizeof(pthread_t),
-                alignof(pthread_t), "page_lock_owner"));
+                num_pages * sizeof(std::atomic<uint32_t>),
+                alignof(std::atomic<uint32_t>), "page_lock"));
         wait_words_ = static_cast<std::atomic<uint32_t>*>(
             BootstrapAlloc::instance().allocateZeroed(
                 kWaitWords * sizeof(std::atomic<uint32_t>),
@@ -252,72 +291,71 @@ public:
     // or by a thread inside the fault handler (lock, decompress, write,
     // mprotect, unlock: microseconds, but 2 of 200 forks under 8 faulting
     // threads landed inside) -- belongs to a thread that does not exist here.
-    // Only the forking thread does, and it holds none, so every held byte is
-    // cleared, owner too (a thread the child creates can reuse a parent
-    // thread's pthread_t, and heldByThisThread would then see itself).
-    // Reads a word per 8 pages over [0, n) and writes only the held ones, so
-    // the lock table's untouched pages stay shared with the parent. Returns
-    // how many were held. No thread is parked in the child, so the wait
-    // words need nothing.
+    // Only the forking thread does, and it holds none, so every held word is
+    // cleared, whoever's token it holds: a thread the child creates can be
+    // given the id a parent thread had, and heldByThisThread would then take
+    // that thread's stale lock for its own. (Upstream keeps the forking
+    // thread's locks and so has to tell the tokens apart, c2b2f86.) Reads a
+    // word per 2 pages over [0, n) and writes only the held ones, so the
+    // lock table's untouched pages stay shared with the parent. Returns how
+    // many were held. No thread is parked in the child, so the wait words
+    // need nothing. The forking thread's token is asked for again.
     size_t resetForFork(size_t n) {
-        static_assert(sizeof(std::atomic<uint8_t>) == 1, "the word scan reads one page lock per byte");
+        static_assert(sizeof(std::atomic<uint32_t>) == 4, "the word scan reads two page locks per word");
+        pageLockTokenResetForFork();
         if (n > num_pages_) n = num_pages_;
         size_t reset = 0;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(locks_);
         size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
+        for (; i + 2 <= n; i += 2) {
             uint64_t w;
-            std::memcpy(&w, raw + i, sizeof w);
+            std::memcpy(&w, raw + i * 4, sizeof w);
             if (w == 0) continue;
-            for (size_t k = i; k < i + 8; ++k) reset += resetOneForFork(k);
+            reset += resetOneForFork(i) + resetOneForFork(i + 1);
         }
         for (; i < n; ++i) reset += resetOneForFork(i);
         return reset;
     }
 
     void lock(size_t page_idx) {
-        std::atomic<uint8_t>& b = locks_[page_idx];
-        if (tryAcquire(b)) { owners_[page_idx] = pthread_self(); return; }
+        std::atomic<uint32_t>& b = locks_[page_idx];
+        const uint32_t me = pageLockToken() << 1;
+        if (tryAcquire(b, me)) return;
         for (;;) {
             // Read-spin (no RMW: the line stays shared while it is held).
             for (unsigned i = 0; i < kSpinBeforePark; ++i) {
-                if (b.load(std::memory_order_relaxed) == 0 && tryAcquire(b)) {
-                    owners_[page_idx] = pthread_self();
-                    return;
-                }
+                if (b.load(std::memory_order_relaxed) == 0 && tryAcquire(b, me)) return;
                 spinRelax();
             }
-            // Park. The word is read before the byte is marked: an unlock
-            // between the two sees the mark and changes the word.
+            // Park. The wait word is read before the lock word is marked: an
+            // unlock between the two sees the mark and changes the wait
+            // word, and one before the mark makes the CAS fail, because the
+            // lock word is then 0 or another holder's.
             std::atomic<uint32_t>& w = waitWord(page_idx);
             const uint32_t seq = w.load(std::memory_order_acquire);
-            if (b.exchange(2, std::memory_order_acquire) == 0) {
-                owners_[page_idx] = pthread_self();
-                return;
+            uint32_t cur = b.load(std::memory_order_relaxed);
+            if (cur == 0) {
+                if (tryAcquire(b, me)) return;
+                continue;
             }
+            if (!(cur & kParked) &&
+                !b.compare_exchange_strong(cur, cur | kParked, std::memory_order_acquire, std::memory_order_relaxed))
+                continue;
             park(w, seq);
         }
     }
 
     // Non-blocking lock attempt. Returns true if lock was acquired.
-    bool tryLock(size_t page_idx) {
-        if (!tryAcquire(locks_[page_idx])) return false;
-        owners_[page_idx] = pthread_self();
-        return true;
-    }
+    bool tryLock(size_t page_idx) { return tryAcquire(locks_[page_idx], pageLockToken() << 1); }
 
     size_t resetOneForFork(size_t i) {
         if (locks_[i].load(std::memory_order_relaxed) == 0) return 0;
-        owners_[i] = pthread_t{};
         locks_[i].store(0, std::memory_order_relaxed);
         return 1;
     }
 
     void unlock(size_t page_idx) {
-        // Clear owner before releasing the byte -- otherwise another thread
-        // can grab the lock, write a new owner, and then we'd clobber it.
-        owners_[page_idx] = pthread_t{};
-        if (locks_[page_idx].exchange(0, std::memory_order_release) == 2) {
+        if (locks_[page_idx].exchange(0, std::memory_order_release) & kParked) {
             std::atomic<uint32_t>& w = waitWord(page_idx);
             w.fetch_add(1, std::memory_order_release);
             unpark(w, 0x7fffffff);
@@ -331,17 +369,13 @@ public:
     // call lock() again -- that would self-deadlock on the non-recursive
     // lock. Returns true if THIS thread is the current lock owner.
     bool heldByThisThread(size_t page_idx) const {
-        // Read order: check the byte is set, then read owner. If the byte is
-        // clear, no one holds the lock; owner read is racy but irrelevant.
-        // If it is set and owner equals pthread_self(), it's us.
-        if (locks_[page_idx].load(std::memory_order_acquire) == 0) return false;
-        return pthread_equal(owners_[page_idx], pthread_self()) != 0;
+        return (locks_[page_idx].load(std::memory_order_acquire) >> 1) == pageLockToken();
     }
 
 private:
-    static bool tryAcquire(std::atomic<uint8_t>& b) {
-        uint8_t expected = 0;
-        return b.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
+    static bool tryAcquire(std::atomic<uint32_t>& b, uint32_t me) {
+        uint32_t expected = 0;
+        return b.compare_exchange_strong(expected, me, std::memory_order_acquire, std::memory_order_relaxed);
     }
 };
 

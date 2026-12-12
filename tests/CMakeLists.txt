@@ -70,6 +70,14 @@ smash_add_test(test_slab test_slab.cpp)
 smash_add_test(test_spinlock_park spinlock_park_test.cpp)
 target_link_libraries(test_spinlock_park PRIVATE Threads::Threads)
 set_tests_properties(test_spinlock_park PROPERTIES TIMEOUT 300)
+# The page lock word: owner token and parked bit in 32 bits a page, exclusion,
+# parking, fork (tests/page_lock_word_test.cpp; Linux: the token is the
+# thread's id there).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  smash_add_test(test_page_lock_word page_lock_word_test.cpp)
+  target_link_libraries(test_page_lock_word PRIVATE Threads::Threads)
+  set_tests_properties(test_page_lock_word PROPERTIES TIMEOUT 300)
+endif()
 # The compressor's worker count: ceil(CPU time the tick's phases needed /
 # tick interval), on a model of the tick loop (tests/worker_scaling_test.cpp,
 # issue #8).
