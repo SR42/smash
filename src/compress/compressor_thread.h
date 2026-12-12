@@ -1388,6 +1388,16 @@ class CompressorThread {
     std::atomic<uint16_t>* bucket_back_ = nullptr;
     std::atomic<uint16_t>* bucket_kept_ = nullptr;
     static constexpr size_t kBucketTableLen = kNumArenas * kTotalBucketsPerArena;
+    // What the coordinator's budget recompute publishes per bucket, for all
+    // workers (from upstream #153): the bucket's efficiency (bytes saved per
+    // microsecond x256; persisted as a warm-start hint) and the decision
+    // (SizeClassStats::BudgetHint) Phase 2 looks at before it claims a page.
+    // Written by the coordinator, read by every worker.
+    struct BucketPub {
+        Relaxed<uint16_t> efficiency_x256;
+        Relaxed<uint8_t> budget_decision_hint;   // 0 == kBudgetExplore
+    };
+    BucketPub* bucket_pub_ = nullptr;
     static_assert(kBucketTableLen < 65535, "page_bucket_ holds a stats index + 1 in 16 bits");
 
     // Cohort measurement (kMeasureCohorts).  Points to SmashHeap's CohortPage
@@ -1661,7 +1671,7 @@ class CompressorThread {
                 : static_cast<uint16_t>(cost_ema_x16[1]);
             out->cost_count_t0 = cost_count[0];
             out->cost_count_t1 = cost_count[1];
-            out->efficiency_x256 = efficiency_x256;
+            out->efficiency_x256 = 0;   // saveProfileFile fills it in from bucket_pub_
 
             // v6: thrash rate and tier selection
             setThrash(out, compress_count.load(std::memory_order_relaxed),
@@ -1701,11 +1711,8 @@ class CompressorThread {
             cost_ema_x16[1] = in.cost_ema_x16_t1;
             cost_count[0] = in.cost_count_t0 / 2;
             cost_count[1] = in.cost_count_t1 / 2;
-            // Carry budget efficiency across runs as a warm-start hint;
-            // recomputeMarginalEfficiency overwrites this once enough fresh
-            // data accumulates. Old v1 files store 0 here → treated as
-            // EXPLORE on first recompute, which matches cold-start.
-            efficiency_x256 = in.efficiency_x256;
+            // (in.efficiency_x256 goes to the shared bucket_pub_ table:
+            // loadProfileFile.)
             // v6: load stable_cold and best_tier for profile-driven optimization
             profile_stable_cold = in.stable_cold;
             setBestTier(in.best_tier);
@@ -1728,18 +1735,16 @@ class CompressorThread {
         // are advisory counters consumed by the periodic recompute.
         std::atomic<uint64_t> bytes_saved_total{0};
         std::atomic<uint64_t> time_cost_total_us{0};
-        // efficiency = bytes_saved / time_cost_us, in fixed-point ×256.
-        // Recomputed once per N ticks by recomputeMarginalEfficiency.
-        uint16_t efficiency_x256 = 0;
         // Runtime budget decision: 0=EXPLORE (force-compress while count<8),
         // 1=COMPRESS, 2=SKIP. Distinct from `persist_hint` (legacy persisted
         // always-skip flag) so the two checks compose without aliasing.
+        // The decision and the efficiency it comes from are one value per
+        // bucket for all workers: CompressorThread::bucket_pub_.
         enum BudgetHint : uint8_t {
             kBudgetExplore  = 0,
             kBudgetCompress = 1,
             kBudgetSkip     = 2,
         };
-        uint8_t budget_decision_hint = 0;  // == kBudgetExplore
 
         // v6 profile: thrash tracking for profile-driven cold detection
         std::atomic<uint32_t> compress_count{0};   // successful compressions
@@ -3555,7 +3560,7 @@ private:
                     size_t bidx_p = statsIndex(sp_p->arena_id, sc_p);
                     if (bidx_p < kBucketTableLen) {
                         auto& bs = worker.sc_stats[bidx_p];
-                        if (bs.budget_decision_hint == SizeClassStats::kBudgetSkip) {
+                        if (bucket_pub_[bidx_p].budget_decision_hint == SizeClassStats::kBudgetSkip) {
                             return 1;
                         }
                         if (bs.persist_hint == 1) {
@@ -10040,6 +10045,12 @@ private:
             eff_aggs_ = aggs;
         }
 
+        // Only a bucket with any signal gets an entry (n_aggs of them; from
+        // upstream #153): an entry per bucket wrote the whole table, 240 KB,
+        // at every recompute. A bucket without one has count 0 and no
+        // efficiency; its decision is EXPLORE, which is what it gets below
+        // if it ever had another.
+        size_t n_aggs = 0;
         for (size_t i = 0; i < total; ++i) {
             uint32_t cnt = 0;
             uint64_t bs = 0, tc = 0;
@@ -10051,51 +10062,47 @@ private:
             };
             forEachDefaultWorker(add);
             forEachNodeCompressWorker(add);
+            if (cnt == 0 && bs == 0 && tc == 0) {
+                auto& pub = bucket_pub_[i];
+                if (pub.budget_decision_hint.load() != SizeClassStats::kBudgetExplore)
+                    pub.budget_decision_hint = SizeClassStats::kBudgetExplore;
+                continue;
+            }
             uint32_t eff_x256 = 0;
             // Treat zero time_cost as "no signal" — let exploration keep going.
             if (tc > 0) {
                 uint64_t e = (bs * 256ULL) / tc;
                 eff_x256 = (e > 0xFFFFu) ? 0xFFFFu : static_cast<uint32_t>(e);
             }
-            aggs[i] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
+            aggs[n_aggs++] = BucketAgg{static_cast<uint32_t>(i), cnt, bs, tc, eff_x256};
         }
 
-        // Publish efficiency_x256 to every worker's view of each bucket so
-        // saveProfileFile can persist a sane warm-start hint.
-        //
-        // Both this and the hint below store a value only where it differs
-        // from what is there. A worker's table is zero pages nobody has
-        // touched (CompressWorker::sc_stats), and reading one maps the
-        // kernel's zero page; a store, even of the 0 already there, makes the
-        // page the process's own. Stored unconditionally, the eighth tick
-        // brought back every table of every worker (15 MiB for 16 workers).
-        for (size_t i = 0; i < total; ++i) {
-            const auto eff = static_cast<uint16_t>(aggs[i].efficiency_x256);
-            auto publish = [&](CompressWorker& worker) {
-                auto& s = worker.sc_stats[i];
-                if (s.efficiency_x256 != eff) s.efficiency_x256 = eff;
-            };
-            forEachDefaultWorker(publish);
-            forEachNodeCompressWorker(publish);
+        // Publish the efficiency (saveProfileFile persists it as a warm-start
+        // hint) and, below, the decision, to the one table every worker
+        // reads (bucket_pub_). They were fields of each worker's sc_stats,
+        // written for every bucket with signal into every worker's table,
+        // so the tables of workers that never compress were resident where
+        // any bucket had signal: 940 KiB of sc_stats under Redis on 8 CPUs.
+        // A store only where the value changes, as before.
+        for (size_t k = 0; k < n_aggs; ++k) {
+            const auto eff = static_cast<uint16_t>(aggs[k].efficiency_x256);
+            auto& pub = bucket_pub_[aggs[k].bidx];
+            if (pub.efficiency_x256.load() != eff) pub.efficiency_x256 = eff;
         }
 
         // Default decision when budget knob is unset: COMPRESS for every
         // bucket past exploration. Keeps behavior unchanged from legacy.
         auto setHint = [&](size_t i, uint8_t hint) {
-            auto set = [&](CompressWorker& worker) {
-                auto& s = worker.sc_stats[i];
-                if (s.budget_decision_hint != hint) s.budget_decision_hint = hint;
-            };
-            forEachDefaultWorker(set);
-            forEachNodeCompressWorker(set);
+            auto& pub = bucket_pub_[i];
+            if (pub.budget_decision_hint.load() != hint) pub.budget_decision_hint = hint;
         };
 
         if (budget_pct < 0 || budget_pct >= 100) {
-            for (size_t i = 0; i < total; ++i) {
-                uint8_t hint = (aggs[i].count < 8)
+            for (size_t k = 0; k < n_aggs; ++k) {
+                uint8_t hint = (aggs[k].count < 8)
                     ? SizeClassStats::kBudgetExplore
                     : SizeClassStats::kBudgetCompress;
-                setHint(i, hint);
+                setHint(aggs[k].bidx, hint);
             }
             return;
         }
@@ -10116,7 +10123,7 @@ private:
         // count >= 8 subset participates, so we expect << 1k entries.
         // Re-purpose `aggs` as the sort buffer by partitioning in-place.
         size_t n_rank = 0;
-        for (size_t i = 0; i < total; ++i) {
+        for (size_t i = 0; i < n_aggs; ++i) {
             if (aggs[i].count >= 8) {
                 if (n_rank != i) std::swap(aggs[n_rank], aggs[i]);
                 ++n_rank;
@@ -10156,7 +10163,7 @@ private:
             for (size_t i = 0; i < total; ++i) {
                 size_t bucket_in_arena = i % kTotalBucketsPerArena;
                 if (bucket_in_arena < kNumClasses) continue;  // slab bucket
-                uint8_t hint = worker(0).sc_stats[i].budget_decision_hint;
+                uint8_t hint = bucket_pub_[i].budget_decision_hint;
                 if (worker(0).sc_stats[i].count >= 8) ++n_rank_lg;
                 if (hint == SizeClassStats::kBudgetCompress) ++n_compress_lg;
                 else if (hint == SizeClassStats::kBudgetSkip) ++n_skip_lg;
@@ -11407,10 +11414,19 @@ public:
         return worker(worker_id).sc_stats[statsIndex(arena, sc)];
     }
     void saveProfileFileForTest() { saveProfileFile(); }
+    void loadProfileFileForTest() { loadProfileFile(); }
     // Test hook (test_compression's testLazyBucketStats): the periodic
     // recompute of every bucket's efficiency and budget hint, as the
     // coordinator runs it every kBudgetRecomputeEveryTicks ticks.
     void recomputeEfficiencyForTest() { recomputeMarginalEfficiency(); }
+    // The budget decision the recompute published for a bucket (one for all
+    // workers: bucket_pub_).
+    uint8_t budgetHintForTest(uint8_t arena, uint8_t sc) const {
+        return bucket_pub_[statsIndex(arena, sc)].budget_decision_hint;
+    }
+    uint16_t budgetEfficiencyForTest(uint8_t arena, uint8_t sc) const {
+        return bucket_pub_[statsIndex(arena, sc)].efficiency_x256;
+    }
 
     void init(VmRegion* vm, PageStateTable* states, PageLockTable* locks,
               CompressStore* store, CompressEngine* engine,
@@ -11545,6 +11561,7 @@ public:
         deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages, "deferred_queue_tick");
 
         // Per-bucket recompression EMA table (kNumArenas × kNumClasses entries).
+        bucket_pub_ = bootstrapArray<BucketPub>(kBucketTableLen, "bucket_pub");
         bucket_back_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_back");
         bucket_kept_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_kept");
 
@@ -11725,6 +11742,11 @@ public:
                 worker.sc_stats[i].deserialize(rec);
                 worker.sc_stats[i].persist_hint = rec.decision_hint;
             });
+            // The budget efficiency carries across runs as a warm-start
+            // hint; recomputeMarginalEfficiency replaces it once the bucket
+            // has signal of its own.
+            if (bucket_pub_ && i < kBucketTableLen && rec.efficiency_x256)
+                bucket_pub_[i].efficiency_x256 = rec.efficiency_x256;
         }
 
         // Optional dictionary section. Each record is
@@ -11785,6 +11807,7 @@ public:
             forEachDefaultWorker(visit);
             forEachNodeCompressWorker(visit);
             best->serialize(&mine[i]);
+            mine[i].efficiency_x256 = bucket_pub_ && i < kBucketTableLen ? bucket_pub_[i].efficiency_x256.load() : 0;
             SizeClassStats::setThrash(&mine[i], cc, dc);
         }
         uint32_t my_flags = 0;

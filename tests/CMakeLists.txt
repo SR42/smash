@@ -1662,6 +1662,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_fault_slot_lazy test_fault_slot_lazy_large_only PROPERTIES TIMEOUT 120)
 endif()
 
+# SMASH_TIME_BUDGET_PCT: a bucket the budget has decided to skip is not
+# compressed, and without the variable it is (time_budget_test.cpp).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(time_budget_test time_budget_test.cpp)
+  set_target_properties(time_budget_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(time_budget_test PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_time_budget_skip time_budget_test ARGS skip
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TIME_BUDGET_PCT=0")
+  smash_add_preload_test(test_time_budget_off time_budget_test ARGS off
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_time_budget_skip_large_only time_budget_test ARGS skip
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TIME_BUDGET_PCT=0")
+  smash_add_preload_test(test_time_budget_off_large_only time_budget_test ARGS off
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+  set_tests_properties(test_time_budget_skip test_time_budget_off test_time_budget_skip_large_only
+    test_time_budget_off_large_only PROPERTIES TIMEOUT 180)
+endif()
+
 # Calls after which a compressed page breaks what the application asked the
 # kernel for: fork advice, MADV_POPULATE_*, a userfaultfd of its own, io_uring
 # fixed buffers (hold_calls_test.cpp; agents/tests.md). On malloc'd memory in

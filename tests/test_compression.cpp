@@ -1205,8 +1205,38 @@ static void testInteriorBucketStats() {
     w0.decompress_count.store(80);
     w1.count = 64;
     w1.compress_count.store(100);
+    // And its budget efficiency: 1000 bytes saved for 100 us over the two
+    // workers is 10 bytes per microsecond, 2560 in the table's x256. The
+    // recompute publishes it to the one table all workers read, the save
+    // takes it from there, and a compressor that loads the file has it.
+    w0.bytes_saved_total.store(400);
+    w0.time_cost_total_us.store(30);
+    w1.bytes_saved_total.store(600);
+    w1.time_cost_total_us.store(70);
+    compressor.recomputeEfficiencyForTest();
+    CHECK(compressor.budgetEfficiencyForTest(kArena + 1, sc) == 2560,
+          "bucket stats: the recompute published efficiency %u for 1000 bytes in 100 us; want 2560",
+          compressor.budgetEfficiencyForTest(kArena + 1, sc));
 
     compressor.saveProfileFileForTest();
+    {
+        VmRegion vm2;
+        vm2.init(64 * kPageSize);
+        PageStateTable states2;
+        states2.init(vm2.totalPages());
+        PageLockTable locks2;
+        locks2.init(vm2.totalPages());
+        CompressStore store2;
+        store2.init();
+        CompressEngine engine2;
+        engine2.init();
+        CompressorThread loaded;
+        loaded.init(&vm2, &states2, &locks2, &store2, &engine2);
+        loaded.loadProfileFileForTest();   // start() does it
+        CHECK(loaded.budgetEfficiencyForTest(kArena + 1, sc) == 2560,
+              "bucket stats: a compressor that loaded the profile has efficiency %u for the bucket; want 2560",
+              loaded.budgetEfficiencyForTest(kArena + 1, sc));
+    }
     using Persist = std::remove_reference_t<decltype(w0)>::Persist;
     struct Header { uint32_t magic, version; uint16_t num_arenas, num_classes; uint32_t flags; };
     static_assert(sizeof(Header) == 16, "profile header layout");
@@ -1232,6 +1262,8 @@ static void testInteriorBucketStats() {
     CHECK(rec[0].thrash_rate == 255 && !rec[0].stable_cold,
           "bucket stats: profile saved thrash rate %u/255, stable_cold %u for a block restored whole; want 255, 0",
           rec[0].thrash_rate, rec[0].stable_cold);
+    CHECK(rec[1].efficiency_x256 == 2560, "bucket stats: profile saved efficiency %u for the bucket; want 2560",
+          rec[1].efficiency_x256);
     CHECK(rec[1].thrash_rate == 80 * 255 / 100 && !rec[1].stable_cold,
           "bucket stats: profile saved thrash rate %u/255, stable_cold %u with the counts on two workers; "
           "want %d, 0", rec[1].thrash_rate, rec[1].stable_cold, 80 * 255 / 100);
@@ -1464,28 +1496,37 @@ static bool testLazyBucketStats() {
           b.compress_count.load());
 
     // 4. The coordinator's periodic recompute looks at every bucket of every
-    // worker. It must write only what changes: one bucket here has enough
-    // samples to leave exploration, and its hint must reach every worker.
+    // worker. It must write into no worker's table, and into its own tables
+    // only for a bucket with samples: one bucket here has enough to leave
+    // exploration, and its decision is in the one table all workers read.
     compressor.bucketStatsForTest(0, 1, 2).count = 8;
     const long before_recompute = residentKb();
     compressor.recomputeEfficiencyForTest();
     const long recompute_grew = residentKb() - before_recompute;
     fprintf(stderr, "lazy stats: a recompute over %d workers' tables grew RSS by %ld KiB\n",
             kMaxCompressorWorkers, recompute_grew);
-    CHECK(!rss_known || recompute_grew < static_cast<long>(kMaxCompressorWorkers * table_kb / 8),
-          "lazy stats: the periodic recompute grew RSS by %ld KiB of %zu KiB of tables: it must store a "
-          "bucket's efficiency and hint only where they change, or the eighth tick touches every table",
-          recompute_grew, kMaxCompressorWorkers * table_kb);
-    const auto& first = compressor.bucketStatsForTest(0, 1, 2);
-    const auto& last = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, 1, 2);
-    const auto& other = compressor.bucketStatsForTest(kMaxCompressorWorkers - 1, 1, 3);
-    CHECK(first.budget_decision_hint == Stats::kBudgetCompress &&
-          last.budget_decision_hint == Stats::kBudgetCompress &&
-          other.budget_decision_hint == Stats::kBudgetExplore,
-          "lazy stats: after the recompute the sampled bucket's hint is %u in worker 0 and %u in the last "
-          "worker (want %u in both), and its neighbour's is %u (want %u)",
-          first.budget_decision_hint, last.budget_decision_hint, Stats::kBudgetCompress,
-          other.budget_decision_hint, Stats::kBudgetExplore);
+    // Half a page per worker: a store into each worker's table, as it was
+    // until the decision moved to one shared table, is a page for each
+    // (128 KiB here), and an entry for every bucket in the recompute's own
+    // table is 240 KiB. Measured: 8 KiB or less.
+    const long recompute_cap_kb = kMaxCompressorWorkers * 2;
+    CHECK(!rss_known || recompute_grew < recompute_cap_kb,
+          "lazy stats: the periodic recompute grew RSS by %ld KiB (cap %ld; the workers' tables are %zu KiB): "
+          "it must write nothing for a bucket without samples and nothing into a worker's table",
+          recompute_grew, recompute_cap_kb, kMaxCompressorWorkers * table_kb);
+    const unsigned sampled = compressor.budgetHintForTest(1, 2);
+    const unsigned other = compressor.budgetHintForTest(1, 3);
+    CHECK(sampled == Stats::kBudgetCompress && other == Stats::kBudgetExplore,
+          "lazy stats: after the recompute the sampled bucket's decision is %u (want %u) and its "
+          "neighbour's is %u (want %u)",
+          sampled, static_cast<unsigned>(Stats::kBudgetCompress), other,
+          static_cast<unsigned>(Stats::kBudgetExplore));
+    // A bucket that has lost its samples goes back to exploring.
+    compressor.bucketStatsForTest(0, 1, 2).count = 0;
+    compressor.recomputeEfficiencyForTest();
+    CHECK(compressor.budgetHintForTest(1, 2) == Stats::kBudgetExplore,
+          "lazy stats: a bucket with no samples left keeps the decision %u (want %u, explore)",
+          static_cast<unsigned>(compressor.budgetHintForTest(1, 2)), static_cast<unsigned>(Stats::kBudgetExplore));
     return rss_known;
 }
 
