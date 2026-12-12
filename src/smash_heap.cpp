@@ -1501,8 +1501,15 @@ struct SmashRedirect : alloc8::HeapRedirect<smash::SmashHeap> {
 // before. Keeping the fallbacks out of line lets the fast path run without
 // saving callee-saved registers.
 struct SmashFastRedirect : SmashRedirect {
-    [[gnu::noinline]] static void* mallocFull(size_t sz) { return SmashRedirect::malloc(sz); }
-    [[gnu::noinline]] static void freeFull(void* p) { SmashRedirect::free(p); }
+    // On a cache line each, like the lean entries and LargeAlloc's two:
+    // every malloc and free past the small sizes goes through them, and
+    // where the linker put them was 8 ns of a 64 KiB malloc+free pair (36.3
+    // ns with the two 48 and 32 bytes into a line, 43.6 at 32 and 16, 35.3
+    // at 0 and 0; agents/performance.md, "Large-block entries on a line").
+    [[gnu::noinline]] __attribute__((aligned(64))) static void* mallocFull(size_t sz) {
+        return SmashRedirect::malloc(sz);
+    }
+    [[gnu::noinline]] __attribute__((aligned(64))) static void freeFull(void* p) { SmashRedirect::free(p); }
 
     // SmashHeap::noteBlockOnHeldPages for a block the lean malloc handed out:
     // a recycled slot on a page the compressor holds is marked, so the

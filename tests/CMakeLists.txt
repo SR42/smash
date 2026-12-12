@@ -1141,6 +1141,30 @@ foreach(_rr_mode fault drain prefetch)
   endforeach()
 endforeach()
 
+# A fork child runs its own compressor (from upstream #164): started again at
+# the child's first thread, or, in a child that never creates one, at an
+# allocation once the child is 100 ms old; not before that (short), and not
+# at an allocation made from inside libc (libc).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fork_child_compressor_test fork_child_compressor_test.cpp)
+  set_target_properties(fork_child_compressor_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(fork_child_compressor_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  add_dependencies(fork_child_compressor_test smash)
+  foreach(lo 0 1)
+    if(lo)
+      set(_sfx _large_only)
+    else()
+      set(_sfx "")
+    endif()
+    foreach(how thread nothread short libc)
+      smash_add_preload_test(test_fork_child_compressor_${how}${_sfx} fork_child_compressor_test
+        ARGS ${how}
+        ENV "SMASH_LARGE_ONLY=${lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 90)
+    endforeach()
+  endforeach()
+endif()
+
 # A fault smash declines is handled on the faulting thread only (from upstream
 # #166). chain: the application's own handled faults (siglongjmp probes,
 # SIGSEGV it sends itself) run beside smash faults on other threads, and the

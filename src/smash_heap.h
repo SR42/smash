@@ -648,6 +648,11 @@ struct StdioBufferCaller {
 
 extern StdioBufferCaller g_stdio_buffer_caller;
 
+#if defined(__GLIBC__)
+// A function of the dynamic loader's, for its image (SmashHeap::calledFromLibc).
+extern "C" void* __tls_get_addr(void*);
+#endif
+
 // The arena callsiteArena() returns for that range: no slab, the system
 // allocator. Decided where the call site's arena is computed and memoized, so
 // malloc's fast path pays one compare of a value it already has; a range
@@ -1435,6 +1440,25 @@ private:
     bool compression_inited_ = false;
     std::atomic<bool> compression_started_{false};
     std::atomic<int> warmup_count_{0};
+    // Fork child only (from upstream #164): set by resetForFork(), taken by
+    // an allocation at least kForkRespawnDelayNs after the fork, which
+    // starts the compressor again (respawnAfterFork()).
+    std::atomic<bool> fork_respawn_pending_{false};
+    std::atomic<uint64_t> fork_respawn_at_ns_{0};
+    // A child that execs or exits at once pays for no thread (upstream: fork
+    // + one 1 MiB malloc + _exit, p50 1.13 -> 1.62 ms when the first
+    // allocation restarted it). Pages go cold over seconds, so a child that
+    // lives loses nothing by the delay.
+    static constexpr uint64_t kForkRespawnDelayNs = 100'000'000;
+    static uint64_t coarseNs() {
+        timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+        return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000u + static_cast<uint64_t>(ts.tv_nsec);
+    }
 
     static inline SmashHeap* s_external_self_ = nullptr;
 
@@ -1464,8 +1488,55 @@ private:
             return v && v[0] == '1';
         }();
         if (no_compressor) return;
+        // The image table, for calledFromLibc in a fork child: built here,
+        // in a process that is starting, and not from the child's allocation
+        // path (large-only mode never builds it for routing).
+        if (!image_table_.load(std::memory_order_acquire)) rebuildImageTable();
         fault_handler_.start(faultCallback, this);
         compressor_.start();
+    }
+
+    // The compressor of a fork child that has not created a thread (a
+    // preforked worker, a postgres backend, a Redis/Valkey BGSAVE child),
+    // from upstream #164. Called from malloc() and mallocSlow() with no lock
+    // of smash's held. The child's thread-cache hits would never get here (a
+    // BGSAVE child recycles the same small objects for its whole life), so
+    // resetForFork() also closes this thread's lean entries (g_fast_tc)
+    // until the restart.
+    //
+    // This branch's: not for an allocation glibc or the loader makes.
+    // startCompression() calls pthread_create, and an allocation made from
+    // inside glibc can be made with one of the locks pthread_create takes
+    // held, or half-way through the tables it reads: the first of them in
+    // such a child is often pthread_create's own, for the new thread's dtv,
+    // and that thread's threadInit starts the compressor anyway. (The
+    // allocation path calls no libc function that takes a lock its caller
+    // can hold: computeThreadStackBase, CLAUDE.md.) The flag stays set and
+    // the next allocation from the application's own code takes it.
+    [[gnu::noinline, gnu::cold]] void respawnAfterFork(uintptr_t caller_ra) {
+        if (!compression_started_.load(std::memory_order_acquire)) {
+            if (coarseNs() < fork_respawn_at_ns_.load(std::memory_order_relaxed)) return;   // too early
+            if (calledFromLibc(caller_ra)) return;
+        }
+        if (!fork_respawn_pending_.exchange(false, std::memory_order_acq_rel)) return;
+        startCompression();   // nothing if a thread's threadInit already did
+        if (ThreadCache* tc = currentThreadCache(); tc && leanEntriesAllowed()) g_fast_tc = tc;
+    }
+
+    // Whether `ra` is code of libc's or of the dynamic loader's, by the
+    // image table as it stands (no rebuild, no loader call: an address in no
+    // image known yet counts as the application's).
+    bool calledFromLibc(uintptr_t ra) const {
+#if defined(__GLIBC__)
+        const ImageTable* t = image_table_.load(std::memory_order_acquire);
+        const uintptr_t base = findImageBase(t, ra);
+        if (!base) return false;
+        return base == findImageBase(t, g_stdio_buffer_caller.lo) ||
+               base == findImageBase(t, reinterpret_cast<uintptr_t>(&__tls_get_addr));
+#else
+        (void)ra;
+        return false;
+#endif
     }
 
 public:
@@ -1488,10 +1559,12 @@ public:
     //   thread that no longer exists.
     // parent:  resume normal ticks.
     // child:   reset thread bookkeeping and mark compression not-started so it
-    //   respawns LAZILY on the child's next thread creation (threadInit) — NOT
-    //   synchronously here. Inherited PageState is left alone: COMPRESSED pages
-    //   stay decompressible-on-fault because the compressed bytes live in
-    //   BootstrapAlloc memory mapped CoW.
+    //   respawns LAZILY, outside this handler: on the child's first thread
+    //   creation (threadInit), or on an allocation from the application's
+    //   code once the child is kForkRespawnDelayNs old (respawnAfterFork),
+    //   whichever comes first. Inherited PageState is left alone: COMPRESSED
+    //   pages stay decompressible-on-fault because the compressed bytes live
+    //   in BootstrapAlloc memory mapped CoW.
     //
     // Why not respawn the compressor here: startCompression() calls
     // pthread_create(), which alloc8 interposes and routes through xxmalloc ->
@@ -1508,8 +1581,9 @@ public:
     // non-allocating and fork+exec children deadlock-free while still restoring
     // the compressor for children that go on to do threaded work (the
     // multiprocessing/worker case 8c11ee79 targeted). A child that persists
-    // single-threaded and only allocates gets no compressor until issue #61's
-    // full prepare-side quiesce lands — strictly safer than deadlocking.
+    // single-threaded and only allocates got no compressor until the
+    // prepare-side quiesce below was there; since upstream #164 it gets one
+    // at an allocation once it is 100 ms old (respawnAfterFork).
     // fork(): the prepare handler pauses the compressor's tick and takes every
     // allocator lock (util/fork_locks.h); the parent handler releases them,
     // the child handler re-initialises them. Before, only the tick was paused
@@ -1601,9 +1675,15 @@ public:
         // safely and only deadlocked at the subsequent startCompression()).
         vm_region_.resetDecommitThreadForFork();
         compressor_.resetForFork();
-        // Mark not-started; threadInit() respawns on the child's next thread
-        // creation, on a clean stack rather than inside this atfork handler.
+        // Mark not-started. The compressor starts again outside this atfork
+        // handler: at the child's first thread creation (threadInit), or at
+        // an allocation once the child is 100 ms old (respawnAfterFork).
         compression_started_.store(false, std::memory_order_release);
+        fork_respawn_at_ns_.store(coarseNs() + kForkRespawnDelayNs, std::memory_order_relaxed);
+        fork_respawn_pending_.store(true, std::memory_order_release);
+        // This thread, the child's only one, allocates through malloc()
+        // until respawnAfterFork() opens the lean entries again.
+        g_fast_tc = nullptr;
     }
 
     // Stop compressor and drain compressed pages back to PROT_RW. Called
@@ -2039,6 +2119,13 @@ public:
             return nullptr;
         }
 
+        if (fork_respawn_pending_.load(std::memory_order_relaxed)) [[unlikely]] {
+            // The call site first: the restart allocates, and the hint is
+            // the last allocation's.
+            if (!caller_ra) caller_ra = appCallerRA();
+            respawnAfterFork(caller_ra);
+        }
+
         if (isCompressOnlyMode()) {
             // During early init, g_system_alloc may not be resolved yet
             if (!g_system_alloc.malloc) return nullptr;
@@ -2153,6 +2240,7 @@ public:
         // entry (see appCallerRA()).
         uintptr_t caller_ra = appCallerRA();
         const uintptr_t frame = takeArenaEntryFrame(currentStackPointer());
+        if (fork_respawn_pending_.load(std::memory_order_relaxed)) [[unlikely]] respawnAfterFork(caller_ra);
         if (fullMallocPath() && size > 0 && size <= kMaxSmallSize) [[likely]] {
             uint8_t sc = sizeToClass(size);
             if (ThreadCache* tc = currentThreadCache()) [[likely]] {

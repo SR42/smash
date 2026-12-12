@@ -1520,6 +1520,18 @@ and `mallocSlow` have a bad position of their own, was not separated: they
 sat 0, 32 and 16 bytes into a line (`mallocFull`), 48 in all three builds
 (`freeFull`), and the result followed the two that are pinned now.
 
+**`mallocFull` and `freeFull` do have a bad position of their own
+(2026-12-12).** The port of upstream #164 added a load and a branch to
+`SmashHeap::malloc` and `mallocSlow`, and `mid64k` went from 36.3 to 43.6 ns
+as built (9 interleaved runs, no overlap) while the two builds with
+`-falign-functions=64` measured 35.15 and 35.23. `LargeAlloc`'s two entries
+were on a line in all of them. What had moved was `mallocFull`, from 48 to
+32 bytes into its line, and `freeFull`, from 32 to 16. With those two
+declared `aligned(64)` the as-built library measures 35.3 ns; `mallocSlow`
+on a line as well changes nothing (35.3). Both are pinned now and
+`test_large_entry_align` reads them too. Larson did not follow (130.8,
+133.3, 135.5, 134.6 over the four builds, ranges overlapping).
+
 **SQLite's cold p99 moves the same way.** `bench_sqlite`'s p99 of a query
 that meets compressed pages read 92.5, 85.5 and 89-92 us in the gates of
 three consecutive steps, none of which changed the fault path. Nine
