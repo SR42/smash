@@ -129,10 +129,11 @@ static void testPageLockTable() {
     plt.unlock(1);
 }
 
-// The external-page hash (from upstream #141): tracking a few thousand
-// pages of one mapping must not make a page of the 32 MiB table resident
-// for each of them, which it did while every page was hashed by itself;
-// lookups and untracking still work.
+// The external-page directory: tracking a few thousand pages of one mapping
+// makes a table page resident for each 1024 of them (a radix tree, from
+// upstream #153). It was a hash: one table page per tracked page while every
+// page was hashed by itself, one per 64 once a 64-page group took one place
+// (upstream #141). Lookups and untracking still work.
 static void testTrackHashLocality() {
     VmRegion vm;
     if (!vm.init(64 * kPageSize)) { CHECK(false, "init"); return; }
@@ -141,16 +142,19 @@ static void testTrackHashLocality() {
     CHECK(r != MAP_FAILED, "reserve");
     if (r == MAP_FAILED) return;
     const uintptr_t base = reinterpret_cast<uintptr_t>(r);
-    const size_t before = vm.trackHashResidentBytes();
+    const size_t before = vm.trackDirResidentBytes();
     for (size_t i = 0; i < kN; ++i)
         CHECK(vm.trackExternalPage(base + i * kPageSize) != 0, "track page %zu", i);
-    const size_t grown = vm.trackHashResidentBytes() - before;
+    const size_t grown = vm.trackDirResidentBytes() - before;
     const size_t os_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    fprintf(stderr, "vm_region: tracking %zu pages made %zu bytes (%zu OS pages) of the hash resident\n", kN,
+    fprintf(stderr, "vm_region: tracking %zu pages made %zu bytes (%zu OS pages) of the directory resident\n", kN,
             grown, grown / os_page);
-    CHECK(grown > 0, "the hash's resident bytes did not move: the count is not working");
-    // At least 32 tracked pages for each resident page of the table.
-    CHECK(grown / os_page <= kN / 32, "tracking %zu pages made %zu bytes of the hash table resident", kN, grown);
+    CHECK(grown > 0, "the directory's resident bytes did not move: the count is not working");
+    // 4096 pages in a row are in 4 or 5 second-level pages (one more where
+    // the run crosses a table's end), and the first level takes one or two.
+    // The grouped hash took 64.
+    CHECK(grown / os_page <= 8, "tracking %zu pages in a row made %zu bytes of the directory resident; want 8 "
+          "pages at most", kN, grown);
     for (size_t i = 0; i < kN; ++i) {
         const size_t idx = vm.pageIndex(base + i * kPageSize);
         CHECK(idx >= vm.contigPages() && vm.pageAddress(idx) == reinterpret_cast<void*>(base + i * kPageSize),
@@ -162,8 +166,78 @@ static void testTrackHashLocality() {
     munmap(r, kN * kPageSize);
 }
 
+// The tracking directory is a radix tree with 2^16-page L2 tables: pages on
+// both sides of an L2 boundary, far apart in the address space, must track,
+// look up, untrack and re-track independently.
+static void testTrackDirBoundaries() {
+    VmRegion vm;
+    if (!vm.init(64 * kPageSize)) { CHECK(false, "init"); return; }
+    const size_t span = (size_t{3} << 16) * kPageSize;  // three L2 tables' worth
+    void* r = mmap(nullptr, span, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    CHECK(r != MAP_FAILED, "reserve");
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r);
+    // First page at or after an L2 boundary inside the reservation.
+    const uintptr_t l2_bytes = (uintptr_t{1} << 16) * kPageSize;
+    const uintptr_t edge = (base + l2_bytes - 1) & ~(l2_bytes - 1);
+    const uintptr_t pages[] = {edge - 2 * kPageSize, edge - kPageSize, edge, edge + kPageSize,
+                               edge + l2_bytes - kPageSize, edge + l2_bytes};
+    size_t idx[6];
+    for (int i = 0; i < 6; ++i) {
+        idx[i] = vm.trackExternalPage(pages[i]);
+        CHECK(idx[i] >= vm.contigPages(), "track boundary page %d", i);
+        CHECK(vm.trackExternalPage(pages[i]) == idx[i], "re-track returns the same index, page %d", i);
+    }
+    for (int i = 0; i < 6; ++i) {
+        CHECK(vm.pageIndex(pages[i]) == idx[i], "lookup boundary page %d", i);
+        CHECK(vm.pageAddress(idx[i]) == reinterpret_cast<void*>(pages[i]), "reverse map page %d", i);
+        for (int k = 0; k < i; ++k) CHECK(idx[k] != idx[i], "distinct indices %d/%d", k, i);
+    }
+    CHECK(!vm.contains(edge + 2 * kPageSize), "untracked neighbour is not contained");
+    CHECK(vm.untrackExternalPage(pages[2], true) == idx[2], "untrack returns the index");
+    CHECK(!vm.contains(pages[2]) && vm.contains(pages[1]) && vm.contains(pages[3]), "untrack is per page");
+    CHECK(vm.untrackExternalPage(pages[2], true) == 0, "second untrack is a no-op");
+    const size_t again = vm.trackExternalPage(pages[2]);
+    CHECK(again == idx[2], "recycled slot is reused (%zu vs %zu)", again, idx[2]);
+    munmap(r, span);
+}
+
+// The slot budget (4 GiB of live tracked memory). With every slot taken a
+// page that is tracked already still answers with its index, a new page is
+// refused without a table being made for it, and a slot given back by an
+// untrack is taken by the next page.
+static void testTrackBudget() {
+    VmRegion vm;
+    if (!vm.init(64 * kPageSize)) { CHECK(false, "init"); return; }
+    const size_t budget = vm.totalPages() - vm.contigPages();
+    const size_t extra = 16;
+    void* r = mmap(nullptr, (budget + extra) * kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(r != MAP_FAILED, "reserve");
+    if (r == MAP_FAILED) return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r);
+    size_t tracked = 0;
+    for (size_t i = 0; i < budget; ++i) tracked += vm.trackExternalPage(base + i * kPageSize) != 0;
+    CHECK(tracked == budget, "%zu of %zu pages tracked within the budget", tracked, budget);
+    const size_t first = vm.pageIndex(base);
+    const size_t last = vm.pageIndex(base + (budget - 1) * kPageSize);
+    CHECK(first >= vm.contigPages() && last >= vm.contigPages() && first != last, "lookups at the budget's ends");
+    size_t refused = 0;
+    for (size_t i = 0; i < extra; ++i) refused += vm.trackExternalPage(base + (budget + i) * kPageSize) == 0;
+    CHECK(refused == extra, "%zu of %zu pages past the budget were refused", refused, extra);
+    CHECK(!vm.contains(base + budget * kPageSize), "a page past the budget is contained");
+    CHECK(vm.trackExternalPage(base) == first && vm.trackExternalPage(base + (budget - 1) * kPageSize) == last,
+          "with the budget spent a tracked page no longer answers with its index");
+    CHECK(vm.untrackExternalPage(base + 5 * kPageSize, true) != 0, "untrack within a full budget");
+    const size_t reused = vm.trackExternalPage(base + budget * kPageSize);
+    CHECK(reused >= vm.contigPages() && vm.pageAddress(reused) == reinterpret_cast<void*>(base + budget * kPageSize),
+          "the slot an untrack gave back was not taken by the next page (index %zu)", reused);
+    CHECK(vm.externalLivePages() == budget, "%zu live external pages, want %zu", vm.externalLivePages(), budget);
+    munmap(r, (budget + extra) * kPageSize);
+}
+
 int main() {
     testTrackHashLocality();
+    testTrackDirBoundaries();
+    testTrackBudget();
     testBasicAlloc();
     testContains();
     testReleaseAndReuse();

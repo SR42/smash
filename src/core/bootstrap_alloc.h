@@ -58,7 +58,7 @@ class BootstrapAlloc {
     // arrays), recorded so that resident() can count them (from upstream
     // #134). Never unmapped. Past kMaxDirect they are not recorded, and the
     // RSS breakdown reports them under "other".
-    static constexpr size_t kMaxDirect = 256;
+    static constexpr size_t kMaxDirect = 1024;
     struct Direct { std::atomic<char*> base{nullptr}; size_t len = 0; uint64_t item = 0; };
     Direct direct_[kMaxDirect];
     std::atomic<size_t> num_direct_{0};

@@ -24,7 +24,7 @@ interposers in `src/linux_syscall_wrappers.cpp` and `src/smash_heap.cpp`
 ## Indices
 
 In full mode the VmRegion keeps the contiguous arena (indices
-`0 .. contig_pages_-1`) and a hash of external pages (indices
+`0 .. contig_pages_-1`) and a directory of external pages (indices
 `contig_pages_ .. contig_pages_ + kTrackMaxPages - 1`), so the page-state and
 lock tables and every per-page array of the compressor cover both.
 `committedPages()` is the high-water mark across both; `pageIndex(addr)` is 0
@@ -33,17 +33,44 @@ is not in use. External indices are **not in address order**: anything that
 walks neighbours (`restoreWholeVma`, `inaccessibleNeighbors`, batched
 `mprotect`) is the arena's, and the external case needs its own code.
 
-The hash places a 64-page group of addresses together, its pages in adjacent
-slots (`trackHashSlot`, from upstream #141). Each page used to be hashed by
-itself, and every tracked page then made 4 KiB of the 32 MiB table resident:
-16 MiB for 4096 pages of one mapping, 256 KiB now (`test_vm_region`); upstream
-measured 21 MB of extra metadata on RocksDB's 4.7K external pages.
+The directory is a two-level radix tree keyed by page number (`trkSlot`,
+from upstream #153): a first level of 2^20 pointers (8 MiB of address space,
+demand-zero), one per 2^16 pages, and second-level tables of 2^16 32-bit
+indices (256 KiB each, mapped at first use, never unmapped). One 4 KiB table
+page serves 1024 consecutive pages, a lookup is two dependent loads, and an
+untracked page leaves a zero, not a tombstone. A second-level table is made
+under `trk_l2_lock_`, a leaf lock in the fork lock set.
+
+Before that it was an open-addressed hash of 16-byte entries, 32 MiB of
+address space. Each page was hashed by itself at first, and every tracked
+page made 4 KiB of the table resident (16 MiB for 4096 pages of one mapping;
+upstream measured 21 MB of extra metadata on RocksDB's 4.7K external pages);
+then a 64-page group of addresses took one place (upstream #141), a table
+page per group. All of smash's metadata resident
+(`smash_rss_part_bytes{part="metadata"}`) with every tracked page written
+once, the commit before and this one:
+
+| tracked as | hash, by group | radix tree |
+|---|---|---|
+| 4096 pages in a row | 0.86 MiB | 0.63 MiB |
+| 47 extents of 8 MiB, 16 MiB apart (96 256 pages) | 7.63 | 2.13 |
+| 1500 extents of 64 pages, 512 KiB apart (96 000) | 7.62 | 2.50 |
+| 1500 extents of 64 pages, 8 MiB apart (96 000) | 7.47 | 7.62 |
+
+The directory itself, from a `-DSMASH_DEBUG_STATS=ON` build: the hash 5.99
+MiB in the last line's layout; the tree 6.14 MiB there, 0.77 MiB in the
+third and 0.39 MiB in the second (`test_vm_region` holds the first line:
+256 KiB against 24). The last line is the tree's worst case, every extent
+in a 4 MiB stretch of its own. Registering the 96 000 pages takes what it
+did (177-207 ms for map and first touch, either way). An arena past 16 TiB leaves external
+tracking off: an entry is a 32-bit index.
 
 `kTrackMaxPages` is 4 GiB of **live** tracked memory (1M slots at 4 KiB). It
 was 128K slots that were never given back: a process that maps and unmaps
 1 MiB arenas (CPython) used them up, and tracking ended for the rest of the
-run. Slots of untracked pages go on a free list now; the hash reuses
-tombstones and clears a run of them that ends at an empty slot. Track, untrack
+run. Slots of untracked pages go on a free list now. With every slot taken, a
+page that is tracked already still answers with its index and a new one is
+refused before a table is made for it. Track, untrack
 and recycle are serialized by `track_lock_` (a leaf lock, taken on the
 interposer paths only, and in the fork lock set); lookups from the fault
 handler and the compressor take no lock. Every per-page table is demand-zero,

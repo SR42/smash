@@ -490,32 +490,59 @@ class VmRegion {
     // not cumulative mmap traffic (CPython arena churn used to exhaust a
     // non-recycled budget and silently end tracking for the rest of the run).
     static constexpr size_t kTrackMaxPages = (size_t{4} << 30) / kPageSize;
-    static constexpr size_t kTrackHashCap  = 2 * kTrackMaxPages;  // 2x headroom
-    static constexpr size_t kTrackHashMask = kTrackHashCap - 1;
-    static constexpr int kTrackHashBits = __builtin_ctzll(kTrackHashCap);
-    static_assert((kTrackHashCap & kTrackHashMask) == 0, "hash cap must be a power of 2");
-    static constexpr uintptr_t kTombstone = ~uintptr_t{0};
-    // A 64-page group of addresses hashes to one place, and its pages take
-    // adjacent slots there (from upstream #141). With every page hashed by
-    // itself, a mapping's pages were spread over the whole 32 MiB table and
-    // each tracked page made 4 KiB of it resident: RocksDB, some 4.7K
-    // external pages over its run, carried 21 MB more of smash's metadata
-    // under SMASH_TRACK_EXTERNAL=1 (upstream's measurement). A group is
-    // 1 KiB of table, and the lookup of a neighbour finds the same cache
-    // lines. Larger groups make colliding groups probe further.
-    static constexpr int kTrackGroupBits = 6;
-    static size_t trackHashSlot(uintptr_t key) {
-        const size_t group = static_cast<size_t>((key >> kTrackGroupBits) * 0x9E3779B97F4A7C15ULL) >>
-                             (64 - (kTrackHashBits - kTrackGroupBits));
-        return (group << kTrackGroupBits) | (key & ((uintptr_t{1} << kTrackGroupBits) - 1));
+    // Page number → index: a two-level radix tree (from upstream #153). The
+    // first level has one entry per 2^16 pages, a pointer to a second-level
+    // table that holds the index of each of its pages (0: not tracked). A
+    // second-level table is a demand-zero mapping made at first use, so what
+    // is resident follows the tracked pages: one 4 KiB table page for 1024
+    // consecutive pages, however the mappings are spread. It was an
+    // open-addressed hash, 32 MiB of 16-byte entries, in which a 64-page
+    // group of addresses took one place (upstream #141; hashed page by page
+    // before that, 4 KiB of table per tracked page): one table page per
+    // group, 16 times what the tree takes for a mapping tracked whole.
+    // A lookup is two dependent loads and never probes, and untracking
+    // leaves no tombstone.
+    static constexpr int kTrkL2Bits = 16;
+    static constexpr size_t kTrkL2Size = size_t{1} << kTrkL2Bits;
+    static constexpr size_t kTrkL1Size = size_t{1} << (kAddressBits - kPageShift - kTrkL2Bits);
+    using TrkL2 = std::atomic<uint32_t>;
+    std::atomic<TrkL2*>* trk_l1_ = nullptr;
+    // Serializes the making of second-level tables. A leaf: taken with or
+    // without track_lock_, and nothing is taken under it.
+    Spinlock trk_l2_lock_;
+    // The second-level tables made, for trackDirResidentBytes() (tests).
+    static constexpr size_t kTrkL2Listed = 256;
+    std::atomic<TrkL2*> trk_l2_list_[kTrkL2Listed] = {};
+    std::atomic<size_t> trk_l2_count_{0};
+
+    // The entry of page number `key`, or null: no table yet (and !create),
+    // or a key past the address space the tree covers.
+    TrkL2* trkSlot(uintptr_t key, bool create) {
+        const size_t l1 = key >> kTrkL2Bits;
+        if (l1 >= kTrkL1Size || !trk_l1_) return nullptr;
+        TrkL2* tbl = trk_l1_[l1].load(std::memory_order_acquire);
+        if (!tbl) {
+            if (!create) return nullptr;
+            LockGuard g(trk_l2_lock_);
+            tbl = trk_l1_[l1].load(std::memory_order_relaxed);
+            if (!tbl) {
+                tbl = static_cast<TrkL2*>(BootstrapAlloc::instance().allocateZeroed(
+                    kTrkL2Size * sizeof(TrkL2), alignof(TrkL2), "track_dir_l2"));
+                if (!tbl) return nullptr;
+                trk_l1_[l1].store(tbl, std::memory_order_release);
+                const size_t n = trk_l2_count_.fetch_add(1, std::memory_order_relaxed);
+                if (n < kTrkL2Listed) trk_l2_list_[n].store(tbl, std::memory_order_release);
+            }
+        }
+        return &tbl[key & (kTrkL2Size - 1)];
+    }
+    const TrkL2* trkSlotIfAny(uintptr_t key) const {
+        const size_t l1 = key >> kTrkL2Bits;
+        if (l1 >= kTrkL1Size || !trk_l1_) return nullptr;
+        const TrkL2* tbl = trk_l1_[l1].load(std::memory_order_acquire);
+        return tbl ? &tbl[key & (kTrkL2Size - 1)] : nullptr;
     }
 
-    struct TrackEntry {
-        std::atomic<uintptr_t> key{0};  // page addr >> kPageShift; 0 = empty/freed
-        std::atomic<size_t> idx{0};
-    };
-
-    TrackEntry* track_hash_ = nullptr;
     uintptr_t* track_reverse_ = nullptr;  // idx → page_addr (page-aligned)
 
     // Full-mode external-page bookkeeping. The contiguous arena uses
@@ -555,41 +582,32 @@ class VmRegion {
     std::atomic<uint16_t>* page_tag_ = nullptr;
 
     size_t lookupIdx(uintptr_t addr) const {
-        if (!track_hash_) return 0;
         uintptr_t key = addr >> kPageShift;
         if (key == 0) return 0;
-        size_t slot = trackHashSlot(key);
-        for (size_t i = 0; i < kTrackHashCap; ++i) {
-            size_t s = (slot + i) & kTrackHashMask;
-            // acquire: pairs with trackExternalPage's key release-store, which
-            // follows the idx store (a reused tombstone slot changes idx).
-            uintptr_t existing = track_hash_[s].key.load(std::memory_order_acquire);
-            if (existing == key)
-                return track_hash_[s].idx.load(std::memory_order_acquire);
-            if (existing == 0)
-                return 0;
-        }
-        return 0;
+        // acquire: pairs with the release store that publishes the index
+        // after its reverse-map entry.
+        const TrkL2* e = trkSlotIfAny(key);
+        return e ? e->load(std::memory_order_acquire) : 0;
     }
 
 public:
     bool init(size_t region_size) {
         tracking_mode_ = isCompressOnlyMode();
 
-        // Both modes use the tracking hash:
+        // Both modes use the tracking directory:
         //   - compress-only mode: it IS the page directory.
         //   - full mode: it tracks application-direct mmap / Mach VM
         //     allocations alongside the contiguous arena.
         // allocateZeroed uses direct mmap for large allocs → demand-paged,
-        // zero RSS until first access. TrackEntry's default state is all-zero
-        // (key=0 means empty), so no explicit initialization needed.
-        track_hash_ = static_cast<TrackEntry*>(
+        // zero RSS until first access; all zero is "nothing tracked".
+        trk_l1_ = static_cast<std::atomic<TrkL2*>*>(
             BootstrapAlloc::instance().allocateZeroed(
-                kTrackHashCap * sizeof(TrackEntry), 64));
+                kTrkL1Size * sizeof(std::atomic<TrkL2*>), alignof(std::atomic<TrkL2*>), "track_dir_l1"));
         track_reverse_ = static_cast<uintptr_t*>(
             BootstrapAlloc::instance().allocateZeroed(
-                kTrackMaxPages * sizeof(uintptr_t), 8));
-        if (!track_hash_ || !track_reverse_) return false;
+                kTrackMaxPages * sizeof(uintptr_t), 8, "track_reverse"));
+        if (!trk_l1_ || !track_reverse_) return false;
+        static_assert(kTrackMaxPages < UINT32_MAX, "a directory entry is a 32-bit index");
         if (!tracking_mode_) {
             ext_free_slots_ = static_cast<uint32_t*>(
                 BootstrapAlloc::instance().allocateZeroed(
@@ -624,6 +642,9 @@ public:
             }
             contig_pages_ = region_size / kPageSize;
             total_pages_ = contig_pages_ + kTrackMaxPages;
+            // A directory entry is a 32-bit page index: an arena past
+            // 16 TiB (at 4 KiB pages) leaves external tracking off.
+            if (total_pages_ > UINT32_MAX) trk_l1_ = nullptr;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
             // SMASH_THP=1: ask for transparent hugepages over the arena.
             // Opt-in, because the trade is sharp in both directions and only
@@ -720,6 +741,7 @@ public:
         s.add(commit_lock_);
         s.add(numa_init_lock_);
         s.add(track_lock_);
+        s.add(trk_l2_lock_);
         free_map_.forkLocks(s);
         for (EntryShard& sh : entry_shards_) s.add(sh.lock);
         for (RunCacheShard& sh : run_cache_) s.add(sh.lock);
@@ -1263,32 +1285,24 @@ public:
     // Track a page address, assigning it a compact index.
     // Returns the index (>0) on success, 0 on failure (table full or wrong mode).
     size_t trackPage(uintptr_t page_addr) {
-        if (!tracking_mode_ || !track_hash_) return 0;
+        if (!tracking_mode_ || !trk_l1_) return 0;
 
         uintptr_t key = page_addr >> kPageShift;
         if (key == 0) return 0;
-        size_t slot = trackHashSlot(key);
-        for (size_t i = 0; i < kTrackHashCap; ++i) {
-            size_t s = (slot + i) & kTrackHashMask;
-            uintptr_t existing = track_hash_[s].key.load(std::memory_order_relaxed);
-            if (existing == key)
-                return track_hash_[s].idx.load(std::memory_order_acquire);
-            if (existing == 0) {
-                uintptr_t expected = 0;
-                if (track_hash_[s].key.compare_exchange_strong(
-                        expected, key, std::memory_order_acq_rel)) {
-                    size_t idx = next_page_.fetch_add(1, std::memory_order_release);
-                    if (idx >= total_pages_) return 0;
-                    track_reverse_[idx] = page_addr;
-                    track_hash_[s].idx.store(idx, std::memory_order_release);
-                    return idx;
-                }
-                // Another thread claimed this slot; recheck
-                if (track_hash_[s].key.load(std::memory_order_relaxed) == key)
-                    return track_hash_[s].idx.load(std::memory_order_acquire);
-            }
-        }
-        return 0;
+        TrkL2* e = trkSlot(key, true);
+        if (!e) return 0;
+        if (size_t cur = e->load(std::memory_order_acquire)) return cur;
+        // Reserve an index, publish its address, then race to install it.
+        // A loser's index stays unpublished (pageAddress() is null for it).
+        size_t idx = next_page_.fetch_add(1, std::memory_order_release);
+        if (idx >= total_pages_ || idx > UINT32_MAX) return 0;
+        track_reverse_[idx] = page_addr;
+        uint32_t expected = 0;
+        if (e->compare_exchange_strong(expected, static_cast<uint32_t>(idx), std::memory_order_acq_rel,
+                                       std::memory_order_acquire))
+            return idx;
+        track_reverse_[idx] = 0;
+        return expected;
     }
 
     // ── External-page tracking (full mode) ──────────────────────────────────
@@ -1300,45 +1314,29 @@ public:
     // contiguous-arena pages, so the compressor's existing tick/dispatch
     // logic processes external pages without modification.
     size_t trackExternalPage(uintptr_t page_addr) {
-        if (tracking_mode_ || !track_hash_) return 0;
+        if (tracking_mode_ || !trk_l1_) return 0;
         // Page already covered by smash's own contiguous arena? Skip.
         auto b = reinterpret_cast<uintptr_t>(base_);
         if (page_addr >= b && page_addr < b + contig_pages_ * kPageSize)
             return 0;
         uintptr_t key = page_addr >> kPageShift;
-        if (key == 0 || key == kTombstone) return 0;
+        if (key == 0) return 0;
 
         LockGuard g(track_lock_);
-        // Slot budget exhausted (no fresh and no recycled slot)? Bail BEFORE
-        // touching the hash: a mapping larger than the budget (a multi-GiB
-        // InnoDB buffer pool) must not turn registration into O(pages × cap)
-        // probing — that wedged mariadbd startup for minutes.
+        // Slot budget exhausted (no fresh and no recycled slot)? Then the
+        // page is tracked already or it cannot be, and no table is made for
+        // it: a mapping larger than the budget (a multi-GiB InnoDB buffer
+        // pool) must not bring in directory pages for pages that can never
+        // be tracked. (With the hash this was a probe of the whole table
+        // per page, and mariadbd's start took minutes.)
         if (ext_free_top_ == 0 &&
-            external_slot_next_.load(std::memory_order_relaxed) >= kTrackMaxPages)
-            return 0;
-
-        // Probe for the key; remember the first tombstone so a re-insert
-        // reuses it (otherwise mmap/munmap churn fills the table with
-        // tombstones and every miss probes the whole table).
-        size_t slot = trackHashSlot(key);
-        size_t reuse = SIZE_MAX;
-        size_t s = 0;
-        bool found_empty = false;
-        for (size_t i = 0; i < kTrackHashCap; ++i) {
-            s = (slot + i) & kTrackHashMask;
-            uintptr_t existing = track_hash_[s].key.load(std::memory_order_relaxed);
-            if (existing == key)
-                return track_hash_[s].idx.load(std::memory_order_acquire);
-            if (existing == kTombstone) {
-                if (reuse == SIZE_MAX) reuse = s;
-                continue;
-            }
-            if (existing == 0) { found_empty = true; break; }
+            external_slot_next_.load(std::memory_order_relaxed) >= kTrackMaxPages) {
+            const TrkL2* have = trkSlotIfAny(key);
+            return have ? have->load(std::memory_order_acquire) : 0;
         }
-        if (reuse == SIZE_MAX) {
-            if (!found_empty) return 0;  // table full
-            reuse = s;
-        }
+        TrkL2* e = trkSlot(key, true);
+        if (!e) return 0;
+        if (size_t cur = e->load(std::memory_order_relaxed)) return cur;
 
         size_t local;
         bool fresh = false;
@@ -1349,11 +1347,10 @@ public:
             fresh = true;
         }
         size_t idx = contig_pages_ + local;
-        // Publish order: reverse map, then index, then key — a lock-free
-        // lookup that matches the key always sees a valid index.
+        // Publish order: reverse map, then index — a lock-free lookup that
+        // finds the index always sees a valid address.
         track_reverse_[local] = page_addr;
-        track_hash_[reuse].idx.store(idx, std::memory_order_release);
-        track_hash_[reuse].key.store(key, std::memory_order_release);
+        e->store(static_cast<uint32_t>(idx), std::memory_order_release);
         // external_count_ is the slot HIGH-WATER the compressor iterates to
         // (committedPages()); bump it only for a fresh slot, after the address
         // is written, so the compressor never walks a half-published slot.
@@ -1362,50 +1359,32 @@ public:
         return idx;
     }
 
-    // Untrack a previously-registered external page: drop its hash entry and
+    // Untrack a previously-registered external page: drop its directory entry and
     // clear its reverse-map slot. Returns the external index it had (0 if it
     // was not tracked). If recycle, the slot goes back on the free list — the
     // caller must already have reset every per-page table for idx (the
     // compressor's detachExternalRange does), because the next registration
     // hands the same idx to an unrelated page. Caller holds the page lock.
     size_t untrackExternalPage(uintptr_t page_addr, bool recycle = false) {
-        if (tracking_mode_ || !track_hash_) return 0;
+        if (tracking_mode_ || !trk_l1_) return 0;
         uintptr_t key = page_addr >> kPageShift;
-        if (key == 0 || key == kTombstone) return 0;
+        if (key == 0) return 0;
         LockGuard g(track_lock_);
-        size_t slot = trackHashSlot(key);
-        for (size_t i = 0; i < kTrackHashCap; ++i) {
-            size_t s = (slot + i) & kTrackHashMask;
-            uintptr_t existing = track_hash_[s].key.load(std::memory_order_relaxed);
-            if (existing == 0) return 0;  // not present
-            if (existing != key) continue;
-            size_t idx = track_hash_[s].idx.load(std::memory_order_relaxed);
-            // Tombstone, then — if the probe chain ends right after this slot
-            // — turn this and any tombstones immediately before it back into
-            // empty slots. Safe under track_lock_: no live key can sit past an
-            // empty slot in its probe chain, and inserts are serialized.
-            track_hash_[s].key.store(kTombstone, std::memory_order_release);
-            size_t next = (s + 1) & kTrackHashMask;
-            if (track_hash_[next].key.load(std::memory_order_relaxed) == 0) {
-                size_t c = s;
-                while (track_hash_[c].key.load(std::memory_order_relaxed) == kTombstone) {
-                    track_hash_[c].key.store(0, std::memory_order_release);
-                    c = (c - 1) & kTrackHashMask;
-                    if (c == s) break;
-                }
+        TrkL2* e = trkSlot(key, false);
+        if (!e) return 0;
+        const size_t idx = e->load(std::memory_order_relaxed);
+        if (!idx) return 0;   // not present
+        e->store(0, std::memory_order_release);
+        if (idx >= contig_pages_) {
+            size_t local = idx - contig_pages_;
+            if (local < kTrackMaxPages) {
+                track_reverse_[local] = 0;
+                if (recycle && ext_free_top_ < kTrackMaxPages)
+                    ext_free_slots_[ext_free_top_++] = static_cast<uint32_t>(local);
             }
-            if (idx >= contig_pages_) {
-                size_t local = idx - contig_pages_;
-                if (local < kTrackMaxPages) {
-                    track_reverse_[local] = 0;
-                    if (recycle && ext_free_top_ < kTrackMaxPages)
-                        ext_free_slots_[ext_free_top_++] = static_cast<uint32_t>(local);
-                }
-            }
-            external_live_.fetch_sub(1, std::memory_order_relaxed);
-            return idx;
         }
-        return 0;
+        external_live_.fetch_sub(1, std::memory_order_relaxed);
+        return idx;
     }
 
     // Untrack an external page UNDER ITS PER-PAGE LOCK, the serialization the
@@ -1432,12 +1411,12 @@ public:
     void untrackExternalPageLocked(uintptr_t page_addr,
                                    PageLockTable* locks,
                                    PageStateTable* states) {
-        if (tracking_mode_ || !track_hash_) return;
+        if (tracking_mode_ || !trk_l1_) return;
         size_t idx = pageIndex(page_addr);
         if (idx == 0) return;                       // not tracked
         if (locks) locks->lock(idx);
         if (states) states->set(idx, PageState::EMPTY);
-        untrackExternalPage(page_addr);             // tombstone + clear reverse map
+        untrackExternalPage(page_addr);             // clear directory + reverse map
         if (locks) locks->unlock(idx);
     }
 
@@ -1453,14 +1432,19 @@ public:
         return tracking_mode_ || external_live_.load(std::memory_order_relaxed) != 0;
     }
 
-    // Tests: the bytes of the tracking hash that hold a frame of the
-    // process's own (the table is zero pages until a slot is written; a
-    // slot that was only read maps the kernel's zero page, which is not
-    // counted).
-    size_t trackHashResidentBytes() const {
-        if (!track_hash_) return 0;
+    // Tests: the bytes of the tracking directory that hold a frame of the
+    // process's own, first level and the second-level tables made so far
+    // (zero pages until an entry is written; a table that was only read
+    // maps the kernel's zero page, which is not counted).
+    size_t trackDirResidentBytes() const {
+        if (!trk_l1_) return 0;
         vm::ResidentScan rs;
-        return rs.residentBytes(track_hash_, kTrackHashCap * sizeof(TrackEntry));
+        size_t total = rs.residentBytes(trk_l1_, kTrkL1Size * sizeof(std::atomic<TrkL2*>));
+        const size_t n = trk_l2_count_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n && i < kTrkL2Listed; ++i)
+            if (const TrkL2* t = trk_l2_list_[i].load(std::memory_order_acquire))
+                total += rs.residentBytes(t, kTrkL2Size * sizeof(TrkL2));
+        return total;
     }
 
     // False only when no byte of [addr, addr+len) can be on a page of
