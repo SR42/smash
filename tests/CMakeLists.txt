@@ -1141,6 +1141,52 @@ foreach(_rr_mode fault drain prefetch)
   endforeach()
 endforeach()
 
+# Restore order (from upstream #167): a store another thread makes right
+# after smash has made a page accessible again must survive whatever smash
+# does next. libsmash_testhooks reports each such page to the test and
+# sleeps SMASH_TEST_RESTORE_GAP_US; the test's victim thread stores into the
+# page in that window. Each mode forces one path that otherwise needs a host
+# at vm.max_map_count, a full store or no /proc/self/mem (the switches are
+# described in compressor_thread.h, at testReopened). Linux: the paths are
+# Linux's, and the macOS restore is restore_race_test's.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(restore_order_test restore_order_test.cpp)
+  set_target_properties(restore_order_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(restore_order_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  add_dependencies(restore_order_test smash_testhooks)
+  function(smash_restore_order_test name mode)
+    add_test(NAME ${name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TEST_RESTORE_GAP_US=5000"
+        "SMASH_PREFETCH=off" ${ARGN}
+        $<TARGET_FILE:restore_order_test> ${mode})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+  endfunction()
+  foreach(_ro_lo 0 1)
+    if(_ro_lo)
+      set(_ro_sfx _large_only)
+    else()
+      set(_ro_sfx "")
+    endif()
+    smash_restore_order_test(test_restore_order_reject${_ro_sfx} reject
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0")
+    smash_restore_order_test(test_restore_order_storefail${_ro_sfx} storefail
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_TEST_FAIL_STORE=1")
+    smash_restore_order_test(test_restore_order_protnone${_ro_sfx} protnone
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_P2_CHUNK=0"
+      "SMASH_TEST_FAIL_PROTNONE=1")
+    smash_restore_order_test(test_restore_order_protnone_legacy${_ro_sfx} protnone
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_DEFERRED_RECLAIM=0" "SMASH_P2_CHUNK=0"
+      "SMASH_FIXAV=0" "SMASH_DEFER_MADVISE=0" "SMASH_TEST_FAIL_PROTNONE=1")
+    smash_restore_order_test(test_restore_order_nomem${_ro_sfx} nomem
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_TEST_NO_SELF_MEM=1")
+    smash_restore_order_test(test_restore_order_mprotfail${_ro_sfx} mprotfail
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_TEST_FAIL_RESTORE_MPROTECT=64")
+    smash_restore_order_test(test_restore_order_resident${_ro_sfx} resident
+      "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_SOFTDIRTY=0" "SMASH_TEST_FAIL_RESIDENT_MPROTECT=40")
+  endforeach()
+endif()
+
 # Queries about pointers smash never returned (stack, read-only and PROT_NONE
 # mmaps, addresses at or above 2^48, a tagged pointer) must say "not smash's"
 # and never fault. Guards PageMap::get()'s first-level bound (upstream #155:

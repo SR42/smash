@@ -485,7 +485,13 @@ inline void (*g_after_remap_track_hook)(void* addr, size_t size) = nullptr;
 //
 // MAP_FIXED replaces the existing mapping atomically; the kernel will
 // re-merge with adjacent identically-protected VMAs after the call.
-inline bool remapPages(void* addr, size_t size, bool read, bool write) {
+//
+// `like_reserve`: with the flags the region was reserved with
+// (MAP_NORESERVE), which is what lets an inaccessible piece merge with the
+// untouched parts of the reservation around it. Without it the piece is a
+// mapping of its own for good (CompressorThread::dropInaccessible).
+inline bool remapPages(void* addr, size_t size, bool read, bool write,
+                       [[maybe_unused]] bool like_reserve = false) {
     SMASH_SIM_OS_CALL(true);
 #if defined(_WIN32)
     // No analogous primitive on Windows that's strictly safer than
@@ -512,14 +518,51 @@ inline bool remapPages(void* addr, size_t size, bool read, bool write) {
     if (write) prot |= PROT_WRITE;
     // rawMmap: remapPages runs in fault-handler paths; the PLT-bound mmap
     // would both risk lazy-resolution and re-enter smash's own interposer.
-    void* p = rawMmap(addr, size, prot,
-                      MAP_PRIVATE | MAP_ANON | MAP_FIXED);
+    int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+#ifdef MAP_NORESERVE
+    if (like_reserve) flags |= MAP_NORESERVE;
+#endif
+    void* p = rawMmap(addr, size, prot, flags);
     if (p != addr) return false;
     if (g_after_remap_hook) g_after_remap_hook(addr, size);
     if (g_after_remap_track_hook) g_after_remap_track_hook(addr, size);
     return true;
 #endif
 }
+
+#if defined(__linux__)
+// Replace the page(s) at [addr, addr + size) with new private anonymous
+// memory that already holds `src` (from upstream #167): fill a scratch
+// mapping, then mremap(MREMAP_FIXED) it over the target. The kernel swaps
+// the mappings under mmap_lock, so a thread that faults on the old
+// PROT_NONE page waits and then sees the finished one; at no point is the
+// page accessible with other contents. The way a restore takes when
+// /proc/self/mem cannot be written. Raw system calls, no allocation (it
+// runs in the fault handler). False with the target untouched when the
+// kernel refuses (ENOMEM at vm.max_map_count: the scratch mapping is a VMA
+// and the move splits the target's).
+//
+// Like remapPages this leaves a default-policy VMA that no userfaultfd
+// covers, so the same two hooks run; the node hook moves the page (it was
+// filled on the calling thread's node).
+inline bool swapInPage(void* addr, const void* src, size_t size) {
+    SMASH_SIM_OS_CALL(true);
+    if (g_vm_bounds_base && !vmAddrAllowed(reinterpret_cast<uintptr_t>(addr), size)) return false;
+    void* s = rawMmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
+    if (s == MAP_FAILED) return false;
+    __builtin_memcpy(s, src, size);
+    const long r = syscall(SYS_mremap, s, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
+    if (r == -1) {
+        const int e = errno;
+        rawMunmap(s, size);
+        errno = e;
+        return false;
+    }
+    if (g_after_remap_hook) g_after_remap_hook(addr, size);
+    if (g_after_remap_track_hook) g_after_remap_track_hook(addr, size);
+    return true;
+}
+#endif
 
 // Pin pages in physical memory (prevent swap/reclaim under cgroup pressure).
 // Returns true on success.  mlock counts against RLIMIT_MEMLOCK; most Linux

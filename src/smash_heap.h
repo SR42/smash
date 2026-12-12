@@ -2874,6 +2874,15 @@ public:
         *out = compressor_.peakInfo();
         return true;
     }
+#ifdef SMASH_TEST_HOOKS
+    // libsmash_testhooks only (CompressorThread::testReopened).
+    void testSetReopenCallback(void (*cb)(void*)) {
+        compressor_.test_reopen_cb_.store(cb, std::memory_order_release);
+    }
+    uint64_t testReopens() const {
+        return compressor_.test_reopens_.load(std::memory_order_relaxed);
+    }
+#endif
     bool holdInfo(uint64_t* pages) const {
         if (!compression_inited_ || !pages) return false;
         *pages = compressor_.heldPages();

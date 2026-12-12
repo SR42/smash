@@ -2259,8 +2259,92 @@ public:
         usleep(gap);
 #endif
     }
-private:
+    // Restore order (from upstream #167; tests/restore_order_test.cpp).
+    // testReopened(page) stands wherever a restore, or the undo of a
+    // compression attempt, has just made `page` accessible: it hands the
+    // page to the test's callback (smash_test_set_gap_callback) and sleeps
+    // the gap, so a store from another thread lands exactly there. Whatever
+    // the code does next must leave that store alone. The switches force
+    // the paths that otherwise need a host at its VMA cap or without
+    // /proc/self/mem:
+    //   SMASH_TEST_NO_SELF_MEM=1             writeViaMem fails
+    //   SMASH_TEST_FAIL_RESTORE_MPROTECT=N   the next N mprotects after a
+    //                                        restore's write "fail"
+    //   SMASH_TEST_FAIL_PROTNONE=1           compressPage's own PROT_NONE
+    //                                        (and its remap) "fail"
+    //   SMASH_TEST_FAIL_STORE=1              the blob store "is full"
+    //   SMASH_TEST_FAIL_RESIDENT_MPROTECT=N  the next N mprotects of
+    //                                        makeResidentPageWritable "fail"
+    std::atomic<void (*)(void*)> test_reopen_cb_{nullptr};
+    std::atomic<uint64_t> test_reopens_{0};
+    bool cfg_test_no_self_mem_ = false;
+    bool cfg_test_fail_protnone_ = false;
+    bool cfg_test_fail_store_ = false;
+    std::atomic<int64_t> test_fail_restore_mprotect_{0};
+    std::atomic<int64_t> test_fail_resident_{0};
+    void testReopened(void* base, size_t n = 1) {
+        const uint32_t gap = cfg_test_restore_gap_us_;
+        if (!gap) return;
+        test_reopens_.fetch_add(1, std::memory_order_relaxed);
+        if (auto cb = test_reopen_cb_.load(std::memory_order_acquire))
+            for (size_t k = 0; k < n; ++k) cb(static_cast<char*>(base) + k * kPageSize);
+#ifdef __linux__
+        struct timespec ts{static_cast<time_t>(gap / 1000000u), static_cast<long>(gap % 1000000u) * 1000L};
+        syscall(SYS_nanosleep, &ts, nullptr);
+#else
+        usleep(gap);
 #endif
+    }
+    // One of a counted number of forced failures.
+    static bool testTake(std::atomic<int64_t>& left) {
+        int64_t v = left.load(std::memory_order_relaxed);
+        while (v > 0)
+            if (left.compare_exchange_weak(v, v - 1, std::memory_order_relaxed)) return true;
+        return false;
+    }
+    bool testNoSelfMem() const { return cfg_test_no_self_mem_; }
+    bool testFailProtNone() const { return cfg_test_fail_protnone_; }
+    bool testFailStore() const { return cfg_test_fail_store_; }
+    bool testFailRestoreMprotect() { return testTake(test_fail_restore_mprotect_); }
+    bool testFailResidentMprotect(void* page) {
+        if (!testTake(test_fail_resident_)) return false;
+        test_reopens_.fetch_add(1, std::memory_order_relaxed);
+        if (auto cb = test_reopen_cb_.load(std::memory_order_acquire)) cb(page);
+        return true;
+    }
+private:
+#else
+    static void testReopened(void*, size_t = 1) {}
+    static constexpr bool testNoSelfMem() { return false; }
+    static constexpr bool testFailProtNone() { return false; }
+    static constexpr bool testFailStore() { return false; }
+    static constexpr bool testFailRestoreMprotect() { return false; }
+    static constexpr bool testFailResidentMprotect(void*) { return false; }
+#endif
+    // The non-deferred compressPage gives a page back uncompressed (its
+    // bucket's verdict, the ratio gate, a store that is full, a PROT_NONE
+    // the kernel refused). The page has been PROT_READ since the snapshot
+    // and was never dropped, so it holds its newest bytes and a store made
+    // since waits in the fault handler for the lock held here: only the
+    // write permission goes back. This used to copy the snapshot back as
+    // well (from upstream #167), over whatever another thread stored between
+    // the mprotect and the copy, and over a slot that was handed out after
+    // zeroFreeSlots read the span's bitmap (the snapshot has it zeroed).
+    // And where the mprotect was refused it mapped a fresh page first. If
+    // it is refused now the page stays PROT_READ: a store faults and the
+    // handler's ACTIVE case makes the page writable.
+    void handBackSnapshotPage(void* page_addr) {
+        vm::protectPages(page_addr, kPageSize, true, true);
+        testReopened(page_addr);
+    }
+    // The same when the page was already recorded as compressed: its blob
+    // goes too (it was left in the store, with compressed_ pointing at it).
+    void handBackStoredPage(size_t page_idx, void* page_addr) {
+        handBackSnapshotPage(page_addr);
+        releaseBlob(page_idx);
+        compressed_[page_idx] = {};
+        if (page_tier_) page_tier_[page_idx] = kTierNone;
+    }
     int current_phase_ = 0;  // 1=access, 2=compress, 3=monitor
 
     // ── Adaptive worker scaling ────────────────────────────────────────
@@ -5280,12 +5364,7 @@ private:
         // bucket's verdict stands, and the page backs off as it would have
         // at the gate. No codec runs and nothing is recorded.
         if (roi_zero && !zero_page) {
-            if (!deferred) {
-                if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                    vm::remapPages(page_addr, kPageSize, true, true);
-                }
-                __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
-            }
+            if (!deferred) handBackSnapshotPage(page_addr);
             if (compress_fail_count_ && compress_fail_count_[page_idx] < 255)
                 compress_fail_count_[page_idx]++;
             cold_count_[page_idx] = 0;
@@ -5399,12 +5478,7 @@ private:
                         worker.arena_arm[arena_id].recordReward(chosen_tier, 0.0);
                 }
             }
-            if (!deferred) {
-                if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                    vm::remapPages(page_addr, kPageSize, true, true);
-                }
-                __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
-            }
+            if (!deferred) handBackSnapshotPage(page_addr);
             // Ratio-gate backoff. Without it, an idle incompressible page
             // stays at cold_count_ >= floor and is re-selected EVERY tick:
             // ~10 µs of mprotect + snapshot + codec + restore per tick,
@@ -5436,15 +5510,11 @@ private:
         if (!zero_page && observe) {
             alloc_size = obsBlobCost(comp_size);   // what store() would charge; no blob is kept
         } else if (!zero_page) {
-            stored = workerStore(worker)->store(worker.compress_buf, comp_size,
-                                                &alloc_size, page_idx);
+            if (!testFailStore())
+                stored = workerStore(worker)->store(worker.compress_buf, comp_size,
+                                                    &alloc_size, page_idx);
             if (!stored) {
-                if (!deferred) {
-                    if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                        vm::remapPages(page_addr, kPageSize, true, true);
-                    }
-                    __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
-                }
+                if (!deferred) handBackSnapshotPage(page_addr);
                 // The store refused the blob (SMASH_BLOB_MAX_MIB, or it could
                 // not map a region). Back off exactly like a ratio-gate
                 // failure: restart the cold streak and double the effective
@@ -5585,11 +5655,16 @@ private:
                 states_->set(page_idx, PageState::COMPRESSED);
                 if (worker.pending_pn_count < CompressWorker::kPendingProtCap) {
                     worker.pending_pn_pages[worker.pending_pn_count++] = page_idx;
-                } else {
+                } else if (vm::protectPages(page_addr, kPageSize, false, false)) {
+                    // PROT_NONE first (from upstream #167): dropped while
+                    // still readable, the page read zeros until the
+                    // mprotect. Refused, a fresh PROT_NONE mapping has
+                    // nothing left to drop; that refused too, the page stays
+                    // readable beside its blob and a store faults into the
+                    // COMPRESSED restore.
                     vm::decommitPages(page_addr, kPageSize);
-                    if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                        vm::remapPages(page_addr, kPageSize, false, false);
-                    }
+                } else {
+                    (void)vm::remapPages(page_addr, kPageSize, false, false);
                 }
             } else if (fixavEnabled()) {
                 // FixAv: PROT_NONE BEFORE madvise so readers/writers fault
@@ -5598,12 +5673,9 @@ private:
                 // Membarrier drains in-flight stores; any store that
                 // retires after mprotect(PROT_NONE) faults visibly and the
                 // fault handler decompresses normally.
-                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                    if (!vm::remapPages(page_addr, kPageSize, false, false)) {
-                        if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                            vm::remapPages(page_addr, kPageSize, true, true);
-                        }
-                        __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
+                if (testFailProtNone() || !vm::protectPages(page_addr, kPageSize, false, false)) {
+                    if (testFailProtNone() || !vm::remapPages(page_addr, kPageSize, false, false)) {
+                        handBackStoredPage(page_idx, page_addr);
                         states_->set(page_idx, PageState::ACTIVE);
                         locks_->unlock(page_idx);
                         return false;
@@ -5644,17 +5716,16 @@ private:
                 }
                 return true;
             } else {
-                vm::decommitPages(page_addr, kPageSize);
-                if (!vm::protectPages(page_addr, kPageSize, false, false)) {
-                    if (!vm::remapPages(page_addr, kPageSize, false, false)) {
-                        if (!vm::protectPages(page_addr, kPageSize, true, true)) {
-                            vm::remapPages(page_addr, kPageSize, true, true);
-                        }
-                        __builtin_memcpy(page_addr, worker.page_buf, kPageSize);
+                // PROT_NONE before the drop, as above.
+                if (testFailProtNone() || !vm::protectPages(page_addr, kPageSize, false, false)) {
+                    if (testFailProtNone() || !vm::remapPages(page_addr, kPageSize, false, false)) {
+                        handBackStoredPage(page_idx, page_addr);
                         states_->set(page_idx, PageState::ACTIVE);
                         locks_->unlock(page_idx);
                         return false;
                     }
+                } else {
+                    vm::decommitPages(page_addr, kPageSize);
                 }
                 states_->set(page_idx, PageState::COMPRESSED);
             }
@@ -7328,7 +7399,7 @@ private:
                     return;
                 }
                 if (fixavEnabled()) membarrierSyncCore();            // once per run
-                vm::decommitPages(rbase, rbytes);
+                dropInaccessible(rbase, rbytes);
             }
             for (size_t k = 0; k < rrun_n; ++k) {
                 shadow_left -= compressed_[rrun[k]].alloc_size;
@@ -9107,6 +9178,7 @@ private:
     // the file cannot be opened or the write fails.
     bool writeViaMem([[maybe_unused]] void* page_addr, [[maybe_unused]] const void* src) {
 #ifdef __linux__
+        if (testNoSelfMem()) return false;
         // (A raw openat: this can run in the fault handler, and open() is a
         // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
         // A fork child that has not been through resetForFork (fork_canary_):
@@ -9140,6 +9212,25 @@ private:
 #endif
     }
 
+    // Pages restored by vm::swapInPage (no /proc/self/mem to write through).
+    // Each is a mapping of its own from then on: it was filled somewhere
+    // else, and the kernel does not merge a moved, populated anonymous
+    // mapping with its neighbours. 64 MiB restored page by page: 151 VMAs
+    // through /proc/self/mem, 16 531 this way. So once there has been one,
+    // a run that is dropped is replaced by a fresh PROT_NONE mapping, which
+    // does merge (dropInaccessible): the mappings last only as long as the
+    // pages stay in use. A process that keeps more restored pages in use
+    // than vm.max_map_count has room for ends with its reclaim stopped by
+    // the VMA guard.
+    std::atomic<uint64_t> swap_restores_{0};
+    // Drop the frames of a run that is PROT_NONE already.
+    void dropInaccessible(void* base, size_t bytes) {
+        if (swap_restores_.load(std::memory_order_relaxed) != 0 &&
+            vm::remapPages(base, bytes, false, false, /*like_reserve=*/true)) [[unlikely]]
+            return;
+        vm::decommitPages(base, bytes);
+    }
+
     // Returns false if the page could not be made accessible (VMA cap): the
     // caller must then leave the page COMPRESSED with its blob intact. The
     // fault handler then tries the whole-VMA restore below and, failing
@@ -9156,93 +9247,80 @@ private:
 #ifdef SMASH_TEST_HOOKS
                 testRestoreGap();
 #endif
-                // Data is in place; now make it readable. Use mprotect; if the
-                // VMA-count cap makes that fail, remapPages can't help here
-                // (it would discard the bytes we just wrote), so fall through
-                // only on the rare mprotect failure.
-                if (vm::protectPages(page_addr, kPageSize, true, true)) {
+                // Data is in place; now make it accessible.
+                if (!testFailRestoreMprotect() &&
+                    vm::protectPages(page_addr, kPageSize, true, true)) {
+                    testReopened(page_addr);
                     return true;
                 }
-                // mprotect(PROT_RW) failed (ENOMEM at vm.max_map_count). The
-                // only recovery is remapPages, which would discard the bytes
-                // we just wrote — so fall through to the copy path below, which
-                // re-establishes a mapping AND re-writes the data. Rare.
+                // The mprotect was refused (ENOMEM at vm.max_map_count). The
+                // page is still inaccessible with its bytes in place: say so,
+                // and the caller restores the whole VMA, which needs no
+                // split, or leaves the page compressed for the access to
+                // fault again. This fell through to commit-then-copy (until
+                // upstream #167): had that not been refused as well, it
+                // would have opened the page before the copy, on a fresh
+                // zero page where the commit failed and the remap did not.
+                return false;
             }
+            // /proc/self/mem could not be written (no /proc, no descriptor
+            // to be had, a kernel told to refuse forced writes): the page is
+            // built aside and moved over the target in one step.
+            if (vm::swapInPage(page_addr, src, kPageSize)) {
+                swap_restores_.fetch_add(1, std::memory_order_relaxed);
+                testReopened(page_addr);
+                return true;
+            }
+            static std::atomic<uint64_t> swap_warned{0};
+            if (swap_warned.fetch_add(1, std::memory_order_relaxed) == 0) {
+                static const char msg[] =
+                    "[smash WARN] restorePageContents: neither /proc/self/mem nor mremap "
+                    "could restore a page (vm.max_map_count?); it stays compressed, "
+                    "trying a whole-VMA restore\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
+            return false;
         }
-#endif
-#if defined(__APPLE__)
+#elif defined(__APPLE__)
         // macOS (upstream #156): same ordering as the Linux fast path. Write
         // the bytes through a temporary writable alias of the page while the
-        // page itself stays PROT_NONE, then flip it. Commit-then-copy (below)
-        // let any thread that was not itself faulting on this page (a slab
-        // neighbour, the owner while the kill-switch drain or a prefetch
-        // restores it) store into the page between the mprotect and the
-        // copy, and the copy then overwrote that store: upstream's
-        // tests/restore_race_test.cpp lost 36 of 36 such writes (fault, drain
-        // and prefetch restorers) with the window widened. If the mprotect
-        // fails (should not happen on macOS) the page stays inaccessible
-        // with its contents already in place; report failure so the caller
-        // leaves it COMPRESSED and the access re-faults.
+        // page itself stays PROT_NONE, then flip it. If the mprotect fails
+        // (should not happen on macOS) the page stays inaccessible with its
+        // contents already in place, and if the alias cannot be made nothing
+        // was changed: failure either way, so the caller leaves the page
+        // COMPRESSED and the access faults again. Never commit-then-copy
+        // (upstream #167): it let any thread that was not itself faulting on
+        // this page store into it between the mprotect and the copy, and
+        // the copy overwrote that store (36 of 36 in
+        // tests/restore_race_test.cpp with the window widened).
         if (vm::writeViaAlias(page_addr, src, kPageSize)) {
 #ifdef SMASH_TEST_HOOKS
             testRestoreGap();
 #endif
-            return vm::protectPages(page_addr, kPageSize, true, true);
+            if (!vm::protectPages(page_addr, kPageSize, true, true)) return false;
+            testReopened(page_addr);
+            return true;
         }
         {
             static std::atomic<uint64_t> alias_warned{0};
             if (alias_warned.fetch_add(1, std::memory_order_relaxed) == 0) {
                 static const char msg[] =
                     "[smash WARN] restorePageContents: mach_vm_remap alias failed; "
-                    "falling back to commit-then-copy (not atomic for other threads)\n";
+                    "the page stays compressed and the access faults again\n";
                 (void)!::write(2, msg, sizeof(msg) - 1);
             }
         }
-#endif
-        // Fallback: commit-then-copy. Between its two steps the page is
-        // accessible with its old backing, zero or stale: another thread
-        // that touches it there reads that, and a store it makes is
-        // overwritten by the copy (the fault is not this thread's to wait
-        // for). Reached on Linux only when /proc/self/mem cannot be written
-        // or the mprotect after the write failed, and on macOS when the
-        // alias could not be made.
-        //
-        // SAFETY: the memcpy below stores directly into page_addr, so the page
-        // MUST be writable first. Under VMA exhaustion (vm.max_map_count hit by
-        // per-page mprotect on a heavily hot/cold-interleaved workload, e.g.
-        // large in-memory SQLite) BOTH commitPages (mprotect) and remapPages
-        // (mmap) fail with ENOMEM. Memcpy-ing into a still-PROT_NONE page is a
-        // wild store → SIGSEGV. Verify writability and report failure: the
-        // page stays PROT_NONE / COMPRESSED with its blob, and the caller
-        // restores its whole VMA or lets the access re-fault.
-        //
-        // This used to wait here for a VMA to come free (5 ms steps, under
-        // the page lock) and abort after 2 s. Nothing in the process frees
-        // VMAs on a schedule, so at the cap that was an abort: test_vma_cap
-        // with SMASH_PREFETCH_WINDOW=0 died in it every run. Restoring the
-        // whole VMA needs no split (upstream #94); the bounded wait is now
-        // capStall's, with no lock held.
+        return false;
+#else
+        // Any other system: commit, then copy. Between the two the page is
+        // accessible with its old backing, and a store another thread makes
+        // there is overwritten by the copy. Linux and macOS never come here.
         if (!vm::commitPages(page_addr, kPageSize) &&
-            !vm::remapPages(page_addr, kPageSize, true, true)) {
-            static std::atomic<uint64_t> warned{0};
-            if (warned.fetch_add(1, std::memory_order_relaxed) == 0) {
-                char buf[224];
-                int n = smash::safe_snprintf(buf, sizeof(buf),
-                    "[smash WARN] restorePageContents: cannot make page %p "
-                    "writable (mprotect/mmap ENOMEM, likely vm.max_map_count "
-                    "exhausted); page stays compressed, trying whole-VMA restore\n",
-                    page_addr);
-                // safe_snprintf returns the untruncated length.
-                if (n > static_cast<int>(sizeof(buf)) - 1) n = static_cast<int>(sizeof(buf)) - 1;
-                if (n > 0) (void)!::write(2, buf, (size_t)n);
-            }
+            !vm::remapPages(page_addr, kPageSize, true, true))
             return false;
-        }
-#ifdef SMASH_TEST_HOOKS
-        testRestoreGap();
-#endif
         __builtin_memcpy(page_addr, src, kPageSize);
         return true;
+#endif
     }
 
     // ── VMA cap: run and whole-VMA restores (upstream #94) ─────────────────
@@ -9606,6 +9684,7 @@ private:
             unlockOthers(hi);
             return false;
         }
+        testReopened(reinterpret_cast<void*>(base + lo * kPageSize), hi - lo);
 
         // Every page in [lo, hi) is now PROT_RW with correct contents.
         for (size_t k = lo; k < hi; ++k) {
@@ -9652,7 +9731,12 @@ private:
     // VMA instead. Returns false if the page is still inaccessible. Near the
     // cap it tries restoreNearCap first, as handleFault does for compressed
     // pages.
+    //
+    // And never remapPages for any other refusal either (from upstream
+    // #167; on macOS that was every refusal): the page then came back
+    // accessible and zero. It stays as it is and the access faults again.
     bool makeResidentPageWritable([[maybe_unused]] size_t page_idx, void* page_addr) {
+        if (testFailResidentMprotect(page_addr)) return false;
 #ifdef __linux__
         const int split = page_idx < vm_->contigPages() ? inaccessibleNeighbors(page_idx) : 0;
         if (split > 0 && nearVmaCap() && restoreNearCap(page_idx, nullptr))
@@ -9662,10 +9746,10 @@ private:
             return true;
         }
         if (errno == ENOMEM) return restoreWholeVma(page_idx, nullptr);
+        return false;
 #else
-        if (vm::protectPages(page_addr, kPageSize, true, true)) return true;
+        return vm::protectPages(page_addr, kPageSize, true, true);
 #endif
-        return vm::remapPages(page_addr, kPageSize, true, true);
     }
 
     // A fault that could not make its page accessible at the VMA cap (every
@@ -10437,7 +10521,7 @@ private:
                 // reads zero with no fault. Its pending bit is clear, so it
                 // keeps its frame beside its blob until it is used or freed.
                 if (vm::protectPages(base, bytes, false, false))
-                    vm::decommitPages(base, bytes);
+                    dropInaccessible(base, bytes);
                 else
                     (void)vm::remapPages(base, bytes, false, false);
                 // One contiguous PROT_NONE run splits at most ~2 VMAs (a slice
@@ -11732,6 +11816,16 @@ public:
 #ifdef SMASH_TEST_HOOKS
         v = std::getenv("SMASH_TEST_RESTORE_GAP_US");
         cfg_test_restore_gap_us_ = v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
+        v = std::getenv("SMASH_TEST_NO_SELF_MEM");
+        cfg_test_no_self_mem_ = v && v[0] == '1';
+        v = std::getenv("SMASH_TEST_FAIL_PROTNONE");
+        cfg_test_fail_protnone_ = v && v[0] == '1';
+        v = std::getenv("SMASH_TEST_FAIL_STORE");
+        cfg_test_fail_store_ = v && v[0] == '1';
+        v = std::getenv("SMASH_TEST_FAIL_RESTORE_MPROTECT");
+        test_fail_restore_mprotect_.store(v ? std::atoll(v) : 0, std::memory_order_relaxed);
+        v = std::getenv("SMASH_TEST_FAIL_RESIDENT_MPROTECT");
+        test_fail_resident_.store(v ? std::atoll(v) : 0, std::memory_order_relaxed);
 #endif
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;

@@ -1981,6 +1981,22 @@ int smash_shadow_cap_info(uint64_t* div, uint64_t* cap_bytes, uint64_t* out_max,
     return ok ? 0 : -1;
 }
 
+#ifdef SMASH_TEST_HOOKS
+// libsmash_testhooks only (from upstream #167): a test hands over the
+// function that is called with each page a restore, or the undo of a
+// compression attempt, has just made accessible, and reads how many such
+// points were passed. The test registers it; smash looks nothing up.
+extern "C" __attribute__((visibility("default")))
+void smash_test_set_gap_callback(void (*cb)(void*)) {
+    if (auto* heap = SmashRedirect::getHeap()) heap->testSetReopenCallback(cb);
+}
+extern "C" __attribute__((visibility("default")))
+uint64_t smash_test_reopens(void) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap ? heap->testReopens() : 0;
+}
+#endif
+
 // Diagnostic / test hook (not public API): SMASH_EAGER_FILL and
 // SMASH_PEAK_GUARD. flags: bit 0 the heap is growing, bit 1 eager fill is on
 // this tick, bit 2 the guard is on this tick. counters[0..4]: idle counts

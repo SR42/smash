@@ -122,6 +122,9 @@
     smash_cgroup_info;
     smash_cgroup_warm_info;
     smash_hold_info;
+    # libsmash_testhooks only (SMASH_TEST_HOOKS); libsmash defines neither.
+    smash_test_set_gap_callback;
+    smash_test_reopens;
     smash_peak_info;
     smash_slab_table_info;
     smash_vma_budget_info;
