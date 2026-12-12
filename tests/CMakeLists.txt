@@ -1083,6 +1083,36 @@ function(smash_add_preload_test name target)
   set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
 endfunction()
 
+# Queries about pointers smash never returned (stack, read-only and PROT_NONE
+# mmaps, addresses at or above 2^48, a tagged pointer) must say "not smash's"
+# and never fault. Guards PageMap::get()'s first-level bound (upstream #155:
+# SIGBUS in Firefox's parent at startup, CFBinaryPlist -> malloc_size on a
+# tagged pointer). foreign_size_test is upstream's and macOS only:
+# malloc_size's "0 if not ours" is Darwin's contract, and glibc's
+# malloc_usable_size on a foreign pointer is undefined. foreign_query_test
+# (this branch's) asks through libsmash's exported queries, on Linux too.
+if(APPLE)
+  add_executable(foreign_size_test foreign_size_test.cpp)
+  set_target_properties(foreign_size_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(foreign_size_test PRIVATE "-framework CoreFoundation")
+endif()
+add_executable(foreign_query_test foreign_query_test.cpp)
+set_target_properties(foreign_query_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(foreign_query_test PRIVATE ${CMAKE_DL_LIBS})
+foreach(_fs_mode 0 1)
+  if(_fs_mode)
+    set(_fs_sfx _large_only)
+  else()
+    set(_fs_sfx "")
+  endif()
+  if(APPLE)
+    smash_add_preload_test(test_foreign_size${_fs_sfx} foreign_size_test
+      ENV "SMASH_LARGE_ONLY=${_fs_mode}" TIMEOUT 30)
+  endif()
+  smash_add_preload_test(test_foreign_query${_fs_sfx} foreign_query_test
+    ENV "SMASH_LARGE_ONLY=${_fs_mode}" TIMEOUT 30)
+endforeach()
+
 # SMASH_EAGER_FILL and SMASH_PEAK_GUARD (opt-in; from upstream #125). The
 # fill test runs at the default cold timeout in both modes, as upstream's;
 # the other three are this branch's (see peak_fill_test.cpp).

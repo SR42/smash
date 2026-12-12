@@ -1539,6 +1539,73 @@ columns were glibc. What showed it was that nothing was compressed in
 either column (`cold_rss_end_pct` 100.2 against 19.1 in the gate before).
 A column whose compression numbers read as "no smash" is no smash.
 
+## The page map's bound and larson (2026-12-12, upstream #155)
+
+Upstream #155 makes `PageMap::get()` return null for an address at or above
+2^48 (`addr >> kAddressBits`), three instructions. With nothing else changed
+larson ran at 129 M ops/s against 139 (4 threads, 11 interleaved runs), and
+at 131 against 139 with every function of both builds on a cache line
+(`-falign-functions=64`); threadtest, the scalability run and the rest of
+the gate were level. No data symbol had moved, the lean entries were the
+same instructions at the same alignment: this is not the statics' case
+below.
+
+What had changed, by instruction count per function: `get()` 12 -> 15,
+`drainRangeToSlabs` 359 -> 362 (it has the lookup inline), and
+**`ThreadCache::refill` 1662 -> 1749 with no line of its source changed**.
+`Slab::recommitEmptySpan` (139 instructions) had been inline at some of its
+sites in the batch allocation and out of line at others; with `get()` three
+instructions larger the compiler stopped keeping an out-of-line copy and
+inlined it at all of them.
+
+Variants, medians of 11-15 interleaved runs, several sessions each; the
+previous step measured 131-139 in the layout that ships and 137-141 aligned:
+
+| build | ships | aligned |
+|---|---|---|
+| bound in `get()`, nothing else | 126-129 | 130-131 |
+| the same, drain's lookup without the bound | 132-135 | 130 |
+| every lookup by smash's own code without the bound | 130-131 | 136 |
+| bound everywhere, `recommitEmptySpan` `noinline` | 137-138 | 131-135 |
+| the same, drain's lookup without the bound | 135-138 | 132 |
+| recommit inline at the batch's first site, out of line at the two rare ones | 134 | 134 |
+
+Taken: the bound in `get()` as upstream has it, `recommitEmptySpan` never
+inlined (`refill` is 1420 instructions), and the drain's lookup without the
+bound (`getNoBound` behind `getFast`: the last row but one). Gate against
+the step before: larson 133.4 -> 137.8, 64 KiB churn 35.8 -> 35.3 ns, the
+rest within 2 %.
+
+The bound's own three instructions are not measurable; the drain is left
+without them because of what the row above it did to another benchmark.
+With the bound everywhere and the recommit out of line, larson was level
+and **64 KiB churn ran at 38.3 ns against 35.5-36.2** (13 interleaved runs;
+the gate's 7: 38.7 against 35.9). That is placement again: the same source
+aligned measures 35.6, and with the drain's lookup unbounded 35.5. In the
+slow build `freeFull` is the same instructions as in the fast one, at the
+same offset in its cache line, and takes twice the samples, two fifths of
+them on the thread-local load behind its prologue; the run executes 8 % fewer
+instructions in the same cycles with the same branch misses. Both
+`LargeAlloc` entries are on a line in every one of these builds, so their
+alignment ("Large-block entries on a line") is not all of that benchmark's
+two speeds.
+
+**Not explained:** aligned, the step before runs at 140 and every variant
+with the bound at 130-136, whichever functions differ, and no variant is
+level in both layouts. The choice was made on the layout that ships: there
+the builds whose refill has the recommit inline at every site ran at
+126-135 and the ones that keep it out of line at 134-138. larson's 5 % by
+code placement stands beside its 7 % by where statics land, and **the
+variant taken is the one that landed well on both benchmarks, not one
+shown to be faster by construction**: the next change to the library's code
+can land either of them on its other speed.
+
+What follows for measuring: **when a benchmark moves and the changed code is
+not on its path, compare the instruction count of every function between the
+two libraries** (a disassembly with addresses and padding stripped). An
+inlining decision that flips in an untouched function shows up there and
+nowhere in the diff.
+
 ## The slab's written counters on their own line; larson and where statics land (2026-12-10, upstream #110)
 
 Upstream #110 pads `Slab::resident_empty_bytes_` and `slab_tick_`, which

@@ -116,10 +116,34 @@ public:
         if (vm_region_ && vm_region_->inContigArena(addr) &&
             vm_region_->hasSpanTable()) [[likely]]
             return vm_region_->getSpan(vm_region_->contigPageIndex(addr));
-        return get(addr);
+        return getNoBound(addr);
     }
 
+    // The lookup without get()'s bound, for a pointer smash handed out (the
+    // thread cache's drain, through getFast), where the bound cannot fail.
+    // A body of its own, not one get() calls. Not for the three
+    // instructions, which measure as nothing: see agents/performance.md,
+    // "The page map's bound and larson", for what was measured and why the
+    // drain keeps the instructions it had.
+    Span* getNoBound(uintptr_t addr) const {
+        const auto page_idx = addr >> kPageShift;
+        const auto l1 = page_idx >> kPageMapL2Bits;
+        const auto l2 = page_idx & (kPageMapL2Size - 1);
+        L2Table tbl = level1_[l1].load(std::memory_order_acquire);
+        if (!tbl) [[unlikely]] return nullptr;
+        return tbl[l2].load(std::memory_order_acquire);
+    }
+
+    // Safe on ANY address (from upstream #155): ownership and size queries
+    // (xxowns, malloc_size, free of a foreign pointer, the exported
+    // smash_arena_for) pass pointers smash never returned, including ones at
+    // or above 2^kAddressBits -- CoreFoundation/ObjC tagged pointers, whose
+    // top bit is set on arm64. Without the bound, l1 indexes far past
+    // level1_ and the load faults (SIGBUS in Firefox's parent at startup,
+    // CFBinaryPlist -> malloc_size). smash never maps memory there, so such
+    // an address has no Span.
     Span* get(uintptr_t addr) const {
+        if (addr >> kAddressBits) [[unlikely]] return nullptr;
         const auto page_idx = addr >> kPageShift;
         const auto l1 = page_idx >> kPageMapL2Bits;
         const auto l2 = page_idx & (kPageMapL2Size - 1);

@@ -685,7 +685,15 @@ private:
     // Restore page state when reusing a decommitted empty span.
     // Physical pages are zero-filled by the kernel on first access
     // (MADV_DONTNEED on Linux, MADV_FREE on macOS).
-    void recommitEmptySpan(Span* span) {
+    //
+    // Never inlined. The compiler inlined it at some of its call sites and
+    // not at others, and the choice moved with the size of unrelated
+    // functions: when PageMap::get() grew by three instructions (its
+    // bound), this function went inline at every site, ThreadCache::refill
+    // grew by 87 instructions with no line of its source changed, and
+    // larson lost 5-7 % (agents/performance.md, "The page map's bound and
+    // larson").
+    [[gnu::noinline]] void recommitEmptySpan(Span* span) {
         clearResident(span);
         if (page_states_ && inRegion(span)) {
             size_t idx = vm_region_->pageIndex(reinterpret_cast<uintptr_t>(span->base));
