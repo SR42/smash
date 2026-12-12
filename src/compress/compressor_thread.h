@@ -2206,6 +2206,27 @@ public:
     std::atomic<uint32_t> test_stop_joins_{0};     // stop() calls that went on to join
     std::atomic<uint64_t> test_dispatch_waits_{0}; // dispatches that woke a helper
     std::atomic<uint64_t> test_ticks_{0};          // ticks completed
+    // Restore atomicity (from upstream #156; tests/restore_race_test.cpp,
+    // which preloads libsmash_testhooks). SMASH_TEST_RESTORE_GAP_US=N, read
+    // in the constructor's settings: restorePageContents sleeps N us between
+    // its two steps, the contents and the protection, whichever order a path
+    // takes them in. With the contents first the sleep changes nothing; with
+    // the protection first it is the window another thread stores into.
+    // test_restore_gaps_ counts the restores that slept.
+    uint32_t cfg_test_restore_gap_us_ = 0;
+    std::atomic<uint64_t> test_restore_gaps_{0};
+    void testRestoreGap() {
+        const uint32_t gap = cfg_test_restore_gap_us_;
+        if (!gap) return;
+        test_restore_gaps_.fetch_add(1, std::memory_order_relaxed);
+#ifdef __linux__
+        // Raw: this runs in the fault handler.
+        struct timespec ts{static_cast<time_t>(gap / 1000000u), static_cast<long>(gap % 1000000u) * 1000L};
+        syscall(SYS_nanosleep, &ts, nullptr);
+#else
+        usleep(gap);
+#endif
+    }
 private:
 #endif
     int current_phase_ = 0;  // 1=access, 2=compress, 3=monitor
@@ -9094,6 +9115,9 @@ private:
             // Populate backing while PROT_NONE.
             const bool ok = writeViaMem(page_addr, src);
             if (ok) {
+#ifdef SMASH_TEST_HOOKS
+                testRestoreGap();
+#endif
                 // Data is in place; now make it readable. Use mprotect; if the
                 // VMA-count cap makes that fail, remapPages can't help here
                 // (it would discard the bytes we just wrote), so fall through
@@ -9108,8 +9132,42 @@ private:
             }
         }
 #endif
-        // Fallback: legacy commit-then-copy (has a small readable-but-empty
-        // window; only reached off the Linux fast path).
+#if defined(__APPLE__)
+        // macOS (upstream #156): same ordering as the Linux fast path. Write
+        // the bytes through a temporary writable alias of the page while the
+        // page itself stays PROT_NONE, then flip it. Commit-then-copy (below)
+        // let any thread that was not itself faulting on this page (a slab
+        // neighbour, the owner while the kill-switch drain or a prefetch
+        // restores it) store into the page between the mprotect and the
+        // copy, and the copy then overwrote that store: upstream's
+        // tests/restore_race_test.cpp lost 36 of 36 such writes (fault, drain
+        // and prefetch restorers) with the window widened. If the mprotect
+        // fails (should not happen on macOS) the page stays inaccessible
+        // with its contents already in place; report failure so the caller
+        // leaves it COMPRESSED and the access re-faults.
+        if (vm::writeViaAlias(page_addr, src, kPageSize)) {
+#ifdef SMASH_TEST_HOOKS
+            testRestoreGap();
+#endif
+            return vm::protectPages(page_addr, kPageSize, true, true);
+        }
+        {
+            static std::atomic<uint64_t> alias_warned{0};
+            if (alias_warned.fetch_add(1, std::memory_order_relaxed) == 0) {
+                static const char msg[] =
+                    "[smash WARN] restorePageContents: mach_vm_remap alias failed; "
+                    "falling back to commit-then-copy (not atomic for other threads)\n";
+                (void)!::write(2, msg, sizeof(msg) - 1);
+            }
+        }
+#endif
+        // Fallback: commit-then-copy. Between its two steps the page is
+        // accessible with its old backing, zero or stale: another thread
+        // that touches it there reads that, and a store it makes is
+        // overwritten by the copy (the fault is not this thread's to wait
+        // for). Reached on Linux only when /proc/self/mem cannot be written
+        // or the mprotect after the write failed, and on macOS when the
+        // alias could not be made.
         //
         // SAFETY: the memcpy below stores directly into page_addr, so the page
         // MUST be writable first. Under VMA exhaustion (vm.max_map_count hit by
@@ -9142,6 +9200,9 @@ private:
             }
             return false;
         }
+#ifdef SMASH_TEST_HOOKS
+        testRestoreGap();
+#endif
         __builtin_memcpy(page_addr, src, kPageSize);
         return true;
     }
@@ -11628,6 +11689,10 @@ public:
         cfg_test_tick_delay_ms_ = v ? std::atoi(v) : 0;
         v = std::getenv("SMASH_TEST_NO_MEM_SNAPSHOT");
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
+#ifdef SMASH_TEST_HOOKS
+        v = std::getenv("SMASH_TEST_RESTORE_GAP_US");
+        cfg_test_restore_gap_us_ = v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
+#endif
         v = std::getenv("SMASH_TICK_PAGE_BUDGET");
         cfg_tick_page_budget_ = v ? static_cast<uint64_t>(std::max(0LL, std::atoll(v))) : 0;
         v = std::getenv("SMASH_SHADOW_CAP_DIV");
