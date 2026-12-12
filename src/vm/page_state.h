@@ -64,9 +64,9 @@ class PageStateTable {
 public:
     void init(size_t num_pages) {
         num_pages_ = num_pages;
-        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages);
-        alloc_reopened_ = bootstrapArray<std::atomic<uint64_t>>((num_pages + 63) / 64);
-        live_ = bootstrapArray<std::atomic<uint64_t>>((num_pages + 63) / 64);
+        states_ = bootstrapArray<std::atomic<uint8_t>>(num_pages, "states");
+        alloc_reopened_ = bootstrapArray<std::atomic<uint64_t>>((num_pages + 63) / 64, "alloc_reopened");
+        live_ = bootstrapArray<std::atomic<uint64_t>>((num_pages + 63) / 64, "live");
     }
 
     // 64 pages per word, bit b of word w: page 64w + b is not EMPTY.
@@ -218,11 +218,11 @@ public:
         locks_ = static_cast<std::atomic<uint8_t>*>(
             BootstrapAlloc::instance().allocateZeroed(
                 num_pages * sizeof(std::atomic<uint8_t>),
-                alignof(std::atomic<uint8_t>)));
+                alignof(std::atomic<uint8_t>), "page_lock"));
         owners_ = static_cast<pthread_t*>(
             BootstrapAlloc::instance().allocateZeroed(
                 num_pages * sizeof(pthread_t),
-                alignof(pthread_t)));
+                alignof(pthread_t), "page_lock_owner"));
         wait_words_ = static_cast<std::atomic<uint32_t>*>(
             BootstrapAlloc::instance().allocateZeroed(
                 kWaitWords * sizeof(std::atomic<uint32_t>),

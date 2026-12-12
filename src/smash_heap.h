@@ -1915,7 +1915,7 @@ public:
 
             if constexpr (kMeasureCohorts) {
                 cohort_pages_len_ = vm_region_.totalPages();
-                cohort_pages_ = bootstrapArray<CohortPage>(cohort_pages_len_);
+                cohort_pages_ = bootstrapArray<CohortPage>(cohort_pages_len_, "cohort_pages");
                 __builtin_memset(cohort_pages_, 0,
                                  cohort_pages_len_ * sizeof(CohortPage));
                 compressor_.setCohortData(cohort_pages_, cohort_pages_len_);

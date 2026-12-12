@@ -686,11 +686,14 @@ public:
             // Non-fatal: callers fall back to the radix tree via PageMap.
         } else {
             page_to_span_ = static_cast<std::atomic<Span*>*>(m);
+            BootstrapAlloc::instance().noteForeign(m, page_to_span_bytes_, "page_to_span");
             void* t = vm::rawMmap(nullptr, total_pages_ * sizeof(std::atomic<uint16_t>),
                                   PROT_READ | PROT_WRITE,
                                   MAP_ANON | MAP_PRIVATE | MAP_NORESERVE);
             page_tag_ = (t == MAP_FAILED) ? nullptr
                                           : static_cast<std::atomic<uint16_t>*>(t);
+            if (page_tag_)
+                BootstrapAlloc::instance().noteForeign(t, total_pages_ * sizeof(std::atomic<uint16_t>), "page_tag");
         }
 
         // Decommit thread is started lazily on first releasePages() call

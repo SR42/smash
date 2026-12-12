@@ -40,7 +40,7 @@ class PageMap {
         if (tbl) return tbl;
         tbl = static_cast<L2Table>(
             BootstrapAlloc::instance().allocateZeroed(
-                kPageMapL2Size * sizeof(L2Entry), alignof(L2Entry)));
+                kPageMapL2Size * sizeof(L2Entry), alignof(L2Entry), "page_map_l2"));
         // Null when the metadata arena is exhausted; callers must check
         // rather than store through it (that was a null dereference).
         if (tbl) level1_[l1_idx].store(tbl, std::memory_order_release);

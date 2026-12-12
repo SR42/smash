@@ -304,7 +304,7 @@ inline ThreadCache* newThreadCache() {
     // Every cache of the process has the same layout (the arena count is
     // fixed at startup), so a pooled one always fits.
     const ThreadCache::Layout l = ThreadCache::layout();
-    void* mem = BootstrapAlloc::instance().allocate(l.bytes, alignof(ThreadCache));
+    void* mem = BootstrapAlloc::instance().allocate(l.bytes, alignof(ThreadCache), "thread_cache");
     if (!mem) return nullptr;
     return new (mem) ThreadCache(l);
 }

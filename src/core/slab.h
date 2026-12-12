@@ -226,7 +226,7 @@ class alignas(64) Slab {
             }
         }
         return static_cast<PendingNode*>(
-            BootstrapAlloc::instance().allocate(sizeof(PendingNode), alignof(PendingNode)));
+            BootstrapAlloc::instance().allocate(sizeof(PendingNode), alignof(PendingNode), "slab_pending"));
     }
 
     void recyclePendingNode(PendingNode* n) {

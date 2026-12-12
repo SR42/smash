@@ -1928,8 +1928,8 @@ class CompressorThread {
     static void initWorkerState(CompressWorker& worker, size_t max_comp,
                                 ZSTD_customMem custom_mem) {
         worker.page_buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16);
-        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16);
+        worker.compress_buf = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
+        worker.compress_buf2 = BootstrapAlloc::instance().allocate(max_comp, 16, "worker_bufs");
         worker.lz4_state = BootstrapAlloc::instance().allocate(
             static_cast<size_t>(LZ4_sizeofState()), 16);
         worker.zstd_cctx = ZSTD_createCCtx_advanced(custom_mem);
@@ -1964,7 +1964,7 @@ class CompressorThread {
             if (!m) return;
             auto* cw = new (m) CompressWorker();
             // Its own zero mapping, not touched here (bootstrapArray).
-            cw->sc_stats = bootstrapArray<SizeClassStats>(CompressWorker::kStatsBuckets);
+            cw->sc_stats = bootstrapArray<SizeClassStats>(CompressWorker::kStatsBuckets, "sc_stats");
             if (!cw->sc_stats) return;
             if (worker_id != 0 && workers_[0]) seedBucketStats(*cw, *workers_[0]);
             workers_[worker_id] = cw;
@@ -6020,7 +6020,7 @@ private:
                 size_t buf_size = static_cast<size_t>(target_samples) * kPageSize;
                 dt.sample_data = static_cast<char*>(
                     BootstrapAlloc::instance().allocate(buf_size, kPageSize));
-                dt.sample_sizes = bootstrapArray<size_t>(target_samples);
+                dt.sample_sizes = bootstrapArray<size_t>(target_samples, "sample_sizes");
                 if (!dt.sample_data || !dt.sample_sizes) {
                     dt.trained = true;  // Prevent retries
                     return;
@@ -6229,14 +6229,14 @@ private:
         if (const char* e = std::getenv("SMASH_PREFETCH_SPECULATE"); e && *e) pf_speculate_ = std::atoi(e) != 0;
         pf_probe_ctr_.store(1, std::memory_order_relaxed);
         if (pf_mode_ == PrefetchMode::kAdaptive && pf_speculate_ && !pf_adj_) {
-            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
-            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen);
+            pf_adj_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "pf_adj");
+            pf_adj_n_ = bootstrapArray<std::atomic<uint8_t>>(kBucketTableLen, "pf_adj_n");
             if (!pf_adj_ || !pf_adj_n_) pf_adj_ = pf_adj_n_ = nullptr;
         }
         for (auto& st : pf_streams_) st = PfStream{};
         pf_clock_ = 0;
         pf_busy_.store(0, std::memory_order_relaxed);
-        if (pf_mode_ != PrefetchMode::kOff && !pf_mark_) pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        if (pf_mode_ != PrefetchMode::kOff && !pf_mark_) pf_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pf_mark");
     }
 
     // After a fault has restored page_idx, whose bucket is `bucket`
@@ -8138,10 +8138,10 @@ private:
             }
             return;
         }
-        if (!idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np);
-        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch);
-        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch);
-        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (!idle_hit_) idle_hit_ = bootstrapArray<uint8_t>(np, "idle_hit");
+        if (!idled_buf_) idled_buf_ = bootstrapArray<uint32_t>(kMaxBatch, "idled_buf");
+        if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch, "idled_out");
+        if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "idle_armed");
         if (!idle_hit_ || !idled_buf_ || !idled_out_ || !idle_armed_) {
             close(fd);
             idled_fd_ = -1;
@@ -8265,7 +8265,7 @@ private:
             return false;
         }
         if (!idle_armed_ && vm_)
-            idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages());
+            idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "idle_armed");
         if (!idle_armed_) {  // no per-page arm state → cannot use the bit safely
             close(page_idle_fd_);
             page_idle_fd_ = -1;
@@ -8944,7 +8944,7 @@ private:
             for (YtSlot& s : yt_slots_) {
                 s.fd = -1;
                 s.busy.store(0, std::memory_order_relaxed);
-                if (!s.buf) s.buf = bootstrapArray<unsigned char>(kYtBufBytes);
+                if (!s.buf) s.buf = bootstrapArray<unsigned char>(kYtBufBytes, "yt_buf");
             }
             yt_slots_[0].fd = fd;
             for (int k = 1; k < kYtSlots; ++k) yt_slots_[k].fd = open(dev, O_RDWR | O_CLOEXEC);
@@ -10005,7 +10005,7 @@ private:
         // writing its own buckets into it.
         BucketAgg* aggs = static_cast<BucketAgg*>(eff_aggs_);
         if (!aggs) {
-            aggs = bootstrapArray<BucketAgg>(total);
+            aggs = bootstrapArray<BucketAgg>(total, "aggs");
             eff_aggs_ = aggs;
         }
 
@@ -11397,15 +11397,15 @@ public:
         pressureInit(states->numPages());
 
         size_t max_pages = vm->totalPages();
-        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages);
-        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        hint_cold_ = bootstrapArray<uint8_t>(max_pages);
-        hold_ = bootstrapArray<uint32_t>(max_pages);
+        compressed_ = bootstrapArray<CompressedPageInfo>(max_pages, "compressed");
+        accessed_ = bootstrapArray<std::atomic<bool>>(max_pages, "accessed");
+        cold_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "cold_count");
+        hint_cold_ = bootstrapArray<uint8_t>(max_pages, "hint_cold");
+        hold_ = bootstrapArray<uint32_t>(max_pages, "hold");
         // Migration hints: untouched zero pages until something asks.
-        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64);
+        restore_mark_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "restore_mark");
+        migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "migrate_count");
+        mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "mig_bits");
         if (const char* e = std::getenv("SMASH_RESTORE_MARK_TICKS")) {
             const int v = std::atoi(e);
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
@@ -11418,23 +11418,23 @@ public:
             probe_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
         }
         if (probe_pct_) {
-            probe_level_ = bootstrapArray<uint8_t>(max_pages);
-            probe_skip_ = bootstrapArray<uint8_t>(max_pages);
-            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            probe_level_ = bootstrapArray<uint8_t>(max_pages, "probe_level");
+            probe_skip_ = bootstrapArray<uint8_t>(max_pages, "probe_skip");
+            probed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "probed");
             if (!probe_level_ || !probe_skip_ || !probed_) probe_pct_ = 0, probed_ = nullptr;
         }
         if (const char* e = std::getenv("SMASH_READ_CHECK"); !(e && std::atoi(e) == 0)) {
-            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-            arm_cc_ = bootstrapArray<uint8_t>(max_pages);
+            read_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "read_armed");
+            arm_cc_ = bootstrapArray<uint8_t>(max_pages, "arm_cc");
         }
         observeInit(max_pages);
-        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        settle_ticks_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        page_bucket_ = bootstrapArray<Relaxed<uint16_t>>(max_pages);
-        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "recompress_count");
+        settle_ticks_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "settle_ticks");
+        page_bucket_ = bootstrapArray<Relaxed<uint16_t>>(max_pages, "page_bucket");
+        compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "compress_fail_count");
         rearm_exp_max_ = static_cast<uint8_t>(rearmBackoffMaxFromEnv());
-        group_unwatched_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        own_read_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        group_unwatched_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "group_unwatched");
+        own_read_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "own_read");
         if (const char* g = std::getenv("SMASH_RESTORE_GRANULE_PAGES"); g && *g) {
             const long n = std::atol(g);
             size_t p2 = 1;
@@ -11488,34 +11488,34 @@ public:
             if (watch_group_ > restore_granule_) restore_granule_ = watch_group_;
         }
         if (rearm_exp_max_ > 0) {
-            rearm_exp_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-            rearm_wait_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            rearm_exp_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "rearm_exp");
+            rearm_wait_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "rearm_wait");
         }
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
         // directly here — ROIConfig::init() runs later in this function, so the
         // singleton flag isn't set yet at allocation time.
         if (const char* sr = std::getenv("SMASH_SOFTDIRTY_ROI"); sr && std::atoi(sr) != 0) {
-            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+            write_clean_streak_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "write_clean_streak");
         }
         if (isDeferredReclaimMode())
-            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages);
+            shadow_tick_ = bootstrapArray<Relaxed<uint32_t>>(max_pages, "shadow_tick");
         if (const char* u = std::getenv("SMASH_THP_UNIT"); u && u[0] == '1') {
             cfg_thp_unit_ = true;
             num_units_ = vm->contigPages() >> kUnitShift;
-            unit_flags_ = bootstrapArray<std::atomic<uint8_t>>(num_units_ ? num_units_ : 1);
+            unit_flags_ = bootstrapArray<std::atomic<uint8_t>>(num_units_ ? num_units_ : 1, "unit_flags");
         }
-        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        page_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
-        blob_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages);
+        page_tier_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "page_tier");
+        page_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "page_node");
+        blob_node_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "blob_node");
         // Always allocate; sweeper short-circuits on the env knob anyway,
         // and unconditional init keeps pointer-null checks out of fault path.
-        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages);
-        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages);
+        deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages, "deferred_pending");
+        deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages, "deferred_queue_tick");
 
         // Per-bucket recompression EMA table (kNumArenas × kNumClasses entries).
-        bucket_back_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen);
-        bucket_kept_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen);
+        bucket_back_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_back");
+        bucket_kept_ = bootstrapArray<std::atomic<uint16_t>>(kBucketTableLen, "bucket_kept");
 
         // Chunk bitmap: the state table's, kept by every state store.
         num_chunks_ = (max_pages + kChunkSize - 1) / kChunkSize;
@@ -11523,12 +11523,13 @@ public:
 
         // Pre-allocate per-worker state
         size_t max_comp = CompressEngine::maxCompressedSizeAny(kPageSize);
+        // opaque is the context's item name for SMASH_DEBUG_STATS.
         ZSTD_customMem custom_mem = {
-            [](void*, size_t sz) -> void* {
-                return BootstrapAlloc::instance().allocate(sz, 16);
+            [](void* what, size_t sz) -> void* {
+                return BootstrapAlloc::instance().allocate(sz, 16, static_cast<const char*>(what));
             },
             [](void*, void*) {},
-            nullptr
+            const_cast<char*>("zstd_cctx_worker")
         };
 
         // Pre-allocate state for the initial worker count only. Additional
@@ -11540,8 +11541,10 @@ public:
 
         // Pre-allocate fault handler slots with per-slot DCtx
         for (int i = 0; i < kFaultSlotCount; ++i) {
-            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize);
-            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(custom_mem);
+            fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "fault_slot_buf");
+            ZSTD_customMem dmem = custom_mem;
+            dmem.opaque = const_cast<char*>("zstd_dctx_fault_slot");
+            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(dmem);
         }
 
         // Force-initialize all function-local statics that call getenv()
@@ -11738,7 +11741,7 @@ public:
         // compressions -- 0 when another worker held the most samples, and
         // nothing at all for the buckets node groups compress, which on a
         // multi-node host is most of them (testInteriorBucketStats).
-        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total);
+        SizeClassStats::Persist* mine = bootstrapArray<SizeClassStats::Persist>(total, "stats_persist");
         for (size_t i = 0; i < total; ++i) {
             const SizeClassStats* best = &worker(0).sc_stats[i];
             uint64_t cc = 0, dc = 0;
@@ -11911,7 +11914,7 @@ public:
         cfg_eager_fill_ = v && std::atoi(v) != 0;
         v = std::getenv("SMASH_EAGER_FILL_TAIL");
         if (v && v[0]) cfg_eager_tail_ticks_ = static_cast<uint32_t>(std::min(60, std::max(0, std::atoi(v))));
-        if (cfg_eager_fill_ && !fill_mark_ && vm_) fill_mark_ = bootstrapArray<uint8_t>(vm_->totalPages());
+        if (cfg_eager_fill_ && !fill_mark_ && vm_) fill_mark_ = bootstrapArray<uint8_t>(vm_->totalPages(), "fill_mark");
         if (!fill_mark_) cfg_eager_fill_ = false;
         v = std::getenv("SMASH_PEAK_GUARD");
         cfg_peak_guard_ = v && std::atoi(v) != 0;
@@ -13095,7 +13098,7 @@ public:
     bool cfg_metrics_rss_parts_ = false;
     uint64_t metrics_last_ns_ = 0;
     char* metrics_buf_ = nullptr;             // BootstrapAlloc, kMetricsBufSize
-    static constexpr size_t kMetricsBufSize = 16384;
+    static constexpr size_t kMetricsBufSize = SMASH_DEBUG_STATS ? 262144 : 16384;
     static inline CompressorThread* s_report_instance_ = nullptr;
     static inline bool s_report_registered_ = false;
 
@@ -13179,10 +13182,10 @@ public:
     void observeInit(size_t max_pages) {
         observe_ = isObserveMode();
         if (!observe_) return;
-        obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages);
-        obs_blob_ = bootstrapArray<uint16_t>(max_pages);
-        obs_hash_ = bootstrapArray<uint32_t>(max_pages);
-        obs_tick_ = bootstrapArray<uint32_t>(max_pages);
+        obs_stage_ = bootstrapArray<std::atomic<uint8_t>>(max_pages, "obs_stage");
+        obs_blob_ = bootstrapArray<uint16_t>(max_pages, "obs_blob");
+        obs_hash_ = bootstrapArray<uint32_t>(max_pages, "obs_hash");
+        obs_tick_ = bootstrapArray<uint32_t>(max_pages, "obs_tick");
         if (!obs_stage_ || !obs_blob_ || !obs_hash_ || !obs_tick_) {
             static const char kMsg[] = "[smash observe] no memory for the per-page state; observe mode is off "
                                        "and NOTHING is compressed either\n";
@@ -14776,6 +14779,23 @@ public:
                 {"store_data", rb.store_data}, {"metadata", rb.metadata}, {"other", rb.other}};
             for (const auto& p : parts)
                 put("smash_rss_part_bytes{part=\"%s\"} %llu\n", p.k, (unsigned long long)p.v);
+#if SMASH_DEBUG_STATS
+            metric("smash_debug_meta_bytes", "gauge",
+                   "SMASH_DEBUG_STATS build: smash's metadata by item (stat=count is a count).");
+            BootstrapAlloc::instance().forEachMetaStat(
+                [&](const char* item, const char* where, const char* stat, size_t v) {
+                    put("smash_debug_meta_bytes{item=\"%s\",where=\"%s\",stat=\"%s\"} %zu\n", item, where, stat, v);
+                });
+            put("smash_debug_meta_bytes{item=\"sizeof_span\",where=\"type\",stat=\"bytes\"} %zu\n", sizeof(Span));
+            put("smash_debug_meta_bytes{item=\"sizeof_compressed_page_info\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(CompressedPageInfo));
+            put("smash_debug_meta_bytes{item=\"sizeof_size_class_stats\",where=\"type\",stat=\"bytes\"} %zu\n",
+                sizeof(SizeClassStats));
+            put("smash_debug_meta_bytes{item=\"vm_total_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? vm_->totalPages() : size_t{0});
+            put("smash_debug_meta_bytes{item=\"vm_committed_pages\",where=\"type\",stat=\"count\"} %zu\n",
+                vm_ ? vm_->committedPages() : size_t{0});
+#endif
             metric("smash_store_live_bytes", "gauge", "Live blob bytes in the store (region accounting).");
             put("smash_store_live_bytes %llu\n", (unsigned long long)rb.store_live);
             metric("smash_store_regions", "gauge", "CompressStore regions mapped.");
@@ -15968,8 +15988,8 @@ public:
         if (!cfg_wait_scan_ || !vm_ || !hold_) return;
         if (scan_skip_ > 0) { --scan_skip_; return; }
         if (!scan_pins_) {
-            scan_pins_ = bootstrapArray<size_t>(kScanPinMax);
-            scan_new_ = bootstrapArray<ScanWord>(kScanPinMax);
+            scan_pins_ = bootstrapArray<size_t>(kScanPinMax, "scan_pins");
+            scan_new_ = bootstrapArray<ScanWord>(kScanPinMax, "scan_new");
             if (!scan_pins_ || !scan_new_) { cfg_wait_scan_ = false; return; }
         }
         const uint64_t t0 = pstats::monoNs();

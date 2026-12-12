@@ -190,7 +190,7 @@ struct Span {
         size_t num_words = (full_capacity + 63) / 64;
         if (bitmap_store_words < num_words) {
             bitmap_store = static_cast<uint64_t*>(BootstrapAlloc::instance().allocate(
-                num_words * sizeof(uint64_t), alignof(uint64_t)));
+                num_words * sizeof(uint64_t), alignof(uint64_t), "span_bitmap"));
             bitmap_store_words = bitmap_store ? static_cast<uint32_t>(num_words) : 0;
         }
         bitmap = bitmap_store;
@@ -698,7 +698,7 @@ inline Span* newSpanDescriptor() {
         if (s) fl.head = s->next_free;
     }
     if (!s) s = static_cast<Span*>(
-        BootstrapAlloc::instance().allocate(sizeof(Span), alignof(Span)));
+        BootstrapAlloc::instance().allocate(sizeof(Span), alignof(Span), "span"));
     if (!s) return nullptr;   // metadata arena exhausted (it reports that)
     // Keep the bitmap storage across the reset (see Span::bitmap_store).
     uint64_t* store = s->bitmap_store;

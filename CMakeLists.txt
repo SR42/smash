@@ -456,6 +456,14 @@ if(SMASH_FINE_1K_CLASSES)
   add_compile_definitions(SMASH_FINE_1K_CLASSES=1)
 endif()
 
+# What smash's own metadata is made of, item by item, in the metrics file
+# (smash_debug_meta_bytes; needs SMASH_METRICS_RSS_PARTS=1). A build for
+# measuring; from upstream #153.
+option(SMASH_DEBUG_STATS "Per-item metadata accounting (diagnostic build)" OFF)
+if(SMASH_DEBUG_STATS)
+  add_compile_definitions(SMASH_DEBUG_STATS=1)
+endif()
+
 add_library(smash SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp

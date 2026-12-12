@@ -64,7 +64,7 @@ class CompressEngine {
 
     // Custom allocator routing to BootstrapAlloc (for zstd internal allocations)
     static void* bootstrapMalloc(void* /*opaque*/, size_t size) {
-        return BootstrapAlloc::instance().allocate(size, 16);
+        return BootstrapAlloc::instance().allocate(size, 16, "zstd_engine");
     }
     static void bootstrapFree(void* /*opaque*/, void* /*ptr*/) {
         // BootstrapAlloc never frees — this is intentional

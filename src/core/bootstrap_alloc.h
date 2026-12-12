@@ -21,6 +21,27 @@
 #include <unistd.h>
 #endif
 
+// SMASH_DEBUG_STATS=1 (CMake -DSMASH_DEBUG_STATS=ON; from upstream #153): what
+// smash's own metadata is made of, item by item, in the metrics file as
+// smash_debug_meta_bytes{item=...}. The build counts the requests per item
+// and remembers every direct map and every bump allocation of a page or
+// more, so the report can say how much of each is resident. An item is the
+// name its allocation gives, or the place of the call ("file.h:123") where
+// none is given: upstream names every call; here the per-page arrays and
+// the large items have names and the rest are found by their line. Off by
+// default: the names are dead arguments and nothing is recorded.
+#ifndef SMASH_DEBUG_STATS
+#define SMASH_DEBUG_STATS 0
+#endif
+#if SMASH_DEBUG_STATS
+#include <cstdio>
+#define SMASH_META_SITE_DECL , const char* file = __builtin_FILE(), int line = __builtin_LINE()
+#define SMASH_META_SITE_PASS , file, line
+#else
+#define SMASH_META_SITE_DECL
+#define SMASH_META_SITE_PASS
+#endif
+
 namespace smash {
 
 class BootstrapAlloc {
@@ -38,16 +59,97 @@ class BootstrapAlloc {
     // #134). Never unmapped. Past kMaxDirect they are not recorded, and the
     // RSS breakdown reports them under "other".
     static constexpr size_t kMaxDirect = 256;
-    struct Direct { std::atomic<char*> base{nullptr}; size_t len = 0; };
+    struct Direct { std::atomic<char*> base{nullptr}; size_t len = 0; uint64_t item = 0; };
     Direct direct_[kMaxDirect];
     std::atomic<size_t> num_direct_{0};
 
-    void noteDirect(void* p, size_t len) {
+    void noteDirect(void* p, size_t len, uint64_t item = 0) {
         const size_t i = num_direct_.fetch_add(1, std::memory_order_relaxed);
         if (i >= kMaxDirect) return;
         direct_[i].len = len;
+        direct_[i].item = item;
         direct_[i].base.store(static_cast<char*>(p), std::memory_order_release);
     }
+
+#if SMASH_DEBUG_STATS
+    // Requests per item (bump and direct), and every bump allocation of at
+    // least a page, so that its resident pages can be attributed. Lock-free:
+    // allocate() runs with any lock of smash's held. An item is its name,
+    // or where no name was given the place of the call.
+    static constexpr int kMaxItems = 256;
+    struct Item {
+        std::atomic<uint64_t> key{0};
+        const char* what = nullptr;
+        const char* file = nullptr;
+        int line = 0;
+        std::atomic<size_t> count{0}, bytes{0};
+    };
+    Item items_[kMaxItems];
+    static constexpr size_t kMaxBig = 2048;
+    struct Big { std::atomic<char*> base{nullptr}; size_t len = 0; uint64_t item = 0; };
+    Big big_[kMaxBig];
+    std::atomic<size_t> num_big_{0};
+    // Mappings of smash's that are not bootstrap memory (the flat page
+    // tables), named by their owners through noteForeign(): reported, not
+    // counted in resident().
+    struct Foreign { std::atomic<char*> base{nullptr}; size_t len = 0; const char* what = nullptr; };
+    Foreign foreign_[64];
+    std::atomic<size_t> num_foreign_{0};
+
+    static uint64_t itemKey(const char* what, const char* file, int line) {
+        // Names are compared by content (one literal per call site, and two
+        // sites may share a name); places by file and line.
+        uint64_t h = 1469598103934665603ull;
+        if (what) {
+            for (const char* c = what; *c; ++c) h = (h ^ static_cast<unsigned char>(*c)) * 1099511628211ull;
+        } else {
+            h = (h ^ reinterpret_cast<uintptr_t>(file)) * 1099511628211ull;
+            h = (h ^ static_cast<uint64_t>(line)) * 1099511628211ull;
+        }
+        return h | 1;   // never 0
+    }
+    uint64_t noteItem(const char* what, const char* file, int line, size_t size, void* p, bool bump) {
+        const uint64_t key = itemKey(what, file, line);
+        for (int n = 0, i = static_cast<int>(key % kMaxItems); n < kMaxItems; ++n, i = (i + 1) % kMaxItems) {
+            uint64_t k = items_[i].key.load(std::memory_order_acquire);
+            if (k == 0) {
+                uint64_t expected = 0;
+                if (items_[i].key.compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
+                    items_[i].what = what;
+                    items_[i].file = file;
+                    items_[i].line = line;
+                    k = key;
+                } else {
+                    k = expected;
+                }
+            }
+            if (k != key) continue;
+            items_[i].count.fetch_add(1, std::memory_order_relaxed);
+            items_[i].bytes.fetch_add(size, std::memory_order_relaxed);
+            break;
+        }
+        if (bump && size >= pageSize()) {
+            const size_t b = num_big_.fetch_add(1, std::memory_order_relaxed);
+            if (b < kMaxBig) {
+                big_[b].len = size;
+                big_[b].item = key;
+                big_[b].base.store(static_cast<char*>(p), std::memory_order_release);
+            }
+        }
+        return key;
+    }
+    static size_t pageSize() { return static_cast<size_t>(sysconf(_SC_PAGESIZE)); }
+    // "name", or "file.h:123" for an allocation nobody named.
+    static void itemLabel(const Item& it, char* out, size_t cap) {
+        if (it.what) {
+            std::snprintf(out, cap, "%s", it.what);
+            return;
+        }
+        const char* f = it.file ? it.file : "?";
+        if (const char* slash = std::strrchr(f, '/')) f = slash + 1;
+        std::snprintf(out, cap, "%s:%d", f, it.line);
+    }
+#endif
     Spinlock expand_lock_;
 
     // Address bounds covering all regions added so far.  Lets owns()
@@ -196,7 +298,21 @@ public:
         return *reinterpret_cast<BootstrapAlloc*>(buf);
     }
 
-    void* allocate(size_t size, size_t align = 16) {
+    // `what` names the item for the SMASH_DEBUG_STATS accounting (a string
+    // literal; nothing otherwise). Without one the item is the place of the
+    // call.
+    void* allocate(size_t size, size_t align = 16, const char* what = nullptr SMASH_META_SITE_DECL) {
+        void* p = allocateBump(size, align);
+#if SMASH_DEBUG_STATS
+        if (p) noteItem(what, file, line, size, p, true);
+#else
+        (void)what;
+#endif
+        return p;
+    }
+
+private:
+    void* allocateBump(size_t size, size_t align) {
         if (size == 0) size = 1;
         // Try most recent region first (most likely to have space)
         size_t n = num_regions_.load(std::memory_order_acquire);
@@ -206,6 +322,7 @@ public:
         }
         return expandAndAllocate(size, align);
     }
+public:
 
     // Zero-initialized allocation. For small sizes, bump-allocate and memset.
     // For large sizes (>= 64 KB), use direct mmap which provides zero pages
@@ -213,7 +330,7 @@ public:
     // Threshold: direct mmap for large allocations to avoid memset cost
     static constexpr size_t kDirectMmapThreshold = 64 * 1024;  // 64 KB
 
-    void* allocateZeroed(size_t size, size_t align = 16) {
+    void* allocateZeroed(size_t size, size_t align = 16, const char* what = nullptr SMASH_META_SITE_DECL) {
         if (size >= kDirectMmapThreshold) {
             // Round up to page size for mmap
             size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -231,14 +348,111 @@ public:
             void* p = vm::mapPages(rounded);
             if (!p) return nullptr;
 #endif
+#if SMASH_DEBUG_STATS
+            noteDirect(p, rounded, noteItem(what, file, line, rounded, p, false));
+#else
             noteDirect(p, rounded);
+#endif
             return p;
         }
         // Small allocation: bump-allocate and memset
-        void* p = allocate(size, align);
+        void* p = allocate(size, align, what SMASH_META_SITE_PASS);
         if (p) __builtin_memset(p, 0, size);
         return p;
     }
+
+    // SMASH_DEBUG_STATS: names a private mapping of smash's that is not
+    // bootstrap memory (VmRegion's flat page tables), so the report covers
+    // it. Nothing otherwise.
+    void noteForeign(const void* p, size_t len, const char* what) {
+#if SMASH_DEBUG_STATS
+        const size_t i = num_foreign_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= sizeof(foreign_) / sizeof(foreign_[0]) || !p) return;
+        foreign_[i].len = len;
+        foreign_[i].what = what;
+        foreign_[i].base.store(static_cast<char*>(const_cast<void*>(p)), std::memory_order_release);
+#else
+        (void)p; (void)len; (void)what;
+#endif
+    }
+
+#if SMASH_DEBUG_STATS
+    // The report (from upstream #153): fn(item, where, stat, value), where
+    // in {bump, direct, foreign, total} and stat in {count, requested,
+    // virtual, resident}. A bump item under a page is reported by what was
+    // asked for only; its share of the resident memory is the bump total
+    // less the large items ("bump_small_residual"). A page two large bump
+    // items share counts for both. Diagnostics only.
+    template <class Fn>
+    void forEachMetaStat(Fn&& fn) const {
+        vm::ResidentScan rs;
+        const size_t ps = pageSize();
+        auto res = [&](const char* b, size_t len) -> size_t {
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(b) & ~static_cast<uintptr_t>(ps - 1);
+            const uintptr_t hi = (reinterpret_cast<uintptr_t>(b) + len + ps - 1) & ~static_cast<uintptr_t>(ps - 1);
+            return rs.residentBytes(reinterpret_cast<void*>(lo), hi - lo);
+        };
+        size_t nb = num_big_.load(std::memory_order_acquire);
+        if (nb > kMaxBig) nb = kMaxBig;
+        size_t d = num_direct_.load(std::memory_order_relaxed);
+        if (d > kMaxDirect) d = kMaxDirect;
+        size_t big_res_total = 0;
+        for (int i = 0; i < kMaxItems; ++i) {
+            const uint64_t key = items_[i].key.load(std::memory_order_acquire);
+            if (!key) continue;
+            char w[96];
+            itemLabel(items_[i], w, sizeof(w));
+            size_t big_n = 0, big_res = 0;
+            for (size_t b = 0; b < nb; ++b) {
+                char* base = big_[b].base.load(std::memory_order_acquire);
+                if (!base || big_[b].item != key) continue;
+                ++big_n;
+                big_res += res(base, big_[b].len);
+            }
+            size_t dn = 0, dvirt = 0, dres = 0;
+            for (size_t k = 0; k < d; ++k) {
+                char* base = direct_[k].base.load(std::memory_order_acquire);
+                if (!base || direct_[k].item != key) continue;
+                ++dn;
+                dvirt += direct_[k].len;
+                dres += res(base, direct_[k].len);
+            }
+            const size_t cnt = items_[i].count.load(std::memory_order_relaxed);
+            const size_t req = items_[i].bytes.load(std::memory_order_relaxed);
+            if (cnt > dn) {
+                fn(w, "bump", "count", cnt - dn);
+                fn(w, "bump", "requested", req - dvirt);
+                if (big_n) fn(w, "bump", "resident", big_res);
+                if (big_n && big_n != cnt - dn) fn(w, "bump", "resident_items", big_n);
+            }
+            if (dn) {
+                fn(w, "direct", "count", dn);
+                fn(w, "direct", "virtual", dvirt);
+                fn(w, "direct", "resident", dres);
+            }
+            big_res_total += big_res;
+        }
+        size_t bump_res = 0, bump_used = 0;
+        const size_t n = num_regions_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t off = regions_[i].offset.load(std::memory_order_relaxed);
+            bump_res += rs.residentBytes(regions_[i].base, off);
+            bump_used += off;
+        }
+        fn("bump_total", "bump", "requested", bump_used);
+        fn("bump_total", "bump", "resident", bump_res);
+        fn("bump_small_residual", "bump", "resident", bump_res > big_res_total ? bump_res - big_res_total : 0);
+        size_t nf = num_foreign_.load(std::memory_order_relaxed);
+        if (nf > sizeof(foreign_) / sizeof(foreign_[0])) nf = sizeof(foreign_) / sizeof(foreign_[0]);
+        for (size_t k = 0; k < nf; ++k) {
+            char* base = foreign_[k].base.load(std::memory_order_acquire);
+            if (!base) continue;
+            fn(foreign_[k].what ? foreign_[k].what : "other", "foreign", "virtual", foreign_[k].len);
+            fn(foreign_[k].what ? foreign_[k].what : "other", "foreign", "resident", res(base, foreign_[k].len));
+        }
+        fn("bootstrap_total", "total", "resident", resident());
+    }
+#endif
 
     // Diagnostics: bytes handed out, bytes mapped, and region count. Every
     // slab span costs a descriptor plus a bitmap here, so this is what runs
@@ -329,14 +543,15 @@ inline size_t nextArrayStagger() {
 // one stagger span longer. Measured: malloc+free of 2 MiB 40 -> 12 us.
 // An array aligned beyond a cache line is left where the mapping starts.
 template<typename T>
-T* bootstrapArray(size_t count) {
+T* bootstrapArray(size_t count, const char* what = nullptr SMASH_META_SITE_DECL) {
     size_t bytes = count * sizeof(T);
     auto& ba = BootstrapAlloc::instance();
     if (bytes >= BootstrapAlloc::kDirectMmapThreshold && alignof(T) <= kArrayStaggerLine) {
-        char* base = static_cast<char*>(ba.allocateZeroed(bytes + kArrayStaggerSpan, alignof(T)));
+        char* base = static_cast<char*>(
+            ba.allocateZeroed(bytes + kArrayStaggerSpan, alignof(T), what SMASH_META_SITE_PASS));
         return base ? reinterpret_cast<T*>(base + nextArrayStagger()) : nullptr;
     }
-    return static_cast<T*>(ba.allocateZeroed(bytes, alignof(T)));
+    return static_cast<T*>(ba.allocateZeroed(bytes, alignof(T), what SMASH_META_SITE_PASS));
 }
 
 } // namespace smash
