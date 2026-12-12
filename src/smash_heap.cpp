@@ -1995,6 +1995,12 @@ uint64_t smash_test_reopens(void) {
     auto* heap = SmashRedirect::getHeap();
     return heap ? heap->testReopens() : 0;
 }
+// From upstream #165 (tests/fork_restore_race_test.cpp, util/test_hooks.h).
+extern "C" __attribute__((visibility("default")))
+SmashTestHooks* smash_test_hooks(void) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap ? heap->testForkHooks() : nullptr;
+}
 #endif
 
 // Diagnostic / test hook (not public API): SMASH_EAGER_FILL and

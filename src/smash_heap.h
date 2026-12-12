@@ -2875,6 +2875,7 @@ public:
         return true;
     }
 #ifdef SMASH_TEST_HOOKS
+    SmashTestHooks* testForkHooks() { return &compressor_.test_fork_; }
     // libsmash_testhooks only (CompressorThread::testReopened).
     void testSetReopenCallback(void (*cb)(void*)) {
         compressor_.test_reopen_cb_.store(cb, std::memory_order_release);
@@ -3000,16 +3001,29 @@ public:
     // unlock() releases what was taken, and forkChild() re-initialises the
     // rest.
     void lock() SMASH_NO_TS_ANALYSIS {
+        // First, before any lock: wait for the application threads that are
+        // inside a page transition and keep new ones out until unlock()
+        // (CompressorThread::fork_gate_): a fork must not land between a
+        // restore's making its page accessible and its storing ACTIVE. In
+        // compress-only mode too, where nothing else is done here.
+        if (compression_inited_) compressor_.closeForkGate();
         if (isCompressOnlyMode()) return;
         if (compression_inited_) compressor_.pauseForFork();
         collectForkLocks(fork_locks_);
         g_fork_set_held = fork_locks_.lockAll();
+#ifdef SMASH_TEST_HOOKS
+        if (compression_inited_) compressor_.testForkHoldNow();
+#endif
     }
     void unlock() SMASH_NO_TS_ANALYSIS {
-        if (isCompressOnlyMode()) return;
+        if (isCompressOnlyMode()) {
+            if (compression_inited_) compressor_.openForkGate();
+            return;
+        }
         g_fork_set_held = false;
         fork_locks_.unlockAll();
         if (compression_inited_) compressor_.resumeAfterFork();
+        if (compression_inited_) compressor_.openForkGate();
     }
     // A fault on the thread that holds the fork lock set. libc's fork()
     // runs code of its own between the atfork handlers, with the set held:

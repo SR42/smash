@@ -28,6 +28,8 @@
 #include "../util/relaxed.h"
 #include <climits>
 #include "../util/fork_locks.h"
+#include "../util/fork_gate.h"       // fork() against page transitions on application threads
+#include "../util/test_hooks.h"      // SMASH_TEST_HOOKS: fork/restore fault injection
 #include "../util/cpu_shard.h"
 #include "../util/exit_guard.h"
 #include "../util/safe_printf.h"
@@ -2030,7 +2032,65 @@ class CompressorThread {
     bool fork_mid_tick_ = false;   // pauseForFork gave up with a tick in flight
     std::atomic<bool> in_tick_{false};
 
+    // fork() against a page transition an application thread is in the
+    // middle of (from upstream #165, util/fork_gate.h). A restore makes its
+    // page accessible, releases the blob and stores ACTIVE, under the page
+    // lock. A fork that lands between those steps gives the child an
+    // accessible page still marked COMPRESSED, with its blob or with none:
+    // the child's stores to it do not fault, and the next restore of the
+    // page in the child (a prefetch, a wait pin, a hint, the kill switch)
+    // puts the old contents, or zeros, over them
+    // (tests/fork_restore_race_test.cpp: one or the other in every scenario
+    // with a restorer parked there). Upstream's window was as long as the
+    // fork, since its blob release takes a store lock the prepare holds;
+    // this branch's release takes one only when it empties a region, so
+    // here it is the instructions between the two, and the fork's length
+    // for that one release.
+    //
+    // The prepare closes the gate before it takes any lock and waits for the
+    // sections inside; new ones wait outside, holding nothing. Inside:
+    // handleFault (and the prefetch it drives), hintRestore (hot hints, the
+    // wait pin's settle, held ranges, the application's mprotect and
+    // friends), detachExternalRange. A thread of smash's never waits at it
+    // (g_smash_thread): the prepare waits for the tick, and a tick whose
+    // thread waited for the fork would be a deadlock for as long as that
+    // wait lasts. What the coordinator restores by itself and can leave for
+    // later, it leaves when the gate is closed (makeInert, the scan of
+    // blocked threads).
+    //
+    // Unlike upstream, the wait for a tick in flight keeps its bound (2 s,
+    // pauseForFork): past it a compressor thread's own transition can still
+    // cross the fork, as before. Upstream waits without one.
+    ForkGate fork_gate_;
+    int enterForkGate() { return fork_gate_.enter([] { return g_smash_thread; }); }
+    struct Try {};
+    struct ForkGateScope {
+        CompressorThread* t;
+        int slot;
+        explicit ForkGateScope(CompressorThread* c) : t(c), slot(c->enterForkGate()) {}
+        ForkGateScope(CompressorThread* c, Try) : t(c), slot(c->fork_gate_.tryEnter()) {}
+        bool ok() const { return slot >= 0; }
+        ~ForkGateScope() { if (slot >= 0) t->fork_gate_.leave(slot); }
+        ForkGateScope(const ForkGateScope&) = delete;
+        ForkGateScope& operator=(const ForkGateScope&) = delete;
+    };
+
 public:
+    // SmashHeap::lock() (fork prepare), before any lock is taken; and
+    // SmashHeap::unlock(), parent and child.
+    void closeForkGate() {
+#ifdef SMASH_TEST_HOOKS
+        fork_gate_.close(&test_fork_.gate_draining);
+#else
+        fork_gate_.close();
+#endif
+    }
+    void openForkGate() { fork_gate_.open(); }
+#ifdef SMASH_TEST_HOOKS
+    // tests/fork_restore_race_test.cpp (util/test_hooks.h).
+    SmashTestHooks test_fork_;
+    void testForkHoldNow() { testForkHold(test_fork_); }
+#endif
     // Pause the coordinator (called from a pthread_atfork prepare handler in
     // the parent before fork()). Wait briefly for any in-flight tick to
     // finish. We cap the wait so a stuck tick can never deadlock fork().
@@ -2100,6 +2160,7 @@ public:
         starting_.store(0, std::memory_order_release);
         paused_.store(false, std::memory_order_release);
         in_tick_.store(false, std::memory_order_release);
+        fork_gate_.resetInChild();   // a parent thread's slot is nobody's here
         coord_thread_ = pthread_t{};
         for (int i = 0; i < kMaxHelpers; ++i) {
             helper_threads_[i] = pthread_t{};
@@ -6285,10 +6346,17 @@ private:
                 locks_->unlock(adj);
                 return 0;
             }
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(test_fork_, reinterpret_cast<uintptr_t>(adj_addr));
+            testStall(test_fork_, kWherePrefetch, kPointRestored, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
 
             // Release compressed blob (sharded by page index)
             releaseBlob(adj);
             compressed_[adj] = {};
+#ifdef SMASH_TEST_HOOKS
+            testStall(test_fork_, kWherePrefetch, kPointReleased, reinterpret_cast<uintptr_t>(adj_addr));
+#endif
 
             pstats::onExit(adj, pstats::kPrefetch);
             cold_count_[adj] = refaultColdStart();
@@ -14239,8 +14307,15 @@ private:
                 deferred_pending_n_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+#ifdef SMASH_TEST_HOOKS
+        testNoteRestored(test_fork_, reinterpret_cast<uintptr_t>(page_addr));
+        testStall(test_fork_, kWhereDrain, kPointRestored, reinterpret_cast<uintptr_t>(page_addr));
+#endif
         releaseBlob(i);
         compressed_[i] = {};
+#ifdef SMASH_TEST_HOOKS
+        testStall(test_fork_, kWhereDrain, kPointReleased, reinterpret_cast<uintptr_t>(page_addr));
+#endif
         if (page_tier_) page_tier_[i] = kTierNone;
         pstats::onExit(i, pstats::kRestored);
         cold_count_[i] = 0;
@@ -14259,7 +14334,7 @@ private:
         const bool tags = g_tag_density || g_refault_probation;
         forEachLivePageAll([&](size_t i) {
             if (stop) return;
-            if (paused_.load(std::memory_order_relaxed)) [[unlikely]] {   // a fork is waiting
+            if (paused_.load(std::memory_order_relaxed) || fork_gate_.closed()) [[unlikely]] {   // a fork is waiting
                 stop = true;
                 ++left;
                 return;
@@ -15191,8 +15266,16 @@ public:
         return true;
     }
 
+    // fork() must not land inside a restore (fork_gate_). A fault on a page
+    // this thread holds the lock of (smash's own access) never waits: it is
+    // not inside a restore of that page.
     bool handleFault(uintptr_t addr) {
         if (!vm_->contains(addr)) return false;
+        if (locks_->heldByThisThread(vm_->pageIndex(addr))) return handleFaultGated(addr);
+        ForkGateScope gate(this);
+        return handleFaultGated(addr);
+    }
+    bool handleFaultGated(uintptr_t addr) {
         FaultTimer fault_timer(pc_);
         if (cfg_fault_timing_) [[unlikely]] fault_timer.lat = &h_lat_;
 
@@ -15327,6 +15410,10 @@ public:
                 return true;
             }
             capStallDone();
+#ifdef SMASH_TEST_HOOKS
+            testNoteRestored(test_fork_, reinterpret_cast<uintptr_t>(page_addr));
+            testStall(test_fork_, kWhereFault, kPointRestored, reinterpret_cast<uintptr_t>(page_addr));
+#endif
 
             // The page's bucket for the bias and the statistics below, read
             // while the page lock still keeps a release from clearing it. A
@@ -15338,6 +15425,9 @@ public:
             // Release compressed blob (sharded store)
             releaseBlob(page_idx);
             compressed_[page_idx] = {};
+#ifdef SMASH_TEST_HOOKS
+            testStall(test_fork_, kWhereFault, kPointReleased, reinterpret_cast<uintptr_t>(page_addr));
+#endif
             if (page_tier_) page_tier_[page_idx] = kTierNone;
 
             if (pst_t0) [[unlikely]] {
@@ -15944,7 +16034,10 @@ public:
         while (i < n || j < scan_pin_n_) {
             if (j >= scan_pin_n_ || (i < n && scan_new_[i].idx < scan_pins_[j])) {
                 size_t ix = 0;
-                const bool ok = pinWaitPage(scan_new_[i].addr, ix);
+                // The pin may restore the page: not with a fork on its way.
+                // Left unpinned, the next scan finds the word again.
+                ForkGateScope gate(this, Try{});
+                const bool ok = gate.ok() && pinWaitPage(scan_new_[i].addr, ix);
                 // (An external page untracked and tracked again since it
                 // was found has another slot: not the one in the set.)
                 if (ok && ix != scan_new_[i].idx) unpinWaitPage(ix);
@@ -15992,6 +16085,7 @@ public:
     // no fault back. A unit compressed whole comes back whole. True: the
     // page is resident and writable.
     bool hintRestore(size_t i) {
+        ForkGateScope gate(this);   // a restore: not across a fork()
         if (unitWhole(i)) {
             PageState ust = PageState::EMPTY;
             if (restoreUnit(i, ust, /*quiet=*/true)) return true;
@@ -16220,6 +16314,7 @@ public:
 
     size_t detachExternalRange(uintptr_t start, uintptr_t end, ExtDetach mode) {
         if (!vm_ || !states_ || !locks_ || !compressed_) return 0;
+        ForkGateScope gate(this);   // page locks and restores: not across a fork()
         const size_t contig = vm_->contigPages();
         size_t n = 0;
         if (mode == ExtDetach::kRestoreAll) {   // mlockall

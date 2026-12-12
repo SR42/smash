@@ -2136,6 +2136,41 @@ held by threads that are not there, the trackers' descriptors).
 
 Test: `test_fork_cold_stdio` (see [tests.md](tests.md)).
 
+## A fork inside a restore gave the child a page marked compressed (fixed 2026-12-12)
+
+From upstream #165. A restore makes its page accessible, releases the blob,
+clears the page's entry and stores ACTIVE, all under the page lock. A `fork()`
+on another thread that lands between the first step and the last gives the
+child the page as it was at that instant: accessible, and still COMPRESSED.
+The child's stores to it do not fault. The next thing in the child that
+restores the page (a prefetch along a scan, a wait pin, a hint, the kill
+switch's drain) decodes the blob over what the child wrote, or, when the blob
+was already released and the entry cleared, maps a zero page there.
+
+Upstream's window was as long as the fork: its blob release takes a store
+lock, the fork prepare holds every store lock, and a thread that faulted
+during the prepare parked exactly there. **On this branch the window is the
+instructions between the two steps**: `CompressStore::release` takes a shard
+lock only when it empties a region. So the scenario that fails upstream
+without a hook (`hold`: the forker parked at the end of its prepare, another
+thread faulting) does not fail here, with or without the fix, and the defect
+is shown with a restore parked in its window by a test hook: the child then
+loses its write (parked after the page is accessible) or reads zeros (parked
+after the release) for every restorer, in the fault handler, in a prefetch
+and in the quiet restore of a hint.
+
+The fix is upstream's gate (`util/fork_gate.h`, `CompressorThread::fork_gate_`):
+`SmashHeap::lock()` closes it before any lock is taken and waits for the
+sections inside; `handleFault`, `hintRestore` and `detachExternalRange` are
+sections, entered before the page lock. Differences here: smash's threads
+never wait at the gate by their mark (`g_smash_thread`), the coordinator's
+own restores (`makeInert`, the pins of the scan of blocked threads) are left
+for later while it is closed, and the wait for a tick in flight keeps its
+2 s bound, which upstream removed: past it a compressor thread's transition
+can still cross a fork, as before.
+
+`test_fork_restore_*` ([tests.md](tests.md)).
+
 ## A thread whose first allocation is inside pthread_getattr_np hung (fixed 2026-12-11)
 
 Found by upstream #148's Rust test, which hangs in full mode on this branch

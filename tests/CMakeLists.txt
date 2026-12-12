@@ -1141,6 +1141,44 @@ foreach(_rr_mode fault drain prefetch)
   endforeach()
 endforeach()
 
+# fork() against a restore in flight (from upstream #165): a parent thread
+# that had restored a page but not yet stored ACTIVE when fork() ran left the
+# child an accessible page still marked COMPRESSED, and a later restore in
+# the child put the old contents, or zeros, over what the child had written.
+# libsmash_testhooks parks the forker at the end of the fork prepare (hold)
+# or a restorer inside its window (stall-*); the child writes, runs each
+# restorer and reads the page back. mmap buffers run under
+# SMASH_TRACK_EXTERNAL=1.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fork_restore_race_test fork_restore_race_test.cpp)
+  set_target_properties(fork_restore_race_test PROPERTIES CXX_STANDARD 20)
+  target_include_directories(fork_restore_race_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(fork_restore_race_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  add_dependencies(fork_restore_race_test smash_testhooks)
+  foreach(_fr_scen hold stall-restored stall-released pf-stall-restored pf-stall-released
+                   hint-stall-restored hint-stall-released)
+    foreach(_fr_lo 0 1)
+      set(_fr_name test_fork_restore_${_fr_scen})
+      if(_fr_lo)
+        set(_fr_name ${_fr_name}_large_only)
+      endif()
+      add_test(NAME ${_fr_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+          "SMASH_LARGE_ONLY=${_fr_lo}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH=adaptive"
+          $<TARGET_FILE:fork_restore_race_test> ${_fr_scen} all)
+      set_tests_properties(${_fr_name} PROPERTIES TIMEOUT 300)
+    endforeach()
+  endforeach()
+  foreach(_fr_scen hold stall-restored detach-stall-restored)
+    add_test(NAME test_fork_restore_${_fr_scen}_external
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:fork_restore_race_test> ${_fr_scen} all mmap)
+    set_tests_properties(test_fork_restore_${_fr_scen}_external PROPERTIES TIMEOUT 300)
+  endforeach()
+endif()
+
 # Restore order (from upstream #167): a store another thread makes right
 # after smash has made a page accessible again must survive whatever smash
 # does next. libsmash_testhooks reports each such page to the test and
