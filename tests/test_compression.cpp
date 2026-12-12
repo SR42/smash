@@ -570,10 +570,22 @@ static void testRecompressBackoff() {
           static_cast<int>(states.get(idx)));
     CHECK(rc[idx] == 0, "recompress: count %d after %d compressed ticks, want 0", int(rc[idx].load()),
           5 * kRcDecayColdTicks + 8);
+    // That page has stayed compressed for the window (thrash_window_,
+    // kRcDecayColdTicks): its fault is not a page coming back, the count
+    // stays 0 and the next compression waits the floor and the tick the read
+    // check watches it for, no longer. (It counted, and waited the rc=1
+    // wait, until upstream #154's idea was taken.)
     CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: restore fault after decay");
-    CHECK(rc[idx] == 1, "recompress: count %d after the fault that followed the decay", int(rc[idx].load()));
+    CHECK(rc[idx] == 0, "recompress: count %d after the fault of a page that had stayed compressed, want 0",
+          int(rc[idx].load()));
     const int again = ticksUntilCompressed(compressor, states, idx, 400);
-    CHECK(again == wait[1], "recompress: after decay waited %d ticks, want %d (the rc=1 wait)", again, wait[1]);
+    CHECK(again == floor + 1, "recompress: after a long stay waited %d ticks, want %d (the floor and one)", again,
+          floor + 1);
+    // Faulted back at once, it has come back: the schedule starts over.
+    CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: restore fault after the long stay");
+    CHECK(rc[idx] == 1, "recompress: count %d after a fault right after compression, want 1", int(rc[idx].load()));
+    const int over = ticksUntilCompressed(compressor, states, idx, 400);
+    CHECK(over == wait[1], "recompress: schedule started over with %d ticks, want %d (the rc=1 wait)", over, wait[1]);
     CHECK(compressor.handleFault(reinterpret_cast<uintptr_t>(page)), "recompress: final restore fault");
     CHECK(page[0] == 0x3d && page[kPageSize - 1] == 0x3d, "recompress: data mismatch at the end");
 }

@@ -1539,6 +1539,85 @@ columns were glibc. What showed it was that nothing was compressed in
 either column (`cold_rss_end_pct` 100.2 against 19.1 in the gate before).
 A column whose compression numbers read as "no smash" is no smash.
 
+## What counts as coming back (2026-12-12, upstream #154)
+
+A page that faults back from compression waits twice as long for its next
+compression (`recompress_count_`), and its bucket counts it as come back.
+Upstream #154 calls that thrash only when the page had been compressed for
+less than the cold floor and its fault did not join a prefetch stream, makes
+the bucket's bias a rate (it was a latch there) and stops a resident page's
+quiet ticks from lowering its count. This branch had the last two already
+(came back against kept; the count falls only while a page is compressed),
+and its rule for streams is the opposite one (a page a stream restored and
+passed counts as come back: "What a fault restores besides its page"). So
+upstream's rules were built in behind switches and measured.
+
+256 MiB of small objects, read every P seconds, in order or a quarter of
+them at random; cold floor 2 s; 8 cycles at P = 6, 6 at P = 14; soft-dirty
+tracking (reads of resident pages are not seen). Scan seconds are the sum
+over the cycles, RSS the average while idle:
+
+| workload | rule | scans s | compressions | RSS MB |
+|---|---|---|---|---|
+| in order, P = 6 | every come-back counts (before) | 3.37 | 200 000 | 250 |
+| | window = the floor (upstream's) | 3.79 | 266 000 | 224 |
+| | and streams exempt (upstream's rule) | 5.57 | 532 000 | 244 |
+| | window = 8 ticks (taken) | 3.36 | 200 000 | 250 |
+| random, P = 6 | before | 3.76 | 164 000 | 237 |
+| | window = the floor | 5.13 | 260 000 | 222 |
+| | and streams exempt | 4.92 | 245 000 | 224 |
+| | window = 8 ticks | 4.05 | 171 000 | 249 |
+| in order, P = 14 | before | 3.25 | 266 000 | 171 |
+| | window = the floor, or 8 ticks | 4.12 | 399 000 | 106 |
+| random, P = 14 | before | 4.51 | 280 000 | 180 |
+| | window = the floor, or 8 ticks | 5.45 | 355 000 | 103 |
+| in order, P = 30, floor 10 s (5 cycles) | before | 2.63 | 200 000 | 186 |
+| | window = 8 ticks | 3.48 | 333 000 | 131 |
+
+What the rows say:
+
+- **Streams exempt** recompresses the whole heap before every scan at
+  P = 6: the result that made this branch count stream-passed pages in the
+  first place. Not taken.
+- **The window is right at long periods and wrong at short ones when it is
+  the floor.** At P = 14 a page is compressed for most of each period;
+  counting its fault made it wait twice as long, then four times, and from
+  the third cycle on it was compressed in every other one. With the window the heap is
+  compressed in every cycle: 65 MB less on average for 0.15 s more per scan.
+  At P = 6 and a floor of 2 s a page is compressed for 2 s of 6, and a
+  window of one floor takes that for paid.
+- **A fixed 8 ticks** separates the two. It is what compressing and
+  restoring a page costs that a stay has to pay for, and that does not grow
+  with the floor. It is also the stay after which a page already counted as
+  kept for its bucket (`kRcDecayColdTicks`), so a page is now kept or come
+  back and never both. At the default floor of 10 s it is close to
+  upstream's value.
+- Scaling the count's decay with the count (upstream's
+  `decayCompressedRecompressCount`) changed nothing measurable here beside
+  the window (in order, P = 6: 3.77 s and 266 000 against 3.79 and 266 000).
+  Not taken.
+
+`bench_sqlite` (cool 25 s, serve 8 s) does not see the rule: every metric
+within 1 % with the window at 0, 8 and the floor.
+
+Not covered by a test: the window in `restoreUnit` (THP units need the idle
+bitmap) and in the dry run's projected fault back.
+
+The gate against the step before: level, except larson 144 -> 131 M ops/s and
+malloc(64)+free 7.09 -> 7.29 ns, with no instruction changed in any function
+of either path and no data symbol moved: the functions behind the fault
+handler, which grew, are 1088 bytes further on (`xxmalloc`, `xxfree`,
+`ThreadCache::refill`), the ones before it are where they were. With every
+function of both builds on a cache line: larson 137.6 and 135.6, the pair
+7.10 and 7.15 ns (13 interleaved runs). Placement, as in the section below.
+
+**From here on the gate reads larson, 64 KiB churn and the malloc+free pair
+in two layouts** (as built, and `-falign-functions=64`), and a difference
+counts only if both show it. Which side of its two speeds the build that
+ships lands on is not something a change to the compressor decides or a
+measurement on this host predicts: a release is built by another compiler
+on another machine.
+
 ## The page map's bound and larson (2026-12-12, upstream #155)
 
 Upstream #155 makes `PageMap::get()` return null for an address at or above

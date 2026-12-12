@@ -1083,6 +1083,26 @@ function(smash_add_preload_test name target)
   set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
 endfunction()
 
+# What counts as coming back for the recompression back-off (the idea and
+# the test's two cases from upstream #154; thrash_window_ in
+# compressor_thread.h): a page read right after it was compressed backs off,
+# one that had stayed compressed for the window does not. Read off the page's
+# own back-off count (smash_page_info), in both modes.
+add_executable(thrash_classify_test thrash_classify_test.cpp)
+set_target_properties(thrash_classify_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(thrash_classify_test PRIVATE ${CMAKE_DL_LIBS})
+foreach(_tc_mode 0 1)
+  if(_tc_mode)
+    set(_tc_name test_thrash_classify_large_only)
+  else()
+    set(_tc_name test_thrash_classify)
+  endif()
+  smash_add_preload_test(${_tc_name} thrash_classify_test
+    ENV "SMASH_LARGE_ONLY=${_tc_mode}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_THRASH_WINDOW_TICKS=3" "SMASH_PREFETCH=off"
+    TIMEOUT 180)
+endforeach()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

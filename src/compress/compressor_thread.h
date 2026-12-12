@@ -568,12 +568,38 @@ class CompressorThread {
     Relaxed<uint8_t>* recompress_count_ = nullptr;
 
     // Ticks a COMPRESSED page has stayed compressed this time, counted by
-    // phase1Range up to kRcDecayColdTicks and reset there whenever it sees
-    // the page uncompressed (it always does between a restore and the next
+    // phase1Range (to 255) and reset there whenever it sees the page
+    // uncompressed (it always does between a restore and the next
     // compression: only Phase 1 advances the cold count Phase 2 needs). On
     // reaching kRcDecayColdTicks the page counts as "stayed" for its bucket
     // -- see noteBucketOutcome.
     Relaxed<uint8_t>* settle_ticks_ = nullptr;
+
+    // What counts as coming back (the idea from upstream #154; the window
+    // and where it applies are this branch's). A page that comes back backs
+    // off, itself (recompress_count_) and through its bucket
+    // (noteBucketOutcome), only if it had been compressed for fewer than
+    // thrash_window_ ticks. One that stayed compressed for the window was
+    // cold and has been touched; compressing it paid, and it will again. It
+    // used to count whatever the stay: 256 MiB read in order every 30 s at
+    // the default floor of 10 s were compressed in every other cycle
+    // (186 MB resident on average between the scans) where it is every
+    // cycle now (131 MB), for 0.17 s more of each scan.
+    //
+    // The window is kRcDecayColdTicks, the stay after which a page counts
+    // as kept for its bucket, so a page is kept or come back and no longer
+    // both. SMASH_THRASH_WINDOW_TICKS=N sets it; 0 = every come-back counts.
+    // Upstream's window is the cold floor, which at a floor of 2 s takes 2 s
+    // of compression for paid: 256 MiB scanned every 6 s were then
+    // compressed again every other cycle (scans 3.79 s against 3.37, 266 000
+    // compressions against 200 000). And upstream exempts a fault that
+    // joins a prefetch stream, which this branch does not: there every
+    // cycle recompressed everything (5.57 s, 532 000). See
+    // agents/performance.md, "What counts as coming back".
+    uint32_t thrash_window_ = kRcDecayColdTicks;
+    bool cameBackSoon(size_t i) const {
+        return thrash_window_ == 0 || settle_ticks_[i] < thrash_window_;
+    }
 
     // The (arena, bucket) stats index + 1 of each page, as compressPage found
     // it (0: none), for the bucket bias and the fault-time statistics
@@ -664,7 +690,8 @@ class CompressorThread {
     // kPfMarkEager beside either: the page was an eager fill page when it
     // was restored (eagerPage), which is asked then: the next scan that
     // sees the page resident makes it an ordinary one.
-    static constexpr uint8_t kPfMarkArmed = 1, kPfMarkFresh = 2, kPfMarkState = 3, kPfMarkEager = 4;
+    static constexpr uint8_t kPfMarkArmed = 1, kPfMarkFresh = 2, kPfMarkState = 3, kPfMarkEager = 4,
+                             kPfMarkLate = 8;
     Relaxed<uint8_t>* pf_mark_ = nullptr;
     std::atomic<bool> pf_marked_{false};
     // The stream table. An entry is the range of pages [lo, hi] its recent
@@ -983,6 +1010,11 @@ class CompressorThread {
         // those compressed again with no access seen.
         std::atomic<uint64_t> pf_faults{0}, pf_pages{0}, pf_stream_hits{0}, pf_speculative{0},
                               pf_touched{0}, pf_wasted{0};
+        // Pages that came back (a fault, or a stream passing a prefetched
+        // page; not a restore the allocator caused): those that count
+        // against the page and its bucket, and those that had stayed
+        // compressed for the window (thrash_window_) and do not.
+        std::atomic<uint64_t> cb_soon{0}, cb_late{0};
         // Page bytes of the compressions that were stored, and the blob bytes
         // they produced (0 for a page stored as the all-zero mark): what
         // SMASH_REPORT and the metrics file print as the run's ratio.
@@ -3146,10 +3178,11 @@ private:
                 const uint8_t prev = cold_count_[i];
                 cold_count_[i] = advanceCold(prev, 0);
                 decayRecompressCount(i, prev);
-                if (settle_ticks_[i] < kRcDecayColdTicks) {
-                    const uint32_t s = settle_ticks_[i] + tick_inc_;
+                if (const uint32_t settled = settle_ticks_[i]; settled < 255) {
+                    const uint32_t s = settled + tick_inc_;
                     settle_ticks_[i] = static_cast<uint8_t>(s > 255 ? 255 : s);
-                    if (s >= static_cast<uint32_t>(kRcDecayColdTicks)) {
+                    if (settled < static_cast<uint32_t>(kRcDecayColdTicks) &&
+                        s >= static_cast<uint32_t>(kRcDecayColdTicks)) {
                         const size_t bidx = bucketOfPage(i);
                         if (bidx < kBucketTableLen) noteBucketOutcome(bidx, false);
                         // An eager page that has stayed is a cold page like
@@ -6009,12 +6042,16 @@ private:
             const uint8_t m = pf_mark_[q];
             if (m == 0) continue;
             pf_mark_[q] = 0;
+            ++n;
+            // (It had stayed compressed for the window when it was
+            // restored: thrash_window_.)
+            if (m & kPfMarkLate) { pc_.cb_late.fetch_add(1, std::memory_order_relaxed); continue; }
+            pc_.cb_soon.fetch_add(1, std::memory_order_relaxed);
             const uint8_t rc = recompress_count_[q];
             if (rc < 255) recompress_count_[q] = static_cast<uint8_t>(rc + 1);
             const size_t b = bucketOfPage(q);
             // (An eager fill page says nothing of its bucket: see the fault.)
             if (b < kBucketTableLen && !(m & kPfMarkEager)) noteBucketOutcome(b, true);
-            ++n;
         }
         if (n) pc_.pf_touched.fetch_add(n, std::memory_order_relaxed);
     }
@@ -6186,7 +6223,8 @@ private:
             cold_count_[adj] = refaultColdStart();
             noteRestored(adj);
             if (pf_mark_ && guess) {
-                pf_mark_[adj] = static_cast<uint8_t>(kPfMarkFresh | (eagerPage(adj) ? kPfMarkEager : 0));
+                pf_mark_[adj] = static_cast<uint8_t>(kPfMarkFresh | (eagerPage(adj) ? kPfMarkEager : 0) |
+                                                     (cameBackSoon(adj) ? 0 : kPfMarkLate));
                 if (!pf_marked_.load(std::memory_order_relaxed)) pf_marked_.store(true, std::memory_order_relaxed);
             }
             // ACTIVE last: see releaseCompressedPages.
@@ -11689,6 +11727,8 @@ public:
         cfg_test_tick_delay_ms_ = v ? std::atoi(v) : 0;
         v = std::getenv("SMASH_TEST_NO_MEM_SNAPSHOT");
         cfg_test_no_mem_snapshot_ = v && v[0] == '1';
+        v = std::getenv("SMASH_THRASH_WINDOW_TICKS");
+        if (v && *v) thrash_window_ = static_cast<uint32_t>(std::max(0, std::min(255, std::atoi(v))));
 #ifdef SMASH_TEST_HOOKS
         v = std::getenv("SMASH_TEST_RESTORE_GAP_US");
         cfg_test_restore_gap_us_ = v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
@@ -13084,8 +13124,13 @@ public:
                 // every period, where a run gives up after two. (A run does
                 // not count a restore that an allocation on the page
                 // caused; a dry run cannot tell one. The bucket's count of
-                // pages that came back is not kept either.)
-                if (recompress_count_[i] < 255) recompress_count_[i]++;
+                // pages that came back is not kept either.) As in a run,
+                // not a page that had stayed reclaimed for the window
+                // (thrash_window_): obs_tick_ is when it entered shadow.
+                const bool soon = thrash_window_ == 0 ||
+                    nominal_clock_ - obs_tick_[i] <
+                        static_cast<uint32_t>(getDeferredReclaimDelay()) + thrash_window_;
+                if (soon && recompress_count_[i] < 255) recompress_count_[i]++;
             }
         }
         if (why == 1) obs_.freed.fetch_add(1, std::memory_order_relaxed);
@@ -14389,6 +14434,7 @@ public:
         z(pc_.cp_in_bytes); z(pc_.cp_out_bytes);
         z(pc_.pf_faults); z(pc_.pf_pages); z(pc_.pf_stream_hits); z(pc_.pf_speculative);
         z(pc_.pf_touched); z(pc_.pf_wasted);
+        z(pc_.cb_soon); z(pc_.cb_late);
         z(pc_.f_monitor); z(pc_.f_shadow); z(pc_.f_compressed); z(pc_.f_active);
         for (int k = 0; k < PipelineCounters::kFaultKinds; ++k) {
             z(pc_.ft_count[k]); z(pc_.ft_ns[k]); z(pc_.ft_max_ns[k]);
@@ -14758,6 +14804,9 @@ public:
             (unsigned long long)ld(pc_.pf_pages), (unsigned long long)ld(pc_.pf_faults),
             (unsigned long long)ld(pc_.pf_stream_hits), (unsigned long long)ld(pc_.pf_speculative),
             (unsigned long long)ld(pc_.pf_touched), (unsigned long long)ld(pc_.pf_wasted));
+        put("[smash report]   pages that came back: %llu backed off, %llu had stayed compressed for the window "
+            "(%u ticks) and did not\n",
+            (unsigned long long)ld(pc_.cb_soon), (unsigned long long)ld(pc_.cb_late), thrash_window_);
         put("[smash report]   compressor CPU: %.2f s\n", ld(g.compressor_cpu_ns) / 1e9);
 
         // Why nothing was compressed, most specific cause first.
@@ -15033,9 +15082,13 @@ public:
         if (!quiet && (fault_st == PageState::COMPRESSED || fault_st == PageState::COMPRESSED_SHADOW)) {
             const bool by_alloc = states_->takeAllocReopened(i);
             if (by_alloc) pc_.f_alloc_reopen.fetch_add(1, std::memory_order_relaxed);
-            else if (recompress_count_[i] < 255) recompress_count_[i]++;
+            // (thrash_window_: a unit's pages are compressed together, so
+            // the faulting page's stay is the unit's.)
+            const bool counts = !by_alloc && cameBackSoon(i);
+            if (!by_alloc) (counts ? pc_.cb_soon : pc_.cb_late).fetch_add(1, std::memory_order_relaxed);
+            if (counts && recompress_count_[i] < 255) recompress_count_[i]++;
             // (Not an eager fill page: see fill_mark_.)
-            if (!by_alloc && fault_st == PageState::COMPRESSED && bidx < kBucketTableLen && !eagerPage(i))
+            if (counts && fault_st == PageState::COMPRESSED && bidx < kBucketTableLen && !eagerPage(i))
                 noteBucketOutcome(bidx, true);
         }
         fl.fetch_and(static_cast<uint8_t>(~kUnitWhole), std::memory_order_seq_cst);
@@ -15218,15 +15271,20 @@ public:
             // unless the allocator
             // handed out a block on the page, which is no evidence about the
             // page at all (see PageStateTable::markAllocReopened).
+            //
+            // Nor does a page count that had stayed compressed for the
+            // window (thrash_window_): it was cold, and it has been touched.
             const bool by_alloc = states_->takeAllocReopened(page_idx);
+            const bool counts = !by_alloc && cameBackSoon(page_idx);
             uint8_t prev_rc = recompress_count_[page_idx];
-            if (!by_alloc && prev_rc < 255) recompress_count_[page_idx] = prev_rc + 1;
+            if (counts && prev_rc < 255) recompress_count_[page_idx] = prev_rc + 1;
             if (by_alloc) pc_.f_alloc_reopen.fetch_add(1, std::memory_order_relaxed);
+            else (counts ? pc_.cb_soon : pc_.cb_late).fetch_add(1, std::memory_order_relaxed);
             // An eager fill page that comes back says it was not written
             // once; it says nothing of the pages of its bucket that waited
             // out the floor (upstream #125: counted, SQLite's cold wave came
             // 13 s late after its hot rows had been compressed eagerly).
-            if (!by_alloc && bidx < kBucketTableLen && !eagerPage(page_idx)) noteBucketOutcome(bidx, true);
+            if (counts && bidx < kBucketTableLen && !eagerPage(page_idx)) noteBucketOutcome(bidx, true);
 
             // Soft-dirty ROI: classify this decompress as a WRITE re-dirty (the
             // blob was genuinely invalidated → real churn) vs a READ fault (the

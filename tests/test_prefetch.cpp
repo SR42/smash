@@ -715,6 +715,40 @@ static void testStreamSeen() {
     unsetenv("SMASH_PREFETCH_SPECULATE");
 }
 
+// The pages a stream moves past count as come back only if they had been
+// compressed for less than the window when they were restored
+// (thrash_window_; the restore records it in the page's mark, kPfMarkLate).
+// After a long stay they are compressed again as soon as the stream's
+// guesses, like any cold page that was touched once.
+static void testStreamLate() {
+    setenv("SMASH_PREFETCH", "adaptive", 1);
+    setenv("SMASH_PREFETCH_SPECULATE", "0", 1);
+    // (A window past kRcDecayColdTicks: the stay is counted on beyond the
+    // point where a page counts as kept.)
+    setenv("SMASH_THRASH_WINDOW_TICKS", "12", 1);
+    int gap[2] = {0, 0};
+    for (int late = 0; late <= 1; ++late) {
+        Rig r({32});
+        if (late) for (int t = 0; t < 14; ++t) r.compressor.compressTick();
+        for (int p = 4; p <= 12; ++p) CHECK(r.compressed(p), "late(%d): page %d not compressed at the start", late, p);
+        r.fault(4);
+        r.fault(5);
+        CHECK(r.active(6) && r.active(7), "late(%d): 6 and 7 not restored", late);
+        r.fault(8);
+        const auto c = r.compressor.prefetchCounts();
+        CHECK(c.touched == 2, "late(%d): %llu pages counted as used; expected 2", late, (unsigned long long)c.touched);
+        const int t12 = r.ticksUntilCompressed(9, 13);
+        const int more = r.ticksUntilCompressed(6, 8);
+        CHECK(t12 > 0 && more >= 0, "late(%d): pages 9-12 and 6-7 compressed after %d and %d more ticks", late, t12, more);
+        gap[late] = more;
+    }
+    CHECK(gap[0] > 0, "pages a stream had moved past soon after their compression did not back off");
+    CHECK(gap[1] == 0, "pages that had stayed compressed for the window waited %d ticks more than the guesses",
+          gap[1]);
+    unsetenv("SMASH_THRASH_WINDOW_TICKS");
+    unsetenv("SMASH_PREFETCH_SPECULATE");
+}
+
 // A prefetched page that is written afterwards is counted as used, not as
 // compressed unused, once a scan has seen the write.
 static void testPrefetchTouched() {
@@ -743,6 +777,7 @@ int main() {
     testFastRecompress();
     testStreamReach();
     testStreamSeen();
+    testStreamLate();
     testPrefetchTouched();
     testPrefetchAdjacentPages();
     testPrefetchBoundaryClipping();
