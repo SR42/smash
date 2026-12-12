@@ -121,7 +121,7 @@
     smash_shadow_cap_info;
     smash_cgroup_info;
     smash_cgroup_warm_info;
-    smash_hold_info;
+    smash_hold_info; smash_fault_slot_info;
     # libsmash_testhooks only (SMASH_TEST_HOOKS); libsmash defines neither.
     smash_test_set_gap_callback;
     smash_test_reopens;

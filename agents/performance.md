@@ -470,7 +470,9 @@ cold set, the time for a *fresh* cold block to compress was 8.0 s at 1 GiB
 live, 42.6 s at 8 GiB, and **never within 60 s at 24 GiB**.
 
 Two other fixed sizes matter at that scale, though neither is a silent cap:
-`kFaultSlotCount = 128` bounds concurrent decompressions (a 128-thread app
+`kFaultSlotCount = 128` (each slot's context is built at its first use, and a
+thread starts at its own slot, so the number in use follows the number of
+threads that restore pages) bounds concurrent decompressions (a 128-thread app
 faulting in parallel exhausts it exactly, and `acquireFaultSlot()` spins), and
 `kMaxCompressorWorkers = 8` bounds the worker pool — irrelevant while the work
 is syscall-bound, but it would become the next limit if the syscalls were

@@ -2065,6 +2065,18 @@ int smash_hold_info(uint64_t* pages) {
     return ok ? 0 : -1;
 }
 
+// Test hook (not public API): the fault slots and how many of them have had
+// their decompression context built (tests/fault_slot_lazy_test.cpp).
+extern "C" __attribute__((visibility("default")))
+int smash_fault_slot_info(uint64_t* total, uint64_t* built) {
+    auto* heap = SmashRedirect::getHeap();
+    uint64_t t = 0, b = 0;
+    const bool ok = heap && heap->faultSlotInfo(&t, &b);
+    if (total) *total = t;
+    if (built) *built = b;
+    return ok ? 0 : -1;
+}
+
 // Test hook (not public API): keep-warm passes made between ticks
 // (SMASH_CGROUP_WARM_MS; tests/cgroup_policy_test.cpp). -1: the policy is off.
 extern "C" __attribute__((visibility("default")))

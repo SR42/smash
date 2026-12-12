@@ -2977,6 +2977,11 @@ public:
         *pages = compressor_.heldPages();
         return true;
     }
+    bool faultSlotInfo(uint64_t* total, uint64_t* built) const {
+        if (!compression_inited_) return false;
+        compressor_.faultSlotInfo(total, built);
+        return true;
+    }
     bool cgroupInfo(CompressorThread::CgroupInfo* out) const {
         if (!compression_inited_ || !out) return false;
         *out = compressor_.cgroupInfo();

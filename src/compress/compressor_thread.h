@@ -1412,9 +1412,23 @@ class CompressorThread {
     // ── Fault handler slots ───────────────────────────────────────────────
     // Each slot has its own buffer and ZSTD DCtx to eliminate data races
     // between concurrent faulting threads and prefetch decompression.
-    struct FaultSlot {
+    //
+    // The context is built in place at the slot's first use (slotDCtx; from
+    // upstream #153), not at init: ZSTD_createDCtx writes fields all over
+    // the 95 KB context, and the 128 of them were 3.1 MiB resident in every
+    // process, the largest item of smash's metadata, where a process uses
+    // as many slots as it has threads faulting at once. dctx_mem is asked
+    // for at init and left untouched; ZSTD_initStaticDCtx allocates nothing
+    // and takes no lock, so the fault handler may run it. Only the slot's
+    // holder touches dctx, and the next holder sees it through the used
+    // flag's release and acquire.
+    //
+    // A slot has a cache line to itself: two threads whose own slots are
+    // neighbours would otherwise write one line at every restore.
+    struct alignas(64) FaultSlot {
         void* buf = nullptr;
         ZSTD_DCtx* dctx = nullptr;
+        void* dctx_mem = nullptr;
         std::atomic<bool> used{false};
     };
     static constexpr int kFaultSlotCount = 128;  // Enough for many concurrent faults + prefetch
@@ -1422,10 +1436,19 @@ class CompressorThread {
 
     // Every acquisition used to start its scan at slot 0: concurrent faults
     // all hammered the first slots' `used` lines and walked past each
-    // other's. The scan starts at a rotating offset instead.
-    std::atomic<unsigned> fault_slot_next_{0};
+    // other's. Then it started at a rotating offset, which spread the
+    // faults over the slots and, in time, one thread's faults over all 128
+    // of them: every context and every buffer of a slot that has been used
+    // once stays resident. The scan starts at the calling thread's own slot
+    // now (a hash of its descriptor's address), so a thread comes back to
+    // the slot it used last, and a process has as many slots in use as it
+    // has threads that restore pages.
+    static unsigned homeFaultSlot() {
+        static_assert(kFaultSlotCount == 128, "the shift below takes 7 bits");
+        return static_cast<unsigned>((reinterpret_cast<uintptr_t>(pthread_self()) * 0x9E3779B97F4A7C15ull) >> 57);
+    }
     int acquireFaultSlot() {
-        const unsigned start = fault_slot_next_.fetch_add(1, std::memory_order_relaxed);
+        const unsigned start = homeFaultSlot();
         for (int k = 0; k < kFaultSlotCount; ++k) {
             const int i = static_cast<int>((start + static_cast<unsigned>(k)) % kFaultSlotCount);
             bool expected = false;
@@ -1434,6 +1457,14 @@ class CompressorThread {
                 return i;
         }
         return -1;
+    }
+
+    // The context of a slot the caller holds, built at the first use.
+    ZSTD_DCtx* slotDCtx(int slot) {
+        FaultSlot& fs = fault_slots_[slot];
+        if (!fs.dctx && fs.dctx_mem) [[unlikely]]
+            fs.dctx = ZSTD_initStaticDCtx(fs.dctx_mem, ZSTD_estimateDCtxSize());
+        return fs.dctx;
     }
 
     void releaseFaultSlot(int slot) {
@@ -5875,7 +5906,7 @@ private:
         }
 
         size_t decomp_size = engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx,
+            slotDCtx(slot),
             old_data, worker.page_buf,
             old_comp_size, kPageSize,
             old_algo, sc);
@@ -6334,7 +6365,7 @@ private:
             }
 
             noteDecompressed(engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[adj].data, fault_slots_[slot].buf,
                 compressed_[adj].compressedSize(), kPageSize,
                 algo, sc));
@@ -7285,7 +7316,7 @@ private:
                 return false;
             }
             ++n_checked;
-            engine_->decompressWithDCtx(fault_slots_[slot].dctx, compressed_[q].data, fault_slots_[slot].buf,
+            engine_->decompressWithDCtx(slotDCtx(slot), compressed_[q].data, fault_slots_[slot].buf,
                                         compressed_[q].compressedSize(), kPageSize, compressed_[q].algorithm(),
                                         lookupSizeClass(q));
             if (!shadowMatchesBlob(vm_->pageAddress(q), fault_slots_[slot].buf)) changed = q;
@@ -7646,7 +7677,7 @@ private:
                 CompressAlgo algo = compressed_[i].algorithm();
                 uint8_t sc = lookupSizeClass(i);
                 engine_->decompressWithDCtx(
-                    fault_slots_[slot].dctx,
+                    slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize,
                     algo, sc);
@@ -9576,7 +9607,7 @@ private:
             if (states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             noteDecompressed(engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[k].data, fault_slots_[slot].buf,
                 compressed_[k].compressedSize(), kPageSize,
                 compressed_[k].algorithm(), lookupSizeClass(k)));
@@ -9736,7 +9767,7 @@ private:
             if (k == page_idx || states_->get(k) != PageState::COMPRESSED) continue;
             if (slot < 0 && (slot = acquireFaultSlot()) < 0) { ok = false; break; }
             noteDecompressed(engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[k].data, fault_slots_[slot].buf,
                 compressed_[k].compressedSize(), kPageSize,
                 compressed_[k].algorithm(), lookupSizeClass(k)));
@@ -11542,9 +11573,9 @@ public:
         // Pre-allocate fault handler slots with per-slot DCtx
         for (int i = 0; i < kFaultSlotCount; ++i) {
             fault_slots_[i].buf = BootstrapAlloc::instance().allocate(kPageSize, kPageSize, "fault_slot_buf");
-            ZSTD_customMem dmem = custom_mem;
-            dmem.opaque = const_cast<char*>("zstd_dctx_fault_slot");
-            fault_slots_[i].dctx = ZSTD_createDCtx_advanced(dmem);
+            // Not built here: slotDCtx().
+            fault_slots_[i].dctx_mem =
+                BootstrapAlloc::instance().allocate(ZSTD_estimateDCtxSize(), 64, "zstd_dctx_fault_slot");
         }
 
         // Force-initialize all function-local statics that call getenv()
@@ -14293,7 +14324,7 @@ private:
 #endif
         }
         noteDecompressed(engine_->decompressWithDCtx(
-            fault_slots_[slot].dctx, compressed_[i].data, fault_slots_[slot].buf,
+            slotDCtx(slot), compressed_[i].data, fault_slots_[slot].buf,
             compressed_[i].compressedSize(), kPageSize, compressed_[i].algorithm(),
             lookupSizeClass(i)));
         const void* buf = fault_slots_[slot].buf;
@@ -15207,7 +15238,7 @@ public:
                 }
             }
             noteDecompressed(engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx, compressed_[q].data, fault_slots_[slot].buf,
+                slotDCtx(slot), compressed_[q].data, fault_slots_[slot].buf,
                 compressed_[q].compressedSize(), kPageSize, compressed_[q].algorithm(),
                 lookupSizeClass(q)));
         };
@@ -15380,7 +15411,7 @@ public:
             // amortized time per compressed page.
             auto dec_t0 = std::chrono::steady_clock::now();
             noteDecompressed(engine_->decompressWithDCtx(
-                fault_slots_[slot].dctx,
+                slotDCtx(slot),
                 compressed_[page_idx].data, fault_slots_[slot].buf,
                 compressed_[page_idx].compressedSize(), kPageSize,
                 algo, sc));
@@ -15775,6 +15806,25 @@ public:
                 held_pages_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
+    // Test hook: the slots, and how many have had their context built.
+    void faultSlotInfo(uint64_t* total, uint64_t* built) const {
+        uint64_t n = 0;
+        for (const FaultSlot& fs : fault_slots_) {
+            // Read under the slot, like any holder: a slot in use is counted
+            // at the next call.
+            bool expected = false;
+            auto& used = const_cast<std::atomic<bool>&>(fs.used);
+            if (!used.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+                ++n;   // held right now: its context is built or about to be
+                continue;
+            }
+            n += fs.dctx != nullptr;
+            used.store(false, std::memory_order_release);
+        }
+        *total = kFaultSlotCount;
+        *built = n;
+    }
+
     size_t heldPages() const { return held_pages_.load(std::memory_order_relaxed); }
 
     // A held page is freed: the hold ends, and advice that lives on the

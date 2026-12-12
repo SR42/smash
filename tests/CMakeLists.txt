@@ -1648,6 +1648,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_arena_app_calls test_arena_app_calls_large_only PROPERTIES TIMEOUT 120)
 endif()
 
+# A fault slot's zstd context is built at the slot's first use, and a thread
+# comes back to its own slot: none before a restore, one or two after one
+# thread's 2000 faults (fault_slot_lazy_test.cpp; agents/tests.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fault_slot_lazy_test fault_slot_lazy_test.cpp)
+  set_target_properties(fault_slot_lazy_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(fault_slot_lazy_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  smash_add_preload_test(test_fault_slot_lazy fault_slot_lazy_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH=off")
+  smash_add_preload_test(test_fault_slot_lazy_large_only fault_slot_lazy_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_PREFETCH=off")
+  set_tests_properties(test_fault_slot_lazy test_fault_slot_lazy_large_only PROPERTIES TIMEOUT 120)
+endif()
+
 # Calls after which a compressed page breaks what the application asked the
 # kernel for: fork advice, MADV_POPULATE_*, a userfaultfd of its own, io_uring
 # fixed buffers (hold_calls_test.cpp; agents/tests.md). On malloc'd memory in
