@@ -1141,6 +1141,33 @@ foreach(_rr_mode fault drain prefetch)
   endforeach()
 endforeach()
 
+# A fault smash declines is handled on the faulting thread only (from upstream
+# #166). chain: the application's own handled faults (siglongjmp probes,
+# SIGSEGV it sends itself) run beside smash faults on other threads, and the
+# kernel's handler stays smash's. fatal: a declined fault with SIG_DFL behind
+# it kills the process as that fault, on its thread, never by a signal a
+# thread raised after resetting the disposition for the whole process.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fault_decline_test fault_decline_test.cpp)
+  set_target_properties(fault_decline_test PROPERTIES CXX_STANDARD 20)
+  target_include_directories(fault_decline_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  target_link_libraries(fault_decline_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  add_dependencies(fault_decline_test smash)
+  foreach(_fd_kind chain fatal)
+    foreach(_fd_lo 0 1)
+      set(_fd_name test_fault_decline_${_fd_kind})
+      if(_fd_lo)
+        string(APPEND _fd_name "_large_only")
+      endif()
+      add_test(NAME ${_fd_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+          "SMASH_LARGE_ONLY=${_fd_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+          $<TARGET_FILE:fault_decline_test> ${_fd_kind})
+      set_tests_properties(${_fd_name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+endif()
+
 # fork() against a restore in flight (from upstream #165): a parent thread
 # that had restored a page but not yet stored ACTIVE when fork() ran left the
 # child an accessible page still marked COMPRESSED, and a later restore in

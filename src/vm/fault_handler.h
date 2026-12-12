@@ -295,15 +295,10 @@ private:
     // BUS_ADRALN, etc.).
     //
     // For user-synthesized SIGSEGV/SIGBUS the correct chain action is
-    // "act as if smash hadn't installed a handler at all": uninstall
-    // ourselves and re-raise so the original disposition (often
-    // SIG_DFL → terminate, sometimes a Python C-level handler) takes
-    // over. Without this carve-out, a user-space raise(SIGSEGV)
-    // fed through smash's handler chains to whatever old_sigsegv_
-    // was — which on Linux+Python is SIG_DFL — and the chain logic
-    // works *most* of the time, but races with ensureInstalled() can
-    // re-arm our handler in the µs-window between signal(SIG_DFL)
-    // and raise(), producing an infinite loop.
+    // "act as if smash hadn't installed a handler at all": the saved
+    // disposition's action, taken here (signalHandler). There is no
+    // faulting instruction to run again, so returning without acting
+    // would drop the signal.
     //
     // WalrusDriver.py:518 calls signal.raise_signal(-rc) on backend
     // SIGSEGV exits, which is the production trigger for this path.
@@ -448,17 +443,26 @@ private:
             if (n > 0) (void)!write(2, buf, static_cast<size_t>(n));
         }
 
-        // For non-kernel-synchronous faults (raise/kill/etc.) that we
-        // didn't handle, we MUST uninstall ourselves before returning;
-        // otherwise the kernel resumes the faulting instruction (the
-        // raise() syscall return), the caller's next instruction
-        // executes, and the user's intent (terminate the process) is
-        // silently dropped. By restoring the old sigaction and calling
-        // raise() ourselves, we let the original disposition fire.
+        // Declining never changes the process-wide disposition while the
+        // process goes on (from upstream #166). Other threads keep taking
+        // smash faults, and the moment SIGSEGV is SIG_DFL, or the
+        // application's handler, the next of those kills the process from a
+        // thread that did nothing wrong, or lands in a handler that knows
+        // nothing of it. So the application's handler is called on this
+        // thread; the default action is taken by this thread (dieOfFault);
+        // and the disposition is reset only on the way out of a process
+        // that does not survive it (terminateWithSignal).
+        //
+        // A signal a thread sent (raise, kill, pthread_kill): no instruction
+        // faults again, so the saved disposition's action is taken here. It
+        // used to be installed for the whole process, with shutting_down_
+        // set, and the signal raised again: where it was a handler that
+        // returned, smash's handler was gone for good, and every later
+        // fault on a compressed page went to the application
+        // (test_fault_decline_chain).
         if (!isKernelFault(info)) {
-            shutting_down_.store(true, std::memory_order_release);
-            sysSigaction(sig, old, nullptr);
-            raise(sig);
+            if (old->sa_handler == SIG_DFL) terminateWithSignal(sig);   // what the sender asked for
+            if (old->sa_handler != SIG_IGN) callAppHandler(old, sig, info, ucontext);
             errno = saved_errno;
             return;
         }
@@ -498,37 +502,86 @@ private:
         // kernel does: sa_handler and sa_sigaction share storage, and a
         // one-shot SA_SIGINFO handler reads back SIG_DFL with SA_SIGINFO
         // still set once it has fired.
-        if (old->sa_handler == SIG_DFL) {
-            shutting_down_.store(true, std::memory_order_release);
-            sysSigaction(sig, old, nullptr);
-            raise(sig);
-        } else if (old->sa_handler == SIG_IGN) {
-            // Synchronous fault + caller asked to ignore = the
-            // faulting instruction would re-execute forever. Force
-            // SIG_DFL termination instead.
-            shutting_down_.store(true, std::memory_order_release);
-            struct sigaction dfl{};
-            dfl.sa_handler = SIG_DFL;
-            sigemptyset(&dfl.sa_mask);
-            sysSigaction(sig, &dfl, nullptr);
-            raise(sig);
+        if (old->sa_handler == SIG_DFL || old->sa_handler == SIG_IGN) {
+            // SIG_IGN on a synchronous fault would run the faulting
+            // instruction for ever; the kernel kills in that case too.
+            dieOfFault(sig, info, ucontext);
         } else {
-            // The application's handler, run as the kernel would have run it:
-            // with its sa_mask (plus the signal itself unless SA_NODEFER)
-            // blocked, and reset to SIG_DFL first if it asked for SA_RESETHAND
-            // (only the handler, as the kernel resets it; the flags stay).
-            if (old->sa_flags & SA_RESETHAND) {
-                struct sigaction reset = *old;
-                reset.sa_handler = SIG_DFL;
-                instance_->writeChain(sig, reset);
-            }
-            sigset_t block = old->sa_mask, prev;
-            if (!(old->sa_flags & SA_NODEFER)) sigaddset(&block, sig);
-            pthread_sigmask(SIG_BLOCK, &block, &prev);
-            if (old->sa_flags & SA_SIGINFO) old->sa_sigaction(sig, info, ucontext);
-            else old->sa_handler(sig);
-            pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+            callAppHandler(old, sig, info, ucontext);
         }
+        errno = saved_errno;
+    }
+
+    // The application's handler, run as the kernel would have run it:
+    // with its sa_mask (plus the signal itself unless SA_NODEFER)
+    // blocked, and reset to SIG_DFL first if it asked for SA_RESETHAND
+    // (only the handler, as the kernel resets it; the flags stay).
+    static void callAppHandler(const struct sigaction* old, int sig, siginfo_t* info, void* ucontext) {
+        if (old->sa_flags & SA_RESETHAND) {
+            struct sigaction reset = *old;
+            reset.sa_handler = SIG_DFL;
+            instance_->writeChain(sig, reset);
+        }
+        sigset_t block = old->sa_mask, prev;
+        if (!(old->sa_flags & SA_NODEFER)) sigaddset(&block, sig);
+        pthread_sigmask(SIG_BLOCK, &block, &prev);
+        if (old->sa_flags & SA_SIGINFO) old->sa_sigaction(sig, info, ucontext);
+        else old->sa_handler(sig);
+        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+    }
+
+    // The default action of a declined synchronous fault, taken by the
+    // faulting thread alone (from upstream #166).
+    //
+    // Linux: return with `sig` added to the interrupted context's mask. The
+    // instruction runs again, faults again with the signal blocked, and the
+    // kernel takes the default action right there: the signal, and the core,
+    // are the fault's own, at its pc and address, on its thread, and no
+    // instruction of the process ran under a changed disposition. It was
+    // sigaction(SIG_DFL) for the whole process and raise(): a fault another
+    // thread took on a compressed page in between killed the process from
+    // that thread, and otherwise what killed it was a signal sent by raise,
+    // not the fault (test_fault_decline_fatal: one child in six, and all
+    // six). Only for the codes whose fault happens again; the others
+    // (asynchronous MTE and memory-error reports, SI_KERNEL) keep
+    // terminateWithSignal.
+    //
+    // macOS: a blocked synchronous fault signal stays pending and the thread
+    // spins, so terminateWithSignal there (upstream suspends every other
+    // thread first; that part is not on this branch).
+    static void dieOfFault(int sig, siginfo_t* info, void* ucontext) {
+#if defined(__linux__)
+        const int c = info->si_code;
+        const bool refaults = ucontext &&
+            ((sig == SIGSEGV && (c == SEGV_MAPERR || c == SEGV_ACCERR)) ||
+             (sig == SIGBUS && (c == BUS_ADRALN || c == BUS_ADRERR || c == BUS_OBJERR)));
+        if (refaults) {
+            sigaddset(&static_cast<ucontext_t*>(ucontext)->uc_sigmask, sig);
+            return;
+        }
+#else
+        (void)info;
+        (void)ucontext;
+#endif
+        terminateWithSignal(sig);
+    }
+
+    // Ends the process by `sig`'s default action. The one place the
+    // process-wide disposition is reset, and the process does not survive
+    // it. shutting_down_ keeps ensureInstalled() from putting smash's
+    // handler back between the reset and the delivery.
+    [[noreturn]] static void terminateWithSignal(int sig) {
+        shutting_down_.store(true, std::memory_order_release);
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sysSigaction(sig, &dfl, nullptr);
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, sig);
+        pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+        raise(sig);
+        _exit(128 + sig);   // not reached
     }
 
 #ifdef __APPLE__

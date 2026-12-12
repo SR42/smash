@@ -2171,6 +2171,43 @@ can still cross a fork, as before.
 
 `test_fork_restore_*` ([tests.md](tests.md)).
 
+## A declined fault changed the disposition for the whole process (fixed 2026-12-12)
+
+From upstream #166 (found there in Firefox on macOS: crash reports that
+blamed a thread with no smash frame on its stack).
+
+**A signal a thread sent.** `raise(SIGSEGV)`, `pthread_kill`, `kill`: smash's
+handler has nothing to resolve. It installed the saved disposition for the
+whole process, set `shutting_down_` and raised the signal again. Meant for
+the case where that disposition is `SIG_DFL` and the process ends. Where it
+was a handler of the application's that returned, smash's handler stayed
+uninstalled (`shutting_down_` also stops the wrapper and the tick from
+putting it back), and every later fault on a compressed or watched page went
+to the application's handler. Now the saved disposition's action is taken in
+place: the handler is called on this thread (`callAppHandler`, with its mask
+and `SA_RESETHAND` as the kernel would), `SIG_IGN` drops the signal, and
+`SIG_DFL` ends the process (`terminateWithSignal`).
+
+**A fault with SIG_DFL (or SIG_IGN) behind smash.** The handler set SIGSEGV
+to `SIG_DFL` for the process and called `raise()`. Between the two system
+calls any other thread's fault on a compressed page met `SIG_DFL` and ended
+the process from that thread; and when nothing got in between, what ended it
+was a signal sent by `raise`, at `raise`'s pc, not the fault. Now the handler
+returns with the signal added to the interrupted context's mask
+(`dieOfFault`): the instruction faults again, and the kernel, finding the
+signal blocked, takes the default action there, with the fault's own
+`siginfo`, pc and thread.
+
+**What remains.** To take that default action the kernel itself resets the
+disposition for the process (`force_sig_info_to_task`), and the faulting
+thread dies a few hundred instructions later in the same kernel entry. A
+thread whose own fault signal is dequeued in between still meets `SIG_DFL`.
+That is by reading the kernel's code, not by a measurement: untraced there is
+no way to see which thread a process died on short of its core, and under a
+tracer the window is as long as the tracer takes (which is how it showed:
+[tests.md](tests.md), `test_fault_decline_fatal`). Upstream's macOS answer,
+suspending every other thread first, is not on this branch.
+
 ## A thread whose first allocation is inside pthread_getattr_np hung (fixed 2026-12-11)
 
 Found by upstream #148's Rust test, which hangs in full mode on this branch
