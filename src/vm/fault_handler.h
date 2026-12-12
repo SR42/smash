@@ -321,6 +321,35 @@ private:
     // a stack-overflow. 2 allows one legitimate nested decompress fault.
     static constexpr int kMaxFaultDepth = 2;
 
+    // arm64 Top Byte Ignore (from upstream #158): a data access through a
+    // pointer whose top byte is set reaches the same page as the untagged
+    // pointer, and macOS reports the fault with the TAGGED address (si_addr /
+    // the Mach exception code). Objective-C and other runtimes access memory
+    // through such pointers, so a compressed smash page touched that way
+    // arrived here as e.g. 0x80000003001aba80, failed the arena check, and
+    // the process died with SIGBUS (Firefox Nightly, libobjc
+    // lookUpImpOrForward). Strip the tag before classifying. Linux clears
+    // the tag in si_addr unless the handler asks for SA_EXPOSE_TAGBITS
+    // (5.11), which smash's does not, so there the mask changes nothing;
+    // libsmash_testhooks can ask for it (SMASH_TEST_EXPOSE_TAGBITS=1), which
+    // is how test_tagged_fault meets a tagged address on Linux.
+    static uintptr_t stripAddressTag(uintptr_t a) {
+#if defined(__aarch64__)
+        return a & 0x00FFFFFFFFFFFFFFULL;
+#else
+        return a;
+#endif
+    }
+#ifdef SMASH_TEST_HOOKS
+    // The disposition is the process's, so these are too. Flags added to
+    // smash's own installs, and the kernel faults that arrived with a tag.
+    static inline int test_extra_sa_flags_ = 0;
+    static inline std::atomic<uint64_t> test_tagged_faults_{0};
+public:
+    static uint64_t testTaggedFaults() { return test_tagged_faults_.load(std::memory_order_relaxed); }
+private:
+#endif
+
     static void signalHandler(int sig, siginfo_t* info, void* ucontext) {
         int saved_errno = errno;
         // Bounded re-entry guard is LINUX ONLY — see faultDepth() decl for why
@@ -340,7 +369,11 @@ private:
                 ~DepthGuard() { --d; }
             } depth_guard{depth};
 #endif
-            uintptr_t addr = reinterpret_cast<uintptr_t>(info->si_addr);
+            uintptr_t addr = stripAddressTag(reinterpret_cast<uintptr_t>(info->si_addr));
+#ifdef SMASH_TEST_HOOKS
+            if (addr != reinterpret_cast<uintptr_t>(info->si_addr))
+                test_tagged_faults_.fetch_add(1, std::memory_order_relaxed);
+#endif
             // Classify read vs write for the soft-dirty ROI re-dirty signal.
             // x86-64: bit 1 of the page-fault error code (gregs[REG_ERR]) is the
             // write bit. aarch64: bit 6 (WnR) of ESR_EL1, which the kernel
@@ -629,7 +662,7 @@ private:
             if (req.body.exception == EXC_BAD_ACCESS &&
                 req.body.codeCnt >= 2 && self->callback_) {
                 uintptr_t addr =
-                    static_cast<uintptr_t>(req.body.code[1]);
+                    stripAddressTag(static_cast<uintptr_t>(req.body.code[1]));
                 handled = self->callback_(addr, self->callback_ctx_);
             }
             // Optional one-line stderr trace per exception, for tuning.
@@ -755,6 +788,13 @@ public:
         struct sigaction sa{};
         sa.sa_sigaction = signalHandler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+#if defined(SMASH_TEST_HOOKS) && defined(__linux__) && defined(__aarch64__)
+        // 0x800: SA_EXPOSE_TAGBITS. A kernel that does not know the flag
+        // ignores it, and the test then sees no tagged fault and says so.
+        if (const char* tb = std::getenv("SMASH_TEST_EXPOSE_TAGBITS"); tb && tb[0] == '1')
+            test_extra_sa_flags_ = 0x800;
+        sa.sa_flags |= test_extra_sa_flags_;
+#endif
         sigemptyset(&sa.sa_mask);
 
         // The handler installed before ours becomes the chain target -- unless
@@ -983,6 +1023,9 @@ public:
         struct sigaction sa{};
         sa.sa_sigaction = signalHandler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+#ifdef SMASH_TEST_HOOKS
+        sa.sa_flags |= test_extra_sa_flags_;
+#endif
         sigemptyset(&sa.sa_mask);
         struct sigaction displaced{};
         sysSigaction(SIGSEGV, &sa, &displaced);

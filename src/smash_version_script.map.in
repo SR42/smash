@@ -126,6 +126,7 @@
     smash_test_set_gap_callback;
     smash_test_reopens;
     smash_test_hooks;
+    smash_test_tagged_faults;
     smash_peak_info;
     smash_slab_table_info;
     smash_vma_budget_info;

@@ -1114,6 +1114,36 @@ foreach(_tc_mode 0 1)
     TIMEOUT 180)
 endforeach()
 
+# A compressed page read through a top-byte-tagged pointer (arm64 TBI) must
+# come back (from upstream #158, where it is arm64 macOS only: macOS reports
+# the fault's address with its tag, and the handler declined it; Firefox
+# Nightly died in libobjc). This branch runs it on Linux arm64 too, where the
+# kernel reports the tag only to a handler installed with SA_EXPOSE_TAGBITS:
+# libsmash_testhooks installs smash's so under SMASH_TEST_EXPOSE_TAGBITS=1,
+# and counts the faults that arrived tagged. Skips (77) off arm64. Not
+# through smash_add_preload_test: the library is another one.
+add_executable(tagged_fault_test tagged_fault_test.cpp)
+set_target_properties(tagged_fault_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(tagged_fault_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(tagged_fault_test PRIVATE ${CMAKE_DL_LIBS})
+add_dependencies(tagged_fault_test smash_testhooks)
+foreach(_tf_lo 0 1)
+  set(_tf_name test_tagged_fault)
+  if(_tf_lo)
+    set(_tf_name test_tagged_fault_large_only)
+  endif()
+  if(APPLE)
+    set(_tf_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  else()
+    set(_tf_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  endif()
+  add_test(NAME ${_tf_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_tf_pre} "SMASH_LARGE_ONLY=${_tf_lo}"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_TEST_EXPOSE_TAGBITS=1"
+      $<TARGET_FILE:tagged_fault_test>)
+  set_tests_properties(${_tf_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

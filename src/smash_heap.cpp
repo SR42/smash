@@ -2002,6 +2002,10 @@ uint64_t smash_test_reopens(void) {
     auto* heap = SmashRedirect::getHeap();
     return heap ? heap->testReopens() : 0;
 }
+// Kernel faults that reached smash's handler with an address tag in the top
+// byte (arm64; tests/tagged_fault_test.cpp).
+extern "C" __attribute__((visibility("default")))
+uint64_t smash_test_tagged_faults(void) { return smash::vm::FaultHandler::testTaggedFaults(); }
 // From upstream #165 (tests/fork_restore_race_test.cpp, util/test_hooks.h).
 extern "C" __attribute__((visibility("default")))
 SmashTestHooks* smash_test_hooks(void) {
