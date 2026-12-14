@@ -908,6 +908,90 @@ and `futex_waitv` are covered by reading the code, not by a test (the
 `waitv` kind goes through `syscall()`; an inline one would be seen by the
 scan alone).
 
+## Under a system call filter (fixed 2026-12-14, from upstream #176)
+
+A sandboxed process installs a seccomp filter and from then on has the
+system calls its policy allows; for any other the kernel kills it (or
+delivers SIGSYS, which is the previous step's subject: `test_seccomp_trap`).
+The filter covers every thread, smash's too, and the process chooses the
+moment: Firefox's processes at the start of `main`, or, forked from its fork
+server, as soon as `fork()` returns. Upstream found three calls of the
+library's that killed such processes, and this branch made all three
+(`test_seccomp_socket_*`: 6 of 6 forms failed on the library before):
+
+| Call | Made by | Who allows it |
+|---|---|---|
+| `socket()` | the compressor's first tick with something committed, probing for the `smash-idled` daemon | no policy |
+| `mremap(MREMAP_FIXED)` | a restore in a fork child: the child's handler closed the parent's `/proc/self/mem`, the first restore opened the child's own, the broker refused the open, and the restore fell back to `vm::swapInPage` | no policy |
+| `pwrite64` | every restore through `/proc/self/mem` | not the RDD and utility policies, which allow `read`, `write` and `lseek` |
+
+And a process cannot ask whether it is under a filter: upstream first tried
+`prctl(PR_GET_SECCOMP)`, and the utility policy kills on that.
+
+**What the library does now.**
+
+- **The probe for read tracking is made before the program's code runs**
+  (`idledProbeEarly`): in `start()`, which is the library's constructor,
+  and in the fork child's handler, inside `fork()`. A tick makes no probe.
+  Upstream makes it in every fork child. Here the child makes it only where
+  the parent had read tracking (the idle bitmap, or the daemon, which knows
+  the parent's pid and not the child's) or had not probed yet: a parent that
+  found neither has children that find neither, and their `fork()` pays
+  nothing.
+- **`/proc/self/mem` is opened before the program's code runs**: in `init()`
+  and again in the fork child's handler (`openSelfMemFds`), four descriptors.
+- **A restore writes with `lseek` and `write`** (`writeViaMem`). The two
+  calls share the descriptor's offset, so a descriptor is one thread's for
+  the pair (`lockSelfMem`); with four, restores on several threads do not
+  wait for each other. `mremap` is what is left where `/proc/self/mem`
+  cannot be opened at all, as before.
+
+**This branch's.** Upstream locks each descriptor with a spinlock and, when
+all four are taken, waits for the first. A signal handler can fault inside a
+restore on its own thread (smash's handler blocks no signal), and would then
+wait for the descriptor its own thread holds. The lock word here names its
+holder (the page locks' token): a thread never waits for its own, takes
+another, and with none left the write fails and the restore takes its
+fallback. And each descriptor remembers where its offset stands
+(`self_mem_off_`): the page after the last one written needs no `lseek`,
+which is what a run of faults with prefetch is.
+
+**Cost** (8-CPU dev box, a system call is 0.32 us there; 7 runs each,
+interleaved; us per page restored):
+
+| 32 MiB compressed, read back | before | `lseek` always | with the offset kept |
+|---|---|---|---|
+| one thread, in order (prefetch) | 6.29 | 6.69 | 6.28 |
+| one thread, random order, no prefetch | 12.19 | 12.45 | 12.49 |
+| eight threads, in order | 59.8 | 61.7 | 60.4 |
+| eight threads, random order, no prefetch | 114.4 | 116.1 | 116.4 |
+
+So a lone fault pays one `lseek`, 2.5 % of it here, and a scan nothing. (The
+eight-thread rows are ten times the one-thread rows with or without the
+change, so the four descriptors are not what eight restoring threads wait
+for.)
+A `fork()` of a process with 64 MiB resident: 2268 and 2280 us (the four
+opens are within the noise).
+
+**Considered and not taken**: keeping `pwrite64` until a filter is seen
+being installed (`syscall(SYS_seccomp)` and `prctl(PR_SET_SECCOMP)` both go
+through libc and could be interposed). It saves the `lseek` of a lone fault,
+and a filter installed by an instruction of the program's own, or inherited,
+is then met with `pwrite64`. Nothing here can run the policies that would
+prove it.
+
+**Not verified here.** Firefox has not been run on this branch; that its
+policies allow `lseek` and `write` and nothing else of the above is
+upstream's measurement on its library. No list exists of the system calls
+smash's threads make after the first tick, held against a real policy: the
+test's filter forbids the four calls upstream met. Among those it does not
+forbid, this branch's compressor reads pages it snapshots with `pread64` on
+`/proc/self/mem` (upstream's does not), and as root writes the idle bitmap
+with `pwrite64`. A child whose parent tracked reads through the daemon
+connects inside `fork()`, where a daemon that does not answer costs the
+fork up to 2 s (it cost a tick that before); that path has not run here
+(the daemon needs root).
+
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
 Everything above assumes the access to a compressed page comes either from an

@@ -40,6 +40,7 @@ REQUIRED = [
     ("fork child's compressor (upstream #164)", r"test_fork_child_compressor_.*", "linux", 8),
     ("declined fault and the disposition (upstream #166)", r"test_fault_decline_.*", "linux", 4),
     ("SIGSYS on smash's threads (upstream #163)", r"test_seccomp_trap(_large_only)?", "linux", 2),
+    ("calls a system call filter forbids (upstream #176)", r"test_seccomp_socket_.*", "linux", 6),
     ("fault address with a tag (upstream #158)", r"test_tagged_fault(_large_only)?", "linux-aarch64", 2),
     ("fault signals never blocked", r"test_fault_signal_mask_.*", "linux", 7),
     ("page lock word and parking (upstream #153)", r"test_page_lock_(word|park)", "linux", 2),

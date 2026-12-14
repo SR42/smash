@@ -1165,6 +1165,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# From upstream #176: a process under a system call filter that kills for
+# what it does not allow (Firefox's sandbox policies). The compressor's tick
+# must not probe for the smash-idled daemon with socket(), and a restore must
+# write /proc/self/mem with lseek and write through a descriptor opened
+# before the filter, in a fork child too: not pwrite64, and not the mremap it
+# falls back to when the file cannot be opened. Each case compresses 8 MiB
+# under the filter and reads it back. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(seccomp_socket_test seccomp_socket_test.cpp)
+  set_target_properties(seccomp_socket_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(seccomp_socket_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_ss_case fork main restore)
+    foreach(_ss_lo 0 1)
+      set(_ss_name test_seccomp_socket_${_ss_case})
+      if(_ss_lo)
+        set(_ss_name test_seccomp_socket_${_ss_case}_large_only)
+      endif()
+      smash_add_preload_test(${_ss_name} seccomp_socket_test
+        ARGS ${_ss_case}
+        ENV "SMASH_LARGE_ONLY=${_ss_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 90)
+    endforeach()
+  endforeach()
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

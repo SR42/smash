@@ -1377,6 +1377,33 @@ class CompressorThread {
     // 4.14): there the pid is compared, a system call per restore.
     [[maybe_unused]] volatile uint8_t* fork_canary_ = nullptr;
     [[maybe_unused]] int mem_fd_pid_ = 0;
+    // A restore writes with lseek and write, never pwrite64, and through a
+    // descriptor opened before the program's own code ran (from upstream
+    // #176). A process under a system call filter has what its filter
+    // allows and is killed for the rest, and no call that every filter
+    // allows tells a process that it is under one: Firefox's RDD and
+    // utility policies allow read, write and lseek and kill on pwrite64,
+    // none of its policies allows the mremap(MREMAP_FIXED) that a restore
+    // falls back to when /proc/self/mem cannot be opened (vm::swapInPage),
+    // and a fork child that is sandboxed as soon as fork() returns is
+    // refused that open (test_seccomp_socket_restore*). So the
+    // descriptors are opened in init() and again in the fork child's
+    // handler, inside fork(): self_mem_fd_ and these.
+    //
+    // A seek and a write share the descriptor's offset, so each descriptor
+    // is one thread's for the two calls. The word names its holder (the
+    // page locks' token, 0 free), this branch's: a signal handler that
+    // faults inside a restore on its own thread must not wait for the
+    // descriptor that thread holds (lockSelfMem). Upstream's are spinlocks.
+    static constexpr int kSelfMemFds = 4;
+    [[maybe_unused]] int self_mem_more_[kSelfMemFds - 1] = {-1, -1, -1};
+    [[maybe_unused]] std::atomic<uint32_t> self_mem_lock_[kSelfMemFds] = {};
+    // Where each descriptor's offset stands, the holder's to read and write
+    // (-1 not known): a restore of the page after the last one written
+    // needs no seek, and a run of faults that prefetch follows is that.
+    [[maybe_unused]] long self_mem_off_[kSelfMemFds] = {-1, -1, -1, -1};
+    [[maybe_unused]] std::atomic<uint32_t> self_mem_wait_{0};   // threads waiting for any of them
+    [[maybe_unused]] std::atomic<uint32_t> self_mem_gen_{0};    // the word they park on
 
     // Per-(arena, size_class) recompression outcomes, for the bucket bias
     // (see noteBucketOutcome): compressed pages that came back and that
@@ -2239,21 +2266,37 @@ public:
 #ifdef __linux__
         if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
         if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
-        if (self_mem_fd_ >= 0)   { close(self_mem_fd_);   self_mem_fd_ = -1; }
+        closeSelfMemFdsForFork();
         if (fork_canary_) *fork_canary_ = 1;
         mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
+        // The child's own, now: this is inside fork(), and the child's code
+        // may put it under a filter that refuses the open before its first
+        // restore (self_mem_more_).
+        openSelfMemFds();
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
         if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
         if (kpageflags_fd_ >= 0) { close(kpageflags_fd_); kpageflags_fd_ = -1; }
+        // What the parent's probe found decides whether the child makes one.
+        const bool parent_probed = idled_tried_;
+        const bool parent_tracked = idled_ || idle_read_ok_ == 1;
         idle_read_ok_ = -1;
         // The smash-idled socket is the parent's connection, registered for
-        // the parent's pid: drop this copy and let the child connect afresh.
+        // the parent's pid: drop this copy.
         if (idled_fd_ >= 0) { close(idled_fd_); idled_fd_ = -1; }
         idled_ = false;
-        idled_tried_ = false;
         idled_armn_ = 0;
         pthread_mutex_init(&idled_mu_, nullptr);
+        // The child's own probe, now or never: this is inside fork(), and
+        // once the child's code runs it may be under a filter that kills on
+        // socket() (idledProbeEarly). Upstream makes it in every child; here
+        // only where the parent had read tracking (its bitmap, or the
+        // daemon, which knows the parent's pid and not this one) or had not
+        // probed yet. A parent that found neither has children that find
+        // neither, and their fork pays nothing: a daemon started later is
+        // not noticed by the parent either.
+        idled_tried_ = parent_probed && !parent_tracked;
+        idledProbeEarly();
         // The youngtrace descriptors' open files are shared with the parent,
         // and each holds one scan's output: the child opens its own.
         ytCloseAll();
@@ -8137,6 +8180,22 @@ private:
         }
         return true;
     }
+    // The probe for read tracking, made where the process cannot yet have
+    // put itself under a system call filter: in start() (the library's
+    // constructor, before main) and, where it has to be made again, in the
+    // fork child's handler (inside fork(), before the child's own code).
+    // Never from a tick (from upstream #176): the daemon's half is socket()
+    // and connect(), and a sandbox that kills on socket() killed the
+    // process at the compressor's first tick (Firefox's utility process;
+    // test_seccomp_socket_*). The files ensureIdleReadFds() opens are
+    // opened here too, so that a root process finds its tracking before a
+    // filter can deny the open.
+    void idledProbeEarly() {
+        if (idled_tried_) return;
+        idled_tried_ = true;
+        if (ensureIdleReadFds()) return;
+        idledConnect();
+    }
     void idledConnect() {
         using namespace smash::idled;
         idled_tried_ = true;
@@ -9280,37 +9339,114 @@ private:
     // (the kernel's mem-file write uses FOLL_FORCE: VM_MAYWRITE is what
     // counts), faulting in a fresh backing page if it has none. False when
     // the file cannot be opened or the write fails.
+    int selfMemFd(int i) const { return i == 0 ? self_mem_fd_ : self_mem_more_[i - 1]; }
+    static int openSelfMem() {
+        // (A raw openat: this can run in the fault handler, and open() is a
+        // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
+#ifdef __linux__
+        return static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+#else
+        return -1;
+#endif
+    }
+    // Where no other thread of this process can be in a restore: init() and
+    // a fork child that has one thread.
+    void openSelfMemFds() {
+        if (self_mem_fd_ < 0) self_mem_fd_ = openSelfMem();
+        if (self_mem_fd_ < 0) return;
+        for (int& fd : self_mem_more_)
+            if (fd < 0) fd = openSelfMem();
+    }
+    // In a fork child: the descriptors are the parent's memory, and a lock
+    // may have been a thread's that the child does not have.
+    void closeSelfMemFdsForFork() {
+#ifdef __linux__
+        if (self_mem_fd_ >= 0) syscall(SYS_close, self_mem_fd_);
+        self_mem_fd_ = -1;
+        for (int& fd : self_mem_more_) {
+            if (fd >= 0) syscall(SYS_close, fd);
+            fd = -1;
+        }
+        for (auto& l : self_mem_lock_) l.store(0, std::memory_order_relaxed);
+        for (long& o : self_mem_off_) o = -1;
+        self_mem_wait_.store(0, std::memory_order_relaxed);
+#endif
+    }
+    // One of the descriptors, this thread's until unlockSelfMem(). -1 when
+    // this thread holds every one there is: it is in a signal handler that
+    // faulted inside a restore of its own, and would wait for itself.
+    int lockSelfMem() {
+        const uint32_t me = pageLockToken();
+        for (unsigned round = 0;; ++round) {
+            bool others = false;
+            for (unsigned t = 0; t < static_cast<unsigned>(kSelfMemFds); ++t) {
+                // A thread starts at its own (ids are handed out in order).
+                const int i = static_cast<int>((me + t) % static_cast<unsigned>(kSelfMemFds));
+                if (selfMemFd(i) < 0) continue;
+                uint32_t cur = self_mem_lock_[i].load(std::memory_order_relaxed);
+                if (cur == 0 &&
+                    self_mem_lock_[i].compare_exchange_strong(cur, me, std::memory_order_acquire,
+                                                              std::memory_order_relaxed))
+                    return i;
+                if (cur != me) others = true;
+            }
+            if (!others) return -1;
+            if (round < 256) { spinRelax(); continue; }
+            // Held for two system calls each, which can wait for memory:
+            // sleep until one is given back (a millisecond at most, should
+            // the wake be lost).
+            self_mem_wait_.fetch_add(1, std::memory_order_seq_cst);
+            const uint32_t gen = self_mem_gen_.load(std::memory_order_seq_cst);
+            bool free_now = false;
+            for (int i = 0; i < kSelfMemFds; ++i)
+                if (selfMemFd(i) >= 0 && self_mem_lock_[i].load(std::memory_order_seq_cst) == 0) free_now = true;
+            if (!free_now) parkFor(self_mem_gen_, gen, 1);
+            self_mem_wait_.fetch_sub(1, std::memory_order_seq_cst);
+        }
+    }
+    void unlockSelfMem(int i) {
+        self_mem_lock_[i].store(0, std::memory_order_seq_cst);
+        if (self_mem_wait_.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
+            self_mem_gen_.fetch_add(1, std::memory_order_seq_cst);
+            unpark(self_mem_gen_, 1);
+        }
+    }
     bool writeViaMem([[maybe_unused]] void* page_addr, [[maybe_unused]] const void* src) {
 #ifdef __linux__
         if (testNoSelfMem()) return false;
-        // (A raw openat: this can run in the fault handler, and open() is a
-        // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
         // A fork child that has not been through resetForFork (fork_canary_):
-        // the descriptor is the parent's memory. The child has one thread.
+        // the descriptors are the parent's memory. The child has one thread.
         if (fork_canary_ ? *fork_canary_ == 0 : mem_fd_pid_ != static_cast<int>(syscall(SYS_getpid))) [[unlikely]] {
-            if (self_mem_fd_ >= 0) syscall(SYS_close, self_mem_fd_);
-            self_mem_fd_ = -1;
+            closeSelfMemFdsForFork();
             if (fork_canary_) *fork_canary_ = 1;
             mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
+            openSelfMemFds();
         }
-        if (self_mem_fd_ < 0)
-            self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        // (Only where init() and the fork child's handler could not open it.)
+        if (self_mem_fd_ < 0) self_mem_fd_ = openSelfMem();
         if (self_mem_fd_ < 0) return false;
-        // pwrite handles partial writes by looping; a page is small enough
-        // that one call almost always suffices, but loop to be safe.
+        const int k = lockSelfMem();
+        if (k < 0) return false;
+        const int fd = selfMemFd(k);
+        // Raw system calls: the fault handler cannot go through the PLT,
+        // whose lazy resolution reads the dynamic linker's tables, and those
+        // may be on a compressed page. lseek and write, not pwrite64: see
+        // self_mem_more_. The write moves the offset, so one that comes up
+        // short goes on from where it stopped.
+        const long off = static_cast<long>(reinterpret_cast<uintptr_t>(page_addr));
+        bool ok = self_mem_off_[k] == off || syscall(SYS_lseek, fd, off, SEEK_SET) == off;
         const char* p = static_cast<const char*>(src);
         size_t remaining = kPageSize;
-        off_t off = static_cast<off_t>(reinterpret_cast<uintptr_t>(page_addr));
-        while (remaining > 0) {
-            // Direct syscall: the fault handler cannot use PLT-bound
-            // pwrite() because lazy PLT resolution itself accesses
-            // the dynamic linker's hash tables, which may live on
-            // smash-compressed pages — causing infinite SIGSEGV recursion.
-            ssize_t w = syscall(SYS_pwrite64, self_mem_fd_, p, remaining, off);
-            if (w <= 0) return false;
-            p += w; off += w; remaining -= static_cast<size_t>(w);
+        while (ok && remaining > 0) {
+            const ssize_t w = syscall(SYS_write, fd, p, remaining);
+            if (w <= 0) { ok = false; break; }
+            p += w;
+            remaining -= static_cast<size_t>(w);
         }
-        return true;
+        // After a write that failed the offset is anybody's guess.
+        self_mem_off_[k] = ok ? off + static_cast<long>(kPageSize) : -1;
+        unlockSelfMem(k);
+        return ok;
 #else
         return false;
 #endif
@@ -10884,7 +11020,8 @@ private:
         // kernel lacks CONFIG_IDLE_PAGE_TRACKING or we lack CAP_SYS_ADMIN (the
         // common unprivileged/LD_PRELOAD case). When active, phase1 reads the
         // idle bit for ACTIVE_MONITORING pages as the fault-free read signal.
-        if (!ensureIdleReadFds() && !idled_tried_) idledConnect();
+        // The daemon's probe is not made here: idledProbeEarly().
+        (void)ensureIdleReadFds();
         if (idled_) idledQuery(committed);
 #endif
         // Observe mode: the read check only where arming it protects nothing.
@@ -11595,8 +11732,7 @@ public:
         // Pre-open /proc/self/mem so the fault handler doesn't need to
         // call open() (which may trigger PLT resolution on a compressed page).
 #ifdef __linux__
-        if (self_mem_fd_ < 0)
-            self_mem_fd_ = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        openSelfMemFds();
         mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
         if (!fork_canary_) {
             void* c = vm::rawMmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
@@ -12030,6 +12166,11 @@ public:
         // comes through here again and keeps the state it inherited.
         readSafetyConfig();
         cgroupInit();
+#ifdef __linux__
+        // Before main in the process the library was loaded into, so before
+        // any filter: a tick makes no probe (idledProbeEarly).
+        idledProbeEarly();
+#endif
         if (cfg_start_disabled_ && !ks_disabled_.load(std::memory_order_relaxed)) {
             setSafetyReason(safety::kReasonStartup, nullptr);
             ks_disabled_.store(true, std::memory_order_release);

@@ -2321,3 +2321,37 @@ means two blocks overlap.
 `SMASH_LARGE_CACHE_MB=0` has no grid, and never had the defect.
 
 Test: `test_realloc_direct` (see [tests.md](tests.md)).
+
+## A process that sandboxed itself was killed (fixed 2026-12-14, from upstream #176)
+
+Found upstream, under Firefox; this branch made the same three calls.
+
+**Symptom.** A process that installs a seccomp filter which kills for the
+system calls it does not list dies of SIGSYS: within a second of the filter
+when it has memory in the heap (the compressor's next tick), or at its first
+access to a compressed page.
+
+**Cause.** Three calls made after the program's own code had started:
+`socket()` from the first tick with something committed (the probe for the
+`smash-idled` daemon); in a fork child `mremap(MREMAP_FIXED)`, the restore's
+fallback, because the child's first restore opened `/proc/self/mem` and a
+sandbox refuses the open; and `pwrite64` for every restore, which some
+policies do not list where they list `write` and `lseek`.
+
+**Fix.** The probe is made in `start()` and, where it has to be made again,
+in the fork child's handler; `/proc/self/mem` is opened in `init()` and in
+the fork child's handler, four descriptors; a restore writes with `lseek`
+and `write`, one descriptor per thread for the pair, and skips the `lseek`
+for the page after the last one written. Details, the cost and what was not
+taken: [syscall-compat.md](syscall-compat.md), "Under a system call
+filter".
+
+**Test.** `test_seccomp_socket_{fork,main,restore}[_large_only]`: 6 of 6
+fail on the library before, five mutations each fail the forms they should.
+
+**What the search taught.** Upstream's test passed in three of four of its
+`fork` and `main` forms against a library that made the call: at `-O2` the
+compiler had removed the test's allocations, and a process with nothing in
+the heap never reaches the probe. A test's workload has to be shown to
+happen (here: its own pages counted as compressed), not only its failure to
+be absent.
