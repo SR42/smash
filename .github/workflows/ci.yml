@@ -28,6 +28,16 @@ jobs:
       # alloc8 comes from FetchContent at the commit CMakeLists.txt pins, with
       # patches/alloc8 applied; no checkout of its own.
 
+      # What the regression gate below depends on (from upstream #168):
+      # test_futex_rust* are registered only where rustc is installed.
+      - name: Runner kernel, rustc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          uname -a
+          echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)"
+          command -v rustc >/dev/null || sudo apt-get install -y -qq rustc
+          rustc --version
+
       - name: Configure
         working-directory: smash
         # On macOS, drop the arm64e slice — smash's CMakeLists defaults to
@@ -85,9 +95,29 @@ jobs:
       # External-mapping + malloc-compression tests exercise the live
       # compressor under DYLD_INSERT_LIBRARIES / LD_PRELOAD; other tests
       # cover the unit-level invariants.
+      # --output-junit keeps every test's result and output for the gate.
       - name: Run tests
         working-directory: smash
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 120
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+
+      # Each fixed defect's regression test must have been built, run and
+      # passed here, not skipped (tests/ci/check_regression_coverage.py, from
+      # upstream #168 with this branch's table). Linux: no row names macOS.
+      - name: Regression coverage gate
+        if: runner.os == 'Linux' && (success() || failure())
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-${{ matrix.os }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
 
       # Installed layout: ${prefix}/bin/smash must find ${prefix}/lib/libsmash.*
       # on its own (the ctest launcher tests cover the build-tree layout).
@@ -220,7 +250,21 @@ jobs:
           cmake --build build -j
       - name: Run tests (SMASH_TRACK_EXTERNAL=1)
         working-directory: smash
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: >
+          ctest --test-dir build --output-on-failure --timeout 120
+          --output-junit "$PWD/build/ctest-junit.xml"
+          --test-output-size-passed 1048576 --test-output-size-failed 4194304
+      - name: Regression coverage gate (SMASH_TRACK_EXTERNAL=1)
+        if: runner.os == 'Linux' && (success() || failure())
+        working-directory: smash
+        run: python3 tests/ci/check_regression_coverage.py build/ctest-junit.xml --table
+      - name: Upload test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-te-${{ matrix.os }}
+          path: smash/build/ctest-junit.xml
+          if-no-files-found: warn
       - name: Soak, both modes, SMASH_TRACK_EXTERNAL=1
         working-directory: smash
         run: |

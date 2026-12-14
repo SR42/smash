@@ -280,6 +280,7 @@ Four defects found by a code review of this branch (2026-09-22), each reproduced
   - **fatal**: 6 children; in each, 8 threads read compressed pages while the main thread (A) reads a `PROT_NONE` page of its own with `SIG_DFL` behind smash. Upstream checks the signal the child dies of, which on Linux is SIGSEGV with the old code too, whichever thread it kills. **Here the parent traces the children** (`PTRACE_TRACEME`, `PTRACE_O_TRACECLONE`) and reads the `siginfo` of every SIGSEGV they are about to receive. A signal with `si_code <= 0` is one a thread sent, the old code's `raise()`: that child is wrong. A child is clean when A's fault arrives twice on A's thread at A's address: once for smash's handler, once as the kernel's default action. On the library before: 0 clean, 6 wrong, in both modes (and in one child of six no raise either: a reader's fault under the reset `SIG_DFL` got there first, which is the defect upstream reported).
   - **Two things the tracer does so that it does not make the race itself.** When A's fault is about to reach smash's handler it waits 5 ms before letting A go, and from then on keeps every reader's fault back until A's second signal has gone. A reader whose fault was forwarded but has not run yet takes it with whatever disposition is in force when it runs; when the kernel forces the default action on A it resets the disposition for the process, and A, traced, then waits for the tracer. Without the wait, up to 3 of 6 children under `ctest -j4` ended after A's first delivery with nothing sent; with it, 96 of 96 clean. Such a child counts as neither clean nor wrong (the tracer cannot say whether an untraced run would have had it), and the test wants no wrong child and at least one clean.
   - Exits 77 only where the host does not let a parent trace its child (every child's `PTRACE_TRACEME` refused).
+  - The chain case waits up to 10 s for the kernel's handler to be smash's after the test installs its own (from upstream #168, where it was 2 s and a tick outlasted it on a loaded arm64 runner). Here the wait ends at once, because `sigaction()` is interposed and never displaces smash's handler, and running out of it is a failure, not a skip.
   - **Verified by mutation**: the default action by reset and `raise` fails both `fatal` tests (0 clean, 6 wrong) and neither `chain`; a sent signal handled the old way, a sent signal dropped, and a sent signal with `SIG_DFL` behind that does not end the process each fail both `chain` tests and neither `fatal`. `test_signal_chain_*` pass under all four.
   - **Not under test**: `SIG_IGN` behind smash (a fault: default action; a sent signal: dropped); the codes that do not fault again (`terminateWithSignal` from `dieOfFault`); SIGBUS; the window that remains untraced (below, defect-history.md).
 
@@ -1171,3 +1172,48 @@ Mechanism and differences from upstream: [safety.md](safety.md). Upstream's five
   - **Verified by mutation**: the table cleared when the worker is made, and the seeding copying every bucket, each grow RSS by 28508 KiB; a field starting at 1 fails (1) ("1 non-zero bytes (first at offset 165 of 168)"); no seeding fails `test_compression_seed_stats` as before (three checks); the recompute storing the efficiency, or the hint, whether or not it changes each grow RSS by 29872 KiB in (4); the hint never stored fails (4)'s hint check ("0 in worker 0 and 0 in the last worker (want 1 in both)"). The first version of the change passed (1)-(3) and still gave all the memory back at the eighth tick: (4) is the check that was missing.
   - `test_seed_profile_{workers,groups}` are the running library's check that a loaded profile still reaches every worker.
 - Suites at these changes (dev box, 4 nodes, 8 CPUs, unprivileged): 281 registered, 0 failed, 34 skipped.
+
+## The regression coverage gate (2026-12-14, from upstream #168)
+
+`tests/ci/check_regression_coverage.py <junit.xml> [--table]` reads the JUnit
+file of a ctest run (`--output-junit`, with `--test-output-size-passed
+1048576` so that passing tests keep their output) and fails unless every test
+its table names for the platform was registered (at least the count the row
+gives), ran, passed, and printed no line with `SKIP`, `skipping` or
+`(skipped)`. `--regex` prints the `ctest -R` expression for the platform's
+set. CI runs it after the suite in the Linux legs of `build-and-test` and
+`te-forced`.
+
+- **Why here, where a skip is exit 77 and ctest lists it.** An unprivileged
+  x86-64 run lists 46 skips, and nobody reads that list in a green job. A
+  regression test that starts to skip (its scenario no longer arises, a tool
+  is gone) or is no longer registered (`test_futex_rust*` without `rustc`)
+  changes a number in a log. The gate names the tests that must not.
+- **The table is this branch's**: 26 rows, 100 tests on x86-64 (102 on arm64
+  with `test_tagged_fault*`), every one a test that runs unprivileged.
+  Upstream's names other tests and variants (its counts for
+  `test_restore_order_*`, `test_fork_restore_*` and `test_fault_decline_*`
+  are 22, 22 and 8; here 14, 17 and 4), and tests this branch does not have
+  (`test_uffd_restore_failsafe_*`, `test_te_auto*`, `test_futex_raw*`).
+  Linux only: this branch's macOS build has not been run, so no row names
+  macOS, and there the gate says so and passes before it opens the file.
+- **Add a row** when a fix lands with a regression test that runs on an
+  unprivileged runner. Not for a test that needs root, the idle bitmap or
+  the youngtrace module: those skip in CI by design.
+- **Checked** (x86-64, unprivileged): the set run with `-j4`, 276 s, "OK:
+  100 regression tests ran and passed"; the same file with one test removed
+  ("only 0 test(s) match"), one marked skipped ("SKIPPED(77)"), one with a
+  `SKIP:` line in its output ("exited 0 but skipped") and one failed, each
+  exit 1. A real exit 77 is `status="notrun"` with a `<skipped>` element in
+  ctest's file, which is the case the second covers.
+- **Not checked**: the gate on the arm64 runner (some of the 102 may skip
+  there for a reason this table should then name in `ALLOWED_SKIPS`; that
+  leg is report-only), and `nightly.yml`, which repeats the set three times
+  and adds 20 fork-stress runs per mode and 5-minute soaks: a schedule fires
+  on the default branch only, and it has not been dispatched by hand.
+- Not taken from upstream #168: `-DALLOC8_DIR` in the workflows (this branch
+  takes alloc8 from FetchContent at a pinned commit with its patches; a bare
+  checkout would lack them), `test_restore_order_resident_nosoftdirty*`
+  (this branch's `resident` case already runs with `SMASH_SOFTDIRTY=0`), and
+  `fork_stress_loop.sh` in the `stress` job (the job runs the same program
+  four times at twice the length; the script's new exit status is taken).
