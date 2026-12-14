@@ -69,12 +69,37 @@ struct Key {
     uint64_t val;
 };
 
+// fd categories: the file type fstat reports for an fd (kCatOther: no type
+// bits, an anon inode such as an eventfd).
+enum FdCat : uint8_t {
+    kCatReg = 1,
+    kCatDir = 2,
+    kCatChr = 4,
+    kCatBlk = 8,
+    kCatFifo = 16,
+    kCatSock = 32,
+    kCatLnk = 64,
+    kCatOther = 128,
+};
+
+// A variant applies only if argument arg is an fd whose category is in cats
+// and, for a socket, whose family (SO_DOMAIN) is domain (-1: any). From the
+// calls that create the variant's fd kind (tools/sysguard/gen_table.py): a
+// /dev path opened is a device, socket(AF_X, ...) a socket of family AF_X.
+struct Cond {
+    uint8_t arg;
+    uint8_t cats;
+    int16_t domain;
+};
+
 struct Call {
     uint16_t nr;
     uint32_t key0;
     uint8_t nkeys;
     uint32_t arg0;
     uint8_t nargs;
+    uint32_t cond0;
+    uint8_t nconds;  // 0: applies to every fd
 };
 
 // Variants of one syscall number: kCalls[first, first + n). first ==

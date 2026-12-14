@@ -1566,6 +1566,29 @@ if(NOT APPLE)
         $<TARGET_FILE:sysguard_test> ${_sg_case})
     set_tests_properties(test_sysguard_${_sg_case} PROPERTIES TIMEOUT 120)
   endforeach()
+  # Variants specific to one kind of fd (write()'s ALSA / RDMA / uhid
+  # descriptions) apply only to fds that can be that kind: an ordinary
+  # write() no longer pins (and restores) the range a pointer-shaped word in
+  # its data names; devices and sockets are still covered. The _fdcond_off
+  # and _noguard runs are negative controls (they must fail).
+  add_executable(sysguard_fdcond_test sysguard_fdcond_test.cpp)
+  set_target_properties(sysguard_fdcond_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(sysguard_fdcond_test PRIVATE ${CMAKE_DL_LIBS})
+  set(_sgf_env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_DEFER_PHASES_MS=0"
+      "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_MADVISE_TICKS=5")
+  foreach(_sg_case write_file write_pipe write_chr sock_ioctl)
+    add_test(NAME test_sysguard_fdcond_${_sg_case}
+      COMMAND ${CMAKE_COMMAND} -E env ${_sgf_env} $<TARGET_FILE:sysguard_fdcond_test> ${_sg_case})
+    set_tests_properties(test_sysguard_fdcond_${_sg_case} PROPERTIES TIMEOUT 180)
+  endforeach()
+  add_test(NAME test_sysguard_fdcond_write_file_fdcond_off
+    COMMAND ${CMAKE_COMMAND} -E env ${_sgf_env} "SMASH_SYSGUARD_FDCOND=0"
+      $<TARGET_FILE:sysguard_fdcond_test> write_file)
+  add_test(NAME test_sysguard_fdcond_sock_ioctl_noguard
+    COMMAND ${CMAKE_COMMAND} -E env ${_sgf_env} "SMASH_SYSGUARD=0"
+      $<TARGET_FILE:sysguard_fdcond_test> sock_ioctl)
+  set_tests_properties(test_sysguard_fdcond_write_file_fdcond_off test_sysguard_fdcond_sock_ioctl_noguard
+    PROPERTIES TIMEOUT 180 WILL_FAIL TRUE)
   # Every libc function libsmash interposes is exported at every version
   # libc defines for it (else binaries linked against that version bypass
   # the wrapper silently).

@@ -336,9 +336,12 @@ def main():
         a0 = len(args_out)
         for i, t, ln in args:
             args_out.append(f"{{{i}, {index[t]}, {{{ln[0]}, static_cast<uint8_t>({ln[1]}), {ln[2]}, static_cast<int32_t>({ln[3]}), static_cast<uint32_t>({ln[4]})}}}}")
-        calls.append(f"{{{fid}, 0, 0, {a0}, {len(args)}}},  // {fn}")
+        calls.append(f"{{{fid}, 0, 0, {a0}, {len(args)}, 0, 0}},  // {fn}")
     w("inline constexpr Arg kArgs[] = {\n    " + ",\n    ".join(args_out) + "\n};")
     w("inline constexpr Key kKeys[] = {{0, 0, 0}};")
+    # One description per function: nothing depends on what kind of fd an
+    # argument is (Linux's syzkaller variants do; see gen_table.py).
+    w("inline constexpr Cond kConds[] = {{0, 0, -1}};")
     w("inline constexpr Call kCalls[] = {\n    " + "\n    ".join(calls) + "\n};")
     w("inline constexpr NrRange kByNr[] = {\n    " + ",\n    ".join(f"{{{i}, 1}}" for i in range(len(fn_list))) + "\n};")
     w("inline constexpr long kIoctlNr = -2;  // ioctl: a hand-written wrapper (variadic) with the fallback")

@@ -81,20 +81,70 @@ type ArgIR struct {
 	Len *Len `json:"len,omitempty"`
 }
 
+// FdIR: a top-level argument that is a resource: an fd of some kind
+// (syzkaller kind "fd" or a sub-kind: fd_sndseq, sock_nl_route; some fd
+// kinds, like sock_nl_generic_init, are declared on int32, not fd), or a
+// non-fd resource (a pid, a key serial). The guard applies a variant only
+// to fds that can be of its resource's kind (gen_table.py derives the
+// kind's fstat signature from the resource's constructors; a kind it cannot
+// tell imposes no condition).
+type FdIR struct {
+	I   int    `json:"i"`
+	Res string `json:"res"`
+}
+
+// StrIR: an argument pointing to a constant string (an openat path).
+type StrIR struct {
+	I    int      `json:"i"`
+	Vals []string `json:"vals"`
+}
+
 type CallIR struct {
 	Name string  `json:"name"`
 	Call string  `json:"call"`
 	NR   uint64  `json:"nr"`
 	Keys []KeyIR `json:"keys,omitempty"`
 	Args []ArgIR `json:"args"`
+	Fds  []FdIR  `json:"fds,omitempty"`
+	Strs []StrIR `json:"strs,omitempty"`
+	Ret  string  `json:"ret,omitempty"` // the resource the call returns
+}
+
+// ResIR: a resource kind, with the calls that create exactly it or a
+// sub-kind (syzkaller's precise constructors; pseudo-syscalls included).
+type ResIR struct {
+	Kind  []string `json:"kind"`
+	Ctors []string `json:"ctors"`
 }
 
 type Out struct {
-	OS      string   `json:"os"`
-	Arch    string   `json:"arch"`
-	PtrSize uint64   `json:"ptrsize"`
-	Types   []TypeIR `json:"types"`
-	Calls   []CallIR `json:"calls"`
+	OS      string           `json:"os"`
+	Arch    string           `json:"arch"`
+	PtrSize uint64           `json:"ptrsize"`
+	Types   []TypeIR         `json:"types"`
+	Calls   []CallIR         `json:"calls"`
+	Res     map[string]ResIR `json:"resources"`
+	// Pseudo-syscalls (syz_open_dev, syz_init_net_socket, ...) that construct
+	// resources: their keys, strings and resource arguments (no types).
+	Pseudo []CallIR `json:"pseudo"`
+}
+
+// shape: the keys, constant strings, fd arguments and returned resource of c.
+func shape(c *prog.Syscall, ci *CallIR, res map[string]*prog.ResourceDesc) {
+	for i, a := range c.Args {
+		switch at := a.Type.(type) {
+		case *prog.ResourceType:
+			ci.Fds = append(ci.Fds, FdIR{I: i, Res: at.Desc.Name})
+			res[at.Desc.Name] = at.Desc
+		case *prog.PtrType:
+			if b, ok := at.Elem.(*prog.BufferType); ok && len(b.Values) > 0 {
+				ci.Strs = append(ci.Strs, StrIR{I: i, Vals: b.Values})
+			}
+		}
+	}
+	if r, ok := c.Ret.(*prog.ResourceType); ok {
+		ci.Ret = r.Desc.Name
+	}
 }
 
 type dumper struct {
@@ -279,7 +329,8 @@ func main() {
 		os.Exit(1)
 	}
 	d := &dumper{ids: map[prog.Type]int{}, hasPtr: map[prog.Type]int{}}
-	d.out = Out{OS: *osName, Arch: *arch, PtrSize: target.PtrSize}
+	d.out = Out{OS: *osName, Arch: *arch, PtrSize: target.PtrSize, Res: map[string]ResIR{}}
+	used := map[string]*prog.ResourceDesc{}
 	for _, c := range target.Syscalls {
 		// Disabled calls are kept: syzkaller disables them for fuzzing
 		// reasons, the kernel still has them.
@@ -287,6 +338,7 @@ func main() {
 			continue // pseudo-syscalls (executor helpers), not kernel entry points
 		}
 		ci := CallIR{Name: c.Name, Call: c.CallName, NR: c.NR, Args: []ArgIR{}}
+		shape(c, &ci, used)
 		for i, a := range c.Args {
 			switch at := a.Type.(type) {
 			case *prog.ConstType:
@@ -310,6 +362,41 @@ func main() {
 		d.out.Calls = append(d.out.Calls, ci)
 	}
 	sort.SliceStable(d.out.Calls, func(i, j int) bool { return d.out.Calls[i].Name < d.out.Calls[j].Name })
+	// Every resource a call takes, with its precise constructors; the
+	// pseudo-syscalls among them are dumped too (keys, strings, fds).
+	pseudo := map[string]*prog.Syscall{}
+	for name, r := range used {
+		ri := ResIR{Kind: r.Kind, Ctors: []string{}}
+		for _, ct := range r.Ctors {
+			if !ct.Precise {
+				continue // a call returning a parent kind (any fd): not a constructor of this kind
+			}
+			ri.Ctors = append(ri.Ctors, ct.Call.Name)
+			if len(ct.Call.CallName) > 4 && ct.Call.CallName[:4] == "syz_" {
+				pseudo[ct.Call.Name] = ct.Call
+			}
+		}
+		sort.Strings(ri.Ctors)
+		d.out.Res[name] = ri
+	}
+	for _, c := range pseudo {
+		ci := CallIR{Name: c.Name, Call: c.CallName, NR: c.NR, Args: []ArgIR{}}
+		for i, a := range c.Args {
+			switch at := a.Type.(type) {
+			case *prog.ConstType:
+				if !at.IsPad {
+					ci.Keys = append(ci.Keys, KeyIR{Arg: i, W: at.Size(), Val: at.Val})
+				}
+			case *prog.FlagsType:
+				if len(at.Vals) == 1 && !at.BitMask {
+					ci.Keys = append(ci.Keys, KeyIR{Arg: i, W: at.Size(), Val: at.Vals[0]})
+				}
+			}
+		}
+		shape(c, &ci, map[string]*prog.ResourceDesc{})
+		d.out.Pseudo = append(d.out.Pseudo, ci)
+	}
+	sort.Slice(d.out.Pseudo, func(i, j int) bool { return d.out.Pseudo[i].Name < d.out.Pseudo[j].Name })
 	enc := json.NewEncoder(os.Stdout)
 	if err := enc.Encode(d.out); err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -8,9 +8,12 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <cerrno>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include <fcntl.h>
 #include <link.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #endif
@@ -206,6 +209,7 @@ std::atomic<SmashThreadFn> g_smash_thread{nullptr};
 
 struct Counters {
     std::atomic<uint64_t> calls{0}, fallback{0}, pinned_pages{0}, overflow{0}, bad_ptr{0}, unbounded{0};
+    std::atomic<uint64_t> fd_checks{0}, fd_skipped{0};
 };
 Counters g_stats;
 
@@ -447,8 +451,9 @@ bool fromSmash(const void* ra) {
 }
 
 Stats stats() {
-    return Stats{g_stats.calls.load(), g_stats.fallback.load(), g_stats.pinned_pages.load(),
-                 g_stats.overflow.load(), g_stats.bad_ptr.load(), g_stats.unbounded.load()};
+    return Stats{g_stats.calls.load(),     g_stats.fallback.load(),  g_stats.pinned_pages.load(),
+                 g_stats.overflow.load(),  g_stats.bad_ptr.load(),   g_stats.unbounded.load(),
+                 g_stats.fd_checks.load(), g_stats.fd_skipped.load()};
 }
 
 
@@ -512,9 +517,25 @@ void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
     // settlefail_notouch_buggy). A settled page (ACTIVE: plain resident and
     // writable, and pinned so it stays that way) needs no touch; skipping it
     // also never writes to a page the app itself mapped read-only.
+    //
+    // A read first (model/SmashGuardTouch.tla). The page was checked
+    // unsettled (its settle failed), but it can be freed and decommitted
+    // before the touch, and a WRITE to a decommitted page gives it a private
+    // frame the allocator believes released (SmashGuardEmpty_settlefail).
+    // A read restores an inaccessible page just as well (PROT_NONE or uffd
+    // MISSING: smash's fault handler makes a COMPRESSED page plain RW and
+    // ACTIVE, and declines an EMPTY one), and reads only the zero page of a
+    // decommitted one. Only a page still unsettled after it (PROT_READ: an
+    // ACTIVE_MONITORING or COMPRESSED_SHADOW page whose settle failed) gets
+    // the write.
     SettledFn settled = g_settled.load(std::memory_order_acquire);
-    if (!settled || !settled(a_byte)) touchForWrite(a_byte);
-    if (nruns_ && runs_[nruns_ - 1].first + runs_[nruns_ - 1].n == idx) {
+    if (!settled || !settled(a_byte)) {
+        uint64_t v = 0;
+        (void)smash_sg_probe1(reinterpret_cast<const void*>(a_byte), &v);
+        if (!settled || !settled(a_byte)) touchForWrite(a_byte);
+    }
+    if (nruns_ && runs_[nruns_ - 1].first + runs_[nruns_ - 1].n == idx &&
+        runs_[nruns_ - 1].page + runs_[nruns_ - 1].n * kPageSize == page) {
         ++runs_[nruns_ - 1].n;
         return;
     }
@@ -538,8 +559,13 @@ void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
         runs_ = nr;
         cap_ = ncap;
     }
-    runs_[nruns_++] = Run{idx, 1};
-    (void)page;
+    runs_[nruns_++] = Run{idx, 1, page};
+}
+
+bool Guard::pinnedHere(uintptr_t page) const {
+    for (size_t r = 0; r < nruns_; ++r)
+        if (page >= runs_[r].page && page - runs_[r].page < runs_[r].n * kPageSize) return true;
+    return false;
 }
 
 void Guard::release() {
@@ -568,6 +594,61 @@ void Guard::pinRange(uintptr_t p, size_t len) {
         if (isSmash(pg)) pinPage(pg, pg < p ? p : pg);
         if (pg == last) break;
     }
+}
+
+void Guard::extent(uintptr_t p, size_t len, uintptr_t* lo_out, size_t* n_out) {
+    uintptr_t lo = 0, hi = 0;
+    ObjectBoundsFn b = g_bounds.load(std::memory_order_acquire);
+    *lo_out = p;
+    if (b && b(p, &lo, &hi) && p < hi) {
+        const size_t room = hi - p;
+        *n_out = len < room ? len : room;
+        return;
+    }
+    *n_out = len == kMax ? kPageSize - (p & (kPageSize - 1)) : len;
+}
+
+// The pages pinObject(p, len) (exact: pinRange(p, len)) would pin, against
+// the runs this guard already holds. A conditional variant's walk (see
+// Walker::admit) asks this first: re-pinning what an unconditional variant
+// pinned needs no fd check.
+bool Guard::wouldPinNew(uintptr_t p, size_t len) {
+    if (!p || !len || !isSmash(p)) return false;
+    // A known length bounds what pinObject pins ([p, p + len) or less): if
+    // this call holds every page of it, nothing is new, and the object
+    // bounds lookup is not needed.
+    if (len != kMax && len <= 64 * kPageSize && p + len > p) {
+        bool all = true;
+        const uintptr_t last = (p + len - 1) & kPageMask;
+        for (uintptr_t pg = p & kPageMask; all;) {
+            all = pinnedHere(pg);
+            if (pg == last) break;
+            pg += kPageSize;
+        }
+        if (all) return false;
+    }
+    uintptr_t lo = p;
+    size_t n = 0;
+    extent(p, len, &lo, &n);
+    if (!n) return false;
+    if (lo + n < lo) n = ~lo;
+    if (n > kMaxRange) n = kMaxRange;
+    const uintptr_t last = (lo + n - 1) & kPageMask;
+    for (uintptr_t pg = lo & kPageMask; pg <= last;) {
+        bool held = false;
+        for (size_t r = 0; r < nruns_; ++r) {
+            const uintptr_t a = runs_[r].page, e = a + runs_[r].n * kPageSize;
+            if (pg >= a && pg < e) {
+                pg = e;  // skip the rest of the run
+                held = true;
+                break;
+            }
+        }
+        if (held) continue;
+        if (isSmash(pg)) return true;
+        pg += kPageSize;
+    }
+    return false;
 }
 
 void Guard::pinObject(uintptr_t p, size_t len) {
@@ -631,10 +712,150 @@ void Guard::scan(uintptr_t p, size_t len, int depth) {
 
 // ── The walk ─────────────────────────────────────────────────────────────
 
+namespace {
+// SMASH_SYSGUARD_FDCOND=0: every fd condition holds (each variant applies to
+// every fd, as before conditions existed). A kill switch and the regression
+// tests' negative control.
+bool fdCondEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("SMASH_SYSGUARD_FDCOND");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+}  // namespace
+
+// What one call's fd arguments are, found lazily (at most one fstat and one
+// getsockopt per argument per call).
+struct FdInfo {
+    uint8_t have = 0;      // 0: not looked at; 1: cats valid
+    uint8_t cats = 0;      // one gen::FdCat, or 0xff: unknown (every condition holds)
+    uint8_t have_dom = 0;  // 1: dom valid
+    int32_t dom = -1;      // SO_DOMAIN, -1: unknown
+};
+
 #if defined(SMASH_SYSGUARD_HAVE_TABLE)
 struct Walker {
     Guard& g;
     const uint64_t* a;
+    FdInfo* fds;  // [8]
+
+    // A variant with fd conditions (gen::Call::nconds) starts kPending: its
+    // walk runs as usual, and the first time it would pin a smash page this
+    // guard has not pinned yet, the fd is classified (fstat) and the walk
+    // either goes on (kApply) or stops (kSkip). An ordinary write() never
+    // gets that far for its device variants unless its data holds a word
+    // that points into smash memory -- then the fd's fstat says it is a file
+    // or a pipe and the walk stops, where before the guard pinned (and
+    // restored) the range that word named.
+    enum Gate : uint8_t { kApply, kPending, kSkip };
+    Gate gate = kApply;
+    const gen::Call* call = nullptr;
+
+    void begin(const gen::Call& c) {
+        call = &c;
+        gate = (c.nconds && fdCondEnabled()) ? kPending : kApply;
+    }
+
+    FdInfo& info(unsigned i) {
+        FdInfo& f = fds[i & 7];
+        if (f.have) return f;
+        f.have = 1;
+        f.cats = 0xff;
+        const int fd = static_cast<int>(a[i & 7] & 0xffffffffu);
+        if (fd < 0) return f;  // AT_FDCWD, -1: not an fd (the kernel decides; apply)
+        bump(g_stats.fd_checks);
+#if defined(__linux__)
+        const int saved = errno;
+        struct stat st;
+        const long r = syscall(SYS_fstat, fd, &st);
+        errno = saved;
+        if (r != 0) return f;  // unknown: every condition holds
+        switch (st.st_mode & S_IFMT) {
+            case S_IFREG: f.cats = gen::kCatReg; break;
+            case S_IFDIR: f.cats = gen::kCatDir; break;
+            case S_IFCHR: f.cats = gen::kCatChr; break;
+            case S_IFBLK: f.cats = gen::kCatBlk; break;
+            case S_IFIFO: f.cats = gen::kCatFifo; break;
+            case S_IFSOCK: f.cats = gen::kCatSock; break;
+            case S_IFLNK: f.cats = gen::kCatLnk; break;
+            case 0: f.cats = gen::kCatOther; break;  // anon inode (eventfd, pidfd, ...)
+            default: break;                         // unknown
+        }
+#endif
+        return f;
+    }
+
+    int32_t domain(unsigned i) {
+        FdInfo& f = fds[i & 7];
+        if (f.have_dom) return f.dom;
+        f.have_dom = 1;
+        f.dom = -1;
+#if defined(__linux__) && defined(SO_DOMAIN)
+        const int fd = static_cast<int>(a[i & 7] & 0xffffffffu);
+        const int saved = errno;
+        int v = -1;
+        socklen_t l = sizeof v;
+        if (syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_DOMAIN, &v, &l) == 0 && l == sizeof v) f.dom = v;
+        errno = saved;
+#endif
+        return f.dom;
+    }
+
+    // Does every fd condition of the current variant hold? Uncertain (fstat
+    // or SO_DOMAIN failed, an unknown file type): yes.
+    bool holds() {
+        for (uint32_t k = 0; k < call->nconds; ++k) {
+            const gen::Cond& c = gen::kConds[call->cond0 + k];
+            const FdInfo& f = info(c.arg);
+            if (!(f.cats & c.cats)) return false;
+            if (c.domain >= 0 && f.cats == gen::kCatSock) {
+                const int32_t d = domain(c.arg);
+                if (d >= 0 && d != c.domain) return false;
+            }
+        }
+        return true;
+    }
+
+    // May the walk pin what pinObject(p, len) pins? Decides a pending
+    // variant when it would pin something new.
+    bool admit(uintptr_t p, size_t len) {
+        if (gate != kPending) return gate == kApply;
+        if (!g.wouldPinNew(p, len)) return true;
+        gate = holds() ? kApply : kSkip;
+        if (gate == kSkip) bump(g_stats.fd_skipped);
+        return gate == kApply;
+    }
+    // A walk over a long buffer (an array of event structs across a 4 KiB
+    // write: about 2 ns a byte) costs more than the fd check (one fstat,
+    // about 0.5 us on cloudnew), so a variant whose buffer is long is
+    // decided before its walk. The same decision as admit's, made earlier.
+    static constexpr size_t kEagerBytes = 512;
+    void decideIfLong() {
+        for (uint32_t k = 0; k < call->nargs; ++k) {
+            const gen::Arg& arg = gen::kArgs[call->arg0 + k];
+            if (gen::kTypes[arg.t].kind != gen::kPtr) continue;
+            const uint32_t et = gen::kTypes[arg.t].a;
+            if (gen::kTypes[et].kind == gen::kBlob || gen::kTypes[et].kind == gen::kStr) continue;  // no walk
+            if (!plausible(a[arg.i])) continue;
+            const size_t len = lenOf(arg.len, 0);
+            if (len != kMax && len >= kEagerBytes) {
+                gate = holds() ? kApply : kSkip;
+                if (gate == kSkip) bump(g_stats.fd_skipped);
+                return;
+            }
+        }
+    }
+
+    // pinString(p): its extent is not known before the scan; any smash
+    // string decides a pending variant.
+    bool admitString(uintptr_t p) {
+        if (gate != kPending) return gate == kApply;
+        if (!isSmash(p)) return true;
+        gate = holds() ? kApply : kSkip;
+        if (gate == kSkip) bump(g_stats.fd_skipped);
+        return gate == kApply;
+    }
 
     static uint64_t mask(uint64_t v, unsigned w) { return w >= 8 ? v : (v & ((uint64_t{1} << (8 * w)) - 1)); }
 
@@ -663,18 +884,29 @@ struct Walker {
         const uint32_t et = gen::kTypes[pt].a;
         if (T.kind == gen::kStr) {
             // A length, when there is one, is what the kernel copies.
-            if (len != kMax) g.pinObject(v, len);
-            else g.pinString(v);
+            if (len != kMax) {
+                if (gate == kPending && !g.wouldPinNew(v, len)) return;  // already pinned
+                if (admit(v, len)) g.pinObject(v, len);
+            } else if (admitString(v)) {
+                g.pinString(v);
+            }
             return;
         }
         size_t size = len != kMax ? len : (T.size >= 0 ? static_cast<size_t>(T.size) : kMax);
+        if (gate == kPending && !g.wouldPinNew(v, size)) {
+            // Already pinned for this call (by an unconditional variant):
+            // pinning again would only cost; the pointers inside still count.
+            if (T.kind != gen::kBlob) walk(et, v, size, depth + 1);
+            return;
+        }
+        if (!admit(v, size)) return;
         g.pinObject(v, size);
         if (T.kind != gen::kBlob) walk(et, v, size, depth + 1);
     }
 
     // Object of type t at addr (size bytes, or kMax): follow the pointers in it.
     void walk(uint32_t t, uintptr_t addr, size_t size, int depth) {
-        if (depth > kMaxDepth) return;
+        if (depth > kMaxDepth || gate == kSkip) return;
         const gen::Type& T = gen::kTypes[t];
         switch (T.kind) {
             case gen::kPtr: {
@@ -683,7 +915,7 @@ struct Walker {
                 return;
             }
             case gen::kStruct:
-                for (uint32_t k = 0; k < T.n; ++k) {
+                for (uint32_t k = 0; k < T.n && gate != kSkip; ++k) {
                     const gen::Field& f = gen::kFields[T.a + k];
                     const uintptr_t loc = addr + static_cast<uintptr_t>(f.off);
                     const gen::Type& FT = gen::kTypes[f.t];
@@ -705,10 +937,13 @@ struct Walker {
                 if (count == kMax) {
                     if (E.kind == gen::kPtr) {
                         // NULL-terminated (argv, envp): the kernel stops there.
-                        for (size_t i = 0; i < kMaxElems; ++i) {
+                        for (size_t i = 0; i < kMaxElems && gate != kSkip; ++i) {
                             uint64_t v = 0;
                             const uintptr_t loc = addr + i * gen::kPtrSize;
-                            if (isSmash(loc)) g.pinRange(loc, gen::kPtrSize);
+                            if (isSmash(loc) && !(gate == kPending && !g.wouldPinNew(loc, gen::kPtrSize))) {
+                                if (!admit(loc, gen::kPtrSize)) return;
+                                g.pinRange(loc, gen::kPtrSize);
+                            }
                             if (!g.load(loc, gen::kPtrSize, &v) || !v) return;
                             pointer(T.a, static_cast<uintptr_t>(v), kMax, depth);
                         }
@@ -725,11 +960,11 @@ struct Walker {
                 }
                 if (!esize) return;
                 if (count > kMaxElems) count = kMaxElems;
-                for (size_t i = 0; i < count; ++i) walk(T.a, addr + i * esize, esize, depth + 1);
+                for (size_t i = 0; i < count && gate != kSkip; ++i) walk(T.a, addr + i * esize, esize, depth + 1);
                 return;
             }
             case gen::kUnion:
-                for (uint32_t k = 0; k < T.n; ++k) walk(gen::kVariants[T.a + k], addr, size, depth + 1);
+                for (uint32_t k = 0; k < T.n && gate != kSkip; ++k) walk(gen::kVariants[T.a + k], addr, size, depth + 1);
                 return;
             default:
                 return;
@@ -796,20 +1031,30 @@ void Guard::enter(long nr, const uint64_t a[8]) {
     if (gen::kByNr[nr].n == 0) return;  // known: takes no user memory
     bump(g_stats.calls);
     const gen::NrRange r = gen::kByNr[nr];
-    Walker w{*this, a};
+    FdInfo fds[8];
+    Walker w{*this, a, fds};
     bool keyed = false, matched = false;
+    // Unconditional variants come first (gen_table.py sorts them so): what
+    // they pin, a conditional variant re-pins without an fd check.
     for (uint32_t c = r.first; c < r.first + r.n; ++c) {
         const gen::Call& call = gen::kCalls[c];
         if (call.nkeys) {
             keyed = true;
             if (!keysMatch(call, a)) continue;
-            matched = true;
         }
-        for (uint32_t k = 0; k < call.nargs; ++k) {
+        w.begin(call);
+        if (w.gate == Walker::kPending) w.decideIfLong();
+        for (uint32_t k = 0; k < call.nargs && w.gate != Walker::kSkip; ++k) {
             const gen::Arg& arg = gen::kArgs[call.arg0 + k];
             if (gen::kTypes[arg.t].kind != gen::kPtr) continue;
             w.pointer(arg.t, static_cast<uintptr_t>(a[arg.i]), w.lenOf(arg.len, 0), 0);
         }
+        // A variant still pending at the end pinned nothing new: whether it
+        // applies changes nothing, so it counts as a match (as before). One
+        // whose fd is not its kind does not: when no keyed variant is left,
+        // the command is not one the descriptions know for this fd, and the
+        // fallback applies.
+        if (call.nkeys && w.gate != Walker::kSkip) matched = true;
     }
     if (keyed && !matched) fallback(*this, nr, a);
 #else

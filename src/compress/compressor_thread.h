@@ -30,6 +30,7 @@
 #include "../util/cgroup_monitor.h" // SMASH_CGROUP: container memory-limit policy
 #include "../util/test_hooks.h"      // SMASH_TEST_HOOKS fork/restore fault injection
 #include "../util/fork_gate.h"       // fork() vs application-thread page transitions
+#include "../sysguard/sysguard.h"   // the syscall guard's counters (SMASH_REPORT)
 
 namespace smash {
 // Set true when a loaded profile says external pages were hot, so the mmap/
@@ -11136,6 +11137,16 @@ public:
         }
         put("[smash report]   tracking faults (no decompression): %llu\n",
             (unsigned long long)ld(g.tracking_faults));
+        {
+            const sysguard::Stats sg = sysguard::stats();
+            put("[smash report]   syscall guard: %llu described calls, %llu fallback; %llu page pins, "
+                "%llu pins restored a compressed page (with futex pins); fd checks %llu, "
+                "fd-specific variants skipped %llu\n",
+                (unsigned long long)sg.calls, (unsigned long long)sg.fallback,
+                (unsigned long long)sg.pinned_pages,
+                (unsigned long long)pin_restores_.load(std::memory_order_relaxed),
+                (unsigned long long)sg.fd_checks, (unsigned long long)sg.fd_skipped);
+        }
         put("[smash report]   prefetch (%s, max %d): %llu pages on %llu faults; stream hits %llu, "
             "speculative %llu; seen accessed %llu, recompressed with no access seen %llu\n",
             prefetchModeName(), pf_mode_ == PrefetchMode::kFixed ? kPrefetchWindow : pf_max_,
@@ -11573,12 +11584,14 @@ private:
     // Page lock held, page pinned: leave it plain resident and readable by
     // the kernel. A restore that fails (VMA cap) leaves the page as it was;
     // the caller's touch after unlocking then faults it in the usual way.
+    // Pins (syscall guard, futex waits) that restored a compressed page.
+    std::atomic<uint64_t> pin_restores_{0};
     void settlePinnedLocked(size_t i) {
         void* a = vm_->pageAddress(i);
         if (!a) return;
         switch (states_->get(i)) {
         case PageState::COMPRESSED:
-            (void)restoreCompressedLocked(i, a);
+            if (restoreCompressedLocked(i, a)) pin_restores_.fetch_add(1, std::memory_order_relaxed);
             break;
         case PageState::COMPRESSED_SHADOW:
             // Still mapped and authoritative: drop the blob, keep the page.

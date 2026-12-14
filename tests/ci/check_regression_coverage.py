@@ -51,6 +51,8 @@ REQUIRED = [
      r"test_sysguard_.*", "linux", 8),
     ("Syscall guard: kernel access to smash pages (argv, spawn, nested, ioctl, generated)",
      r"test_sysguard_.*", "macos", 7),
+    ("Syscall guard: device-specific variants (write$sndseq) applied to every fd pinned and restored "
+     "ranges named by ordinary write() data (clangd)", r"test_sysguard_fdcond_.*", "linux", 6),
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
      r"test_symbol_versions", "linux", 1),
     ("Lazily resolved wrappers: ENOSYS on concurrent first calls", r"test_lazy_resolve_race", "linux", 1),

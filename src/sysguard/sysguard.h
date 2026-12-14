@@ -91,6 +91,8 @@ struct Stats {
     uint64_t overflow;       // pins that did not fit (pages write-touched instead)
     uint64_t bad_ptr;        // pointers whose probe load faulted
     uint64_t unbounded;      // smash pointees with neither a length nor object bounds
+    uint64_t fd_checks;      // fds classified (fstat) for a variant that applies to one kind of fd
+    uint64_t fd_skipped;     // variant walks stopped: the fd cannot be the variant's kind
 };
 Stats stats();
 
@@ -111,6 +113,9 @@ public:
     void pinString(uintptr_t p);
     // Pin from p to the end of its smash object (or len bytes, if smaller).
     void pinObject(uintptr_t p, size_t len_or_max);
+    // Would pinObject(p, len_or_max) pin a smash page this guard has not
+    // pinned yet?
+    bool wouldPinNew(uintptr_t p, size_t len_or_max);
     // Conservative: pin [p, p + len) and every smash object a pointer-aligned
     // word in it points to, following pointers found in those objects up to
     // depth levels. For structures the descriptions cannot see into (libc's
@@ -127,9 +132,13 @@ public:
 private:
     int faults_ = 0;  // 0: not asked yet this call, 1: probes are safe, 2: not
     void pinPage(uintptr_t page_addr, uintptr_t a_byte);
+    bool pinnedHere(uintptr_t page) const;
+    // [lo, lo + n) of what pinObject(p, len) pins (before the smash-page filter).
+    void extent(uintptr_t p, size_t len, uintptr_t* lo, size_t* n);
     struct Run {
-        size_t first;
+        size_t first;  // page index
         size_t n;
+        uintptr_t page;  // the first page's address
     };
     static constexpr int kInlineRuns = 32;
     Run inline_[kInlineRuns];
