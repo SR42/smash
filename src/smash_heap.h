@@ -667,8 +667,10 @@ void initRtldRange();  // smash_heap.cpp, at the system-allocator constructor
 // spawning a shell). Linux only: on macOS 26 libc's __smakebuf reaches
 // malloc through libmalloc's shared _malloc_type_malloc_outlined shim, so the
 // immediate caller names no stdio call site (matching it would move every
-// typed allocation to the system allocator), and libc's internal read()
-// / write() are not interposable either; macOS stream buffers stay uncovered. A buffer the APPLICATION gives setvbuf / setbuf /
+// typed allocation to the system allocator). macOS needs none of this:
+// libsystem_c moves stream data with read$NOCANCEL / write$NOCANCEL, which
+// the syscall guard interposes and pins for the whole call (SG_DARWIN_NC,
+// src/sysguard/darwin_wrappers.cpp; #186). A buffer the APPLICATION gives setvbuf / setbuf /
 // setbuffer is pinned by those wrappers instead (linux_syscall_wrappers.cpp).
 // tests/stdio_blocked_read_test.cpp; SMASH_STDIO_SYSTEM_ALLOC=0 turns it off.
 struct StdioAllocSites {

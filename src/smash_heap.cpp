@@ -604,9 +604,11 @@ typedef struct {
 // return-address check is needed. errno is preserved.
 #define SG_DARWIN_FN(name, id) [[maybe_unused]] constexpr long sg_nr_##name = id;
 #define SG_DARWIN_NR(name, id) [[maybe_unused]] constexpr long sg_nr_##name = id;
+#define SG_DARWIN_NC(name, id)  // name$NOCANCEL: src/sysguard/darwin_wrappers.cpp
 #include "sysguard/gen/darwin_fns.inc"
 #undef SG_DARWIN_FN
 #undef SG_DARWIN_NR
+#undef SG_DARWIN_NC
 namespace {
 template <class T>
 inline uint64_t sgU(T v) {

@@ -44,13 +44,14 @@ The PageState CAS + per-page lock are sufficient for correctness — there is no
 
 ## DYLD interposition limitations (macOS) — the buffered-I/O carve-out
 
-`__DATA,__interpose` only intercepts **cross-dylib** GOT calls. Intra-libSystem calls are invisible:
-- `fread()`/`fgetc()` -> internal `read()`: NOT intercepted (same dylib)
-- `getc_unlocked` is a macro (`__sgetc`) inlined into callers, calls `__srget` for refills
-- C++ iostream (`std::cin`) -> `getc_unlocked` -> `__srget` -> `read()` (all intra-libSystem)
-- Direct `read()` from application code: IS intercepted (cross-dylib)
+`__DATA,__interpose` only intercepts **cross-dylib** calls, but calls between libSystem's dylibs are cross-dylib: they go through the caller's stubs, and dyld rewrites those too. libsystem_c's stdio reaches the kernel through exactly two of them (measured on macOS 26.7.3 with a test `__interpose` dylib: an fgets loop on stdin reached its `read$NOCANCEL` wrapper, an fflush its `write$NOCANCEL` wrapper):
+- `__sread` (every refill: `fgets`, `fgetc`, `getc_unlocked`'s `__srget`, `fscanf`, `getline`, a direct `fread` into the caller's buffer, C++ iostream on top of them) calls `read$NOCANCEL` in libsystem_kernel;
+- `__swrite` (every flush: `fputs`, `fprintf`, `fwrite`, `fflush`, `fclose`, `exit()`) calls `write$NOCANCEL`.
+- Direct `read()` from application code binds `read`.
 
-For these paths the EFAULT-retry model does not help — those syscalls happen inside libc and never enter our wrapper. Two carve-outs exist:
+smash interposed `read` and `write` but not their `$NOCANCEL` variants (the generator skipped every name with a `$`), so a stdio call blocked in the kernel past the cold timeout had its buffer reclaimed under it and got EFAULT (#186). The syscall guard now also wraps every libsystem_kernel `X$NOCANCEL` whose `X` it describes, with `X`'s prototype and description (`SG_DARWIN_NC`, src/sysguard/darwin_wrappers.cpp; 21 on the macOS 26 SDK: `read`, `write`, `pread`, `pwrite`, `readv`, `writev`, `preadv`, `pwritev`, `recvfrom`, `recvmsg`, `sendto`, `sendmsg`, `accept`, `connect`, `poll`, `select`, `pselect`, `waitid`, `aio_suspend`, `msgrcv`, `msgsnd`). The guard pins the buffer for the whole call, so every stdio path is covered at once, including setvbuf buffers and direct reads into the caller's buffer (`test_stdio_blocked_read_mac`). Variadic `open$NOCANCEL`, `openat$NOCANCEL`, `fcntl$NOCANCEL` are not wrapped.
+
+Calls inside one dylib stay invisible (`getc_unlocked` is a macro, `__sgetc`, inlined into callers; libsystem_c's `__srefill` -> `__sread` is internal). The two older carve-outs below predate the `$NOCANCEL` wrappers and are kept:
 
 1. **Buffered I/O wrappers** (`fread`/`fgets`/`fgetc`/`getc`/`fwrite`/`fflush` on both platforms): proactively `warmPages` the user buffer + the FILE's internal buffer (macOS `stream->_bf._base`, Linux `stream->_IO_buf_base`) before delegating to libc. There is no retry path because libc's internal `__read` is intra-dylib.
 2. **stdio buffer warming** (`compressor_thread.h::warmStdioBuffers`, macOS-only): re-warms `stdin`/`stdout`/`stderr` FILE struct + buffer each compressor tick so the kernel never finds them protected. Without this, intra-libSystem `getc_unlocked` / `__srget` would EFAULT inside libc with no retry surface.

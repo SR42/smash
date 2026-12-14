@@ -67,6 +67,8 @@ REQUIRED = [
      r"test_stdio_blocked_read_(no_sites|probe_failed(_nouffd)?)", "linux", 3),
     ("stdio probe missed fopen's FILE site in ~half of starts (arena-memo entry made before the probe)",
      r"test_stdio_probe_sites", "linux", 1),
+    ("#186 macOS stdio blocked in read$NOCANCEL / write$NOCANCEL while the buffer goes cold (EFAULT)",
+     r"test_stdio_blocked_read_mac(_large_only)?", "macos", 2),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
     ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),

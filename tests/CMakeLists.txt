@@ -1596,6 +1596,37 @@ foreach(_kw_case ${_kw_cases})
   endforeach()
 endforeach()
 
+# macOS (#186): the same blocked stdio calls. libsystem_c fills and drains
+# stream buffers with read$NOCANCEL / write$NOCANCEL, interposed by the
+# syscall guard (src/sysguard/darwin_wrappers.cpp, SG_DARWIN_NC), which pins
+# the buffer for the whole call: libc's own buffers (fgets, fgets_first,
+# fscanf, fputs_full, fprintf_full), setvbuf buffers and a direct fread into
+# the caller's buffer. Full and large-only mode. SMASH_SYSGUARD=0 must fail.
+if(APPLE)
+  add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
+  set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
+  foreach(_lo 0 1)
+    set(_name test_stdio_blocked_read_mac)
+    set(_cases "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc,fscanf,fputs_full,fprintf_full,setvbuf_release")
+    if(_lo STREQUAL "1")
+      # The default 4 KiB FILE buffer is system memory in large-only mode.
+      string(APPEND _name "_large_only")
+      set(_cases "fgets_big,fread_direct,getline,fgetc,setvbuf_release")
+    endif()
+    add_test(NAME ${_name}
+      COMMAND ${CMAKE_COMMAND} -E env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0"
+        "SMASH_LARGE_ONLY=${_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:stdio_blocked_read_test> ${_cases})
+    set_tests_properties(${_name} PROPERTIES TIMEOUT 300)
+  endforeach()
+  add_test(NAME test_stdio_blocked_read_mac_nosysguard_fails
+    COMMAND ${CMAKE_COMMAND} -E env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0"
+      "SMASH_SYSGUARD=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:stdio_blocked_read_test> fscanf)
+  set_tests_properties(test_stdio_blocked_read_mac_nosysguard_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
+endif()
+
 # fork() vs an in-flight restore: a parent thread that restored a page but
 # had not yet published ACTIVE when fork() ran left the child an accessible
 # page still marked COMPRESSED (blob intact, or released and cleared), so a

@@ -63,6 +63,19 @@ struct Wrap<Fn, Id> {
         sg_interpose_##name = {reinterpret_cast<const void*>(&Wrap<&::name, id>::call), \
                                reinterpret_cast<const void*>(&::name)};
 #define SG_DARWIN_NR(name, id)  // hand-written in src/smash_heap.cpp
+// name$NOCANCEL, with name's prototype and description. libSystem's own
+// dylibs call these across images, through their stubs, so DYLD's
+// __interpose rewrites them like any other call: libsystem_c's stdio fills
+// and drains stream buffers with read$NOCANCEL / write$NOCANCEL (__sread /
+// __swrite), and a call blocked there past the cold timeout had its buffer
+// reclaimed under it (EFAULT, issue #186). The guard pins the buffer for the
+// whole call, whatever stdio function made it.
+#define SG_DARWIN_NC(name, id)                                                             \
+    extern "C" decltype(::name) sg_nc_##name __asm__("_" #name "$NOCANCEL");               \
+    _Pragma(SG_STR(weak sg_nc_##name))                                                     \
+    __attribute__((used, section("__DATA,__interpose"))) static const Interpose          \
+        sg_interpose_nc_##name = {reinterpret_cast<const void*>(&Wrap<&sg_nc_##name, id>::call), \
+                                  reinterpret_cast<const void*>(&sg_nc_##name)};
 #include "sysguard/gen/darwin_fns.inc"
 
 #endif

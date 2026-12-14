@@ -32,6 +32,7 @@ Commands no description knows fall back to the ioctl command's encoded argument 
 
 **macOS:**
 - Generated `__interpose` entries, typed from each function's own prototype (`src/sysguard/darwin_wrappers.cpp`). They are weak, because the SDK declares functions an older OS lacks (`aio_readv`), and a strong reference made dyld refuse to load libsmash.
+- The same for each exported `X$NOCANCEL` (libsystem_kernel.tbd) whose `X` is described and not variadic, with `X`'s prototype and description: what libSystem's own dylibs call (libsystem_c's stdio: `read$NOCANCEL`, `write$NOCANCEL`).
 - Smash's hand-written interposers, plus hand-written `posix_spawn{,p}` (the file-action and attribute objects), `execv*`, `ioctl` and `fcntl` (variadic).
 
 smash's own calls are never guarded: they bind to the same wrappers on Linux, and pinning takes page locks they may hold (`fromSmash`, by return address).
@@ -58,7 +59,7 @@ Linux costs more per call. A likely reason, not measured: its descriptions merge
 
 ## Not covered
 
-- Calls a library makes to its own syscall functions (glibc internal `__read`; macOS shared-cache calls between libSystem dylibs), as before.
+- Calls a library makes to its own syscall functions (glibc internal `__read`; on macOS, calls inside one dylib), as before. Calls between libSystem's dylibs do go through the caller's stubs and are interposed: libsystem_c's stdio reaches the kernel with `read$NOCANCEL` / `write$NOCANCEL`, which the generated wrappers now cover along with every other `X$NOCANCEL` export whose `X` has a description (`SG_DARWIN_NC`, #186; agents/syscall-compat.md).
   For glibc stdio (src/linux_syscall_wrappers.cpp, "Buffered I/O"): a call that blocks (fgets on a pipe with no data yet, fputs into a full one) outlives the cold timeout, and touching the buffers on entry did not keep them resident: the buffer was reclaimed under the blocked call and the kernel's copy failed with EFAULT (clangd: "Transport error: Bad address"; `tests/stdio_blocked_read_test.cpp`). Now:
   - the FILE and its buffer, which glibc mallocs in `_IO_file_doallocate`, fopen (`__fopen_internal`), fdopen and popen, come from the system allocator (`fromStdioAllocSite`, smash_heap.h; the call sites are found by a probe at startup). Every stdio function, and exit()'s flush, then only ever hands the kernel memory smash does not compress;
   - an application buffer given to `setvbuf` / `setbuf` / `setbuffer` is pinned until `fclose`, `freopen`, the next `setvbuf` or `fcloseall` (`BufPins`; `model/SmashStdioBufPin.tla`);
