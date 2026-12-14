@@ -101,6 +101,9 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 |---|---|
 | `SMASH_SYSGUARD` | `0`: turn off the syscall guard (pins of the user memory interposed calls hand the kernel; agents/syscall-guard.md). A/B runs and negative controls. |
 | `SMASH_KPIN` | `0`: turn off the mach_msg / kevent kernel-write pins (agents/syscall-compat.md). |
+| `SMASH_STDIO_SYSTEM_ALLOC` | `0` (Linux): skip the startup probe of glibc's stream allocation sites, so FILEs and their buffers stay in smash's heap (the per-call fallback pins then cover them). |
+| `SMASH_STDIO_FALLBACK` | `0` (Linux): never pin stream buffers per call, even when the probe did not find the allocation sites (negative control; agents/syscall-guard.md). |
+| `SMASH_STDIO_PROBE_FAIL` | `1` (Linux, tests): the probe runs but matches nothing, as with a libc that allocates its streams some other way. |
 | `SMASH_ADAPTIVE_COLD`, `SMASH_ADAPTIVE_COLD_REF_MB` | Scale the cold floor down as residency grows past a reference size (experiment). |
 | `SMASH_AGE_DENSE_PCT`, `SMASH_AGE_SPARSE_PCT` | Parameters of the experimental `SMASH_AGE_ORDER` 4 / TAP sparse threshold. |
 | `SMASH_ARENA_TRACE` | Trace call-site arena routing. |

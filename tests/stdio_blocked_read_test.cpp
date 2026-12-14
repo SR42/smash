@@ -30,12 +30,17 @@
 //   getline      getline on a pipe, 1 MiB setvbuf buffer
 //   fgetc        fgetc on a pipe, 1 MiB setvbuf buffer
 //   fscanf       fscanf on a pipe, default FILE buffer
+//   fgetc_libc, getline_libc, getc_unlocked
+//                fgetc, getline, and the getc_unlocked macro (glibc's
+//                __uflow) on a pipe, default FILE buffer
 //
 // Writers: a FILE on a pipe the reader leaves full, so the write blocks with
 // the kernel still to read the source; the source goes cold, then the
 // reader drains the pipe and checks every byte arrived.
 //   fputs_full   fputs + fflush: the FILE buffer is the source
 //   fprintf_full fprintf + fflush: the FILE buffer is the source
+//   fputc_full, fwrite_full  fputc / a short fwrite + fflush: the same
+//   fclose_full  fputs, then fclose flushes into the full pipe
 //   fputs_direct a 12 KiB malloc'd string into an empty 4 KiB pipe: glibc
 //                writes all but the first 4 KiB straight from the caller's
 //                memory, and that write blocks. It passes without smash's
@@ -44,6 +49,13 @@
 //                not a negative control.
 //   setvbuf_release  a setvbuf buffer is pinned only while its stream uses
 //                it: after fclose it must be reclaimable again
+//
+// The default-buffer cases (fgets, fgets_first, fscanf, *_libc,
+// getc_unlocked, fputs_full, fprintf_full, fputc_full, fwrite_full,
+// fclose_full) are also run with smash's stdio probe failing
+// (SMASH_STDIO_PROBE_FAIL=1, or SMASH_STDIO_SYSTEM_ALLOC=0): the stream
+// buffers are then smash memory, and the fallback's per-call pins must keep
+// them resident (SMASH_STDIO_FALLBACK=0 is the negative control).
 //
 // Usage: stdio_blocked_read_test [case,...] (default: all). Linux only (it
 // builds on macOS, where smash does not cover libc's stream buffers). Run
@@ -62,6 +74,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -101,7 +114,7 @@ const void* bufBase(FILE* f) {
 #endif
 }
 
-enum class Op { Fgets, Fread, Getline, Fgetc, Fscanf };
+enum class Op { Fgets, Fread, Getline, Fgetc, Fscanf, GetcUnlocked };
 
 struct Reader {
     FILE* f = nullptr;
@@ -153,6 +166,14 @@ void* readerMain(void* arg) {
         if (c != EOF) r->got = std::string(1, static_cast<char>(c));
         break;
     }
+    case Op::GetcUnlocked: {
+        flockfile(r->f);
+        int c = getc_unlocked(r->f);  // a macro: the refill is glibc's __uflow
+        funlockfile(r->f);
+        r->ok = c != EOF;
+        if (c != EOF) r->got = std::string(1, static_cast<char>(c));
+        break;
+    }
     }
     r->err = errno;
     return nullptr;
@@ -194,10 +215,12 @@ int runCase(const char* name) {
         r.dst = static_cast<char*>(std::malloc(kBig));
         for (size_t i = 0; i < kBig; ++i) r.dst[i] = static_cast<char>('a' + i % 23);  // resident, not zero
         r.op = Op::Fread;
-    } else if (c == "getline") {
+    } else if (c == "getline" || c == "getline_libc") {
         r.op = Op::Getline;
-    } else if (c == "fgetc") {
+    } else if (c == "fgetc" || c == "fgetc_libc") {
         r.op = Op::Fgetc;
+    } else if (c == "getc_unlocked") {
+        r.op = Op::GetcUnlocked;
     } else if (c == "fscanf") {
         r.op = Op::Fscanf;
     }
@@ -228,7 +251,7 @@ int runCase(const char* name) {
         return 1;
     }
     pthread_join(th, nullptr);
-    const std::string want = r.op == Op::Fgetc ? std::string(1, kMsg[0])
+    const std::string want = (r.op == Op::Fgetc || r.op == Op::GetcUnlocked) ? std::string(1, kMsg[0])
                              : r.op == Op::Fscanf ? std::string("second")
                              : r.op == Op::Fread ? std::string(kMsg, sizeof kMsg - 1).substr(0, 12)
                                                  : std::string(kMsg);
@@ -268,6 +291,20 @@ void* writerMain(void* arg) {
     } else if (x->mode == "fprintf_full") {
         r = fprintf(x->w, "%s", kMsg);
         if (r >= 0) r = fflush(x->w);
+    } else if (x->mode == "fputc_full") {
+        for (const char* p = kMsg; *p && r != EOF; ++p) r = fputc(*p, x->w);
+        if (r != EOF) r = fflush(x->w);
+    } else if (x->mode == "fwrite_full") {
+        r = fwrite(kMsg, 1, sizeof kMsg - 1, x->w) == sizeof kMsg - 1 ? 0 : EOF;
+        if (r != EOF) r = fflush(x->w);
+    } else if (x->mode == "fclose_full") {
+        r = fputs(kMsg, x->w);
+        FILE* w = x->w;
+        if (r != EOF) r = fclose(w);
+        x->err = errno;
+        x->ok = r != EOF;
+        x->done.store(1);
+        return nullptr;
     } else {
         r = fputs(x->big, x->w);
         if (r != EOF) r = fflush(x->w);
@@ -357,7 +394,7 @@ int runWriteCase(const char* name) {
         return 1;
     }
     fprintf(stderr, "stdio_blocked_read_test: [%s] ok\n", name);
-    fclose(w);
+    if (c != "fclose_full") fclose(w);
     close(p[0]);
     std::free(neighbor);
     std::free(bigp);
@@ -404,26 +441,72 @@ int runReleaseCase(const char* name) {
 
 }  // namespace
 
+// probe_sites: in each of kProbeRuns fresh processes, smash's probe found all
+// three stream allocation sites (fopen's FILE, its buffer, fdopen's FILE) and
+// left the fallback off. Before the arena-memo fix the probe missed the FILE
+// site in 28 of 60 starts of this test on cloudnew (an allocation served from
+// a memo entry made before the probe, not recorded).
+constexpr int kProbeRuns = 20;
+int probeOnce() {
+    using SitesFn = int (*)();
+    auto sites = reinterpret_cast<SitesFn>(dlsym(RTLD_DEFAULT, "smash_stdio_alloc_sites"));
+    auto fallback = reinterpret_cast<SitesFn>(dlsym(RTLD_DEFAULT, "smash_stdio_fallback"));
+    if (!sites) { fprintf(stderr, "FAIL: [probe_sites] not running under smash\n"); return 1; }
+    const int n = sites();
+    const int fb = fallback ? fallback() : 0;
+    if (n < 3 || fb) {
+        fprintf(stderr, "FAIL: [probe_sites] probe found %d site(s) (want 3), fallback %s\n", n, fb ? "on" : "off");
+        return 1;
+    }
+    return 0;
+}
+int probeSites(const char* self) {
+    int fails = 0;
+    for (int i = 0; i < kProbeRuns; ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl(self, self, "probe_once", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int st = 0;
+        if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ++fails;
+    }
+    if (fails) {
+        fprintf(stderr, "FAIL: [probe_sites] %d of %d starts\n", fails, kProbeRuns);
+        return 1;
+    }
+    fprintf(stderr, "stdio_blocked_read_test: [probe_sites] ok (%d starts)\n", kProbeRuns);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "probe_once") return probeOnce();
+    if (argc > 1 && std::string(argv[1]) == "probe_sites") return probeSites("/proc/self/exe");
     // smash's startup probe must have found glibc's stream allocation sites
     // (unless the test turns that off): say so, rather than report the EFAULT
     // that follows.
     using SitesFn = int (*)();
     const char* off = getenv("SMASH_STDIO_SYSTEM_ALLOC");
+    // When the probe failed smash pins stream buffers per call instead
+    // (smash_stdio_fallback() == 1).
+    auto fallback = reinterpret_cast<SitesFn>(dlsym(RTLD_DEFAULT, "smash_stdio_fallback"));
+    const int fb = fallback ? fallback() : 0;
+    fprintf(stderr, "stdio_blocked_read_test: smash stdio fallback %s\n", fb ? "on" : "off");
     if (auto sites = reinterpret_cast<SitesFn>(dlsym(RTLD_DEFAULT, "smash_stdio_alloc_sites"));
         sites && !(off && off[0] == '0')) {
         const int n = sites();
         fprintf(stderr, "stdio_blocked_read_test: smash found %d stdio allocation site(s)\n", n);
 #if defined(__linux__)
-        if (n < 2) {
+        if (n < 2 && !fb && !getenv("SMASH_STDIO_PROBE_FAIL")) {
             fprintf(stderr, "FAIL: smash's stdio probe found %d allocation site(s) (want the FILE and "
                             "its buffer): stream buffers stay in smash's heap\n", n);
             return 1;
         }
 #endif
     }
-    const char* all = "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc,fscanf,"
-                      "fputs_full,fprintf_full,fputs_direct,setvbuf_release";
+    const char* all = "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc,fscanf,fgetc_libc,"
+                      "getline_libc,getc_unlocked,fputs_full,fprintf_full,fputc_full,fwrite_full,"
+                      "fclose_full,fputs_direct,setvbuf_release";
     std::string list = argc > 1 ? argv[1] : all;
     int fails = 0;
     size_t pos = 0;
@@ -432,7 +515,8 @@ int main(int argc, char** argv) {
         if (e == std::string::npos) e = list.size();
         std::string one = list.substr(pos, e - pos);
         if (one.empty()) {
-        } else if (one == "fputs_full" || one == "fprintf_full" || one == "fputs_direct") {
+        } else if (one == "fputs_full" || one == "fprintf_full" || one == "fputc_full" || one == "fwrite_full" ||
+                   one == "fclose_full" || one == "fputs_direct") {
             fails += runWriteCase(one.c_str());
         } else if (one == "setvbuf_release") {
             fails += runReleaseCase(one.c_str());

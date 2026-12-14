@@ -1538,11 +1538,299 @@ private:
 };
 }  // namespace
 
+// ── Fail-closed fallback: the probe did not find the stream allocation sites
+// When smash's startup probe (probeStdioAllocSites, smash_heap.cpp) did not
+// match fopen's FILE, its buffer and fdopen's FILE, or a stream that existed
+// before the probe has its FILE or buffer in smash's heap, those buffers are
+// smash memory and nothing above keeps them resident: a blocked call would
+// get EFAULT again, silently. smash::stdioFallback() is then set (decided at
+// the constructors, before the compressor starts, and never changed), and
+// every wrapper below pins the stream's buffer for the call (StreamPin), as
+// #183 did. When the probe succeeded each wrapper costs one load and a
+// branch on top of the call.
+//
+// Which entry points: glibc reaches the kernel from inside each one through
+// internal (hidden) calls, so no single lower-level function can be
+// interposed for all of them; __uflow / __underflow / __overflow are only the
+// slow paths of the getc / putc macros compiled into the application. Covered
+// are the byte-oriented calls that fill the buffer (read) or drain it (write)
+// and so can block on a pipe, socket or terminal:
+//   read:  fgetc getc _IO_getc getchar fgetc_unlocked getc_unlocked
+//          getchar_unlocked __uflow __underflow fgets fgets_unlocked
+//          __fgets_chk __fgets_unlocked_chk fread fread_unlocked __fread_chk
+//          __fread_unlocked_chk getline getdelim __getdelim getw
+//          fscanf scanf vfscanf vscanf and their __isoc99_ / __isoc23_ forms
+//   write: fputc putc _IO_putc putchar fputc_unlocked putc_unlocked
+//          putchar_unlocked __overflow fputs fputs_unlocked puts fwrite
+//          fwrite_unlocked putw fprintf printf vfprintf vprintf
+//          __fprintf_chk __printf_chk __vfprintf_chk __vprintf_chk
+//          fflush(stream) fflush_unlocked, and the final flush of fclose /
+//          freopen (flushed first under a pin, so the pin never outlives the
+//          buffer the close frees)
+// Not covered in the fallback: wide-character stdio (fgetwc, fwprintf, ...),
+// fflush(NULL), fcloseall and exit()'s flush of every stream, the flush in
+// fseek / fsetpos / rewind, and libc's own internal streams (getpass,
+// getpwent, ...).
+//
+// Wrappers whose name glibc defines `extern inline` (getchar, getc_unlocked,
+// putchar, getline, vprintf, ...) or fortifies (printf, fgets, fread, ...)
+// cannot be redefined under clang at -O: all of these are defined under a
+// smash_stdio_ C++ name with the libc symbol name as an asm label.
+
+extern "C" int _IO_doallocbuf(FILE*);
+
+namespace {
+constexpr int kIoNoWrites = 0x0008;          // libio's _IO_NO_WRITES
+constexpr int kIoCurrentlyPutting = 0x0800;  // libio's _IO_CURRENTLY_PUTTING
+
+// The stream's buffer, pinned for one call (fallback only).
+class StreamPin {
+public:
+    // alloc: the call will fill or drain the buffer, so allocate it first if
+    // the stream has none (glibc's own _IO_doallocbuf, the call's first step
+    // otherwise), so the first fill is pinned too. locked: take the FILE lock
+    // for that allocation (false for the *_unlocked entry points, whose caller
+    // holds it).
+    StreamPin(FILE* f, const void* ra, bool locked, bool alloc) {
+        smash::VmRegion* vm = smash::g_smash_vm_region;
+        if (!vm || !f || smash::sysguard::fromSmash(ra)) return;
+        const int saved = errno;
+        if (alloc && !f->_IO_buf_base) {
+            if (locked) flockfile(f);
+            if (!f->_IO_buf_base) _IO_doallocbuf(f);
+            if (locked) funlockfile(f);
+        }
+        char* base = f->_IO_buf_base;
+        char* end = f->_IO_buf_end;
+        if (base && end > base) {
+            const size_t n = static_cast<size_t>(end - base);
+            if (bufferInHeap(base, n, vm)) {
+                g_.pinRange(reinterpret_cast<uintptr_t>(base), n);
+                smash::vm::warmPages(base, n, vm);  // SMASH_SYSGUARD=0: no pins, touch only
+            }
+        }
+        errno = saved;
+    }
+    StreamPin(const StreamPin&) = delete;
+    StreamPin& operator=(const StreamPin&) = delete;
+
+private:
+    smash::sysguard::Guard g_;
+};
+
+// The real functions the wrappers below call, resolved at a constructor
+// (smash_resolve_stdio_reals) and lazily if a call comes first.
+#define SMASH_STDIO_REALS(X)                                                          \
+    X(fgetc) X(getc) X(_IO_getc) X(getchar) X(fgetc_unlocked) X(getc_unlocked)        \
+    X(getchar_unlocked) X(__uflow) X(__underflow) X(fgets) X(fgets_unlocked)          \
+    X(__fgets_chk) X(__fgets_unlocked_chk) X(__fread_chk) X(__fread_unlocked_chk)     \
+    X(getline) X(getdelim) X(__getdelim) X(getw) X(vfscanf) X(__isoc99_vfscanf)       \
+    X(__isoc23_vfscanf) X(fputc) X(putc) X(_IO_putc) X(putchar) X(fputc_unlocked)     \
+    X(putc_unlocked) X(putchar_unlocked) X(__overflow) X(putw) X(vfprintf)            \
+    X(__vfprintf_chk) X(fflush) X(fflush_unlocked)
+enum StdioRealId {
+#define X(n) kSR_##n,
+    SMASH_STDIO_REALS(X)
+#undef X
+    kSR_count
+};
+const char* const kStdioRealNames[kSR_count] = {
+#define X(n) #n,
+    SMASH_STDIO_REALS(X)
+#undef X
+};
+void* g_stdio_real[kSR_count];
+
+[[gnu::noinline]] void* stdioResolve(int i) {
+    // As SMASH_LAZY_RESOLVE: not while this thread is inside dlsym, nor while
+    // the heap is being constructed (dlsym allocates).
+    if (g_resolving_syscalls || smash::g_heap_constructing.load(std::memory_order_relaxed)) return nullptr;
+    g_resolving_syscalls = true;
+    void* p = dlsym(RTLD_NEXT, kStdioRealNames[i]);
+    g_resolving_syscalls = false;
+    __atomic_store_n(&g_stdio_real[i], p, __ATOMIC_RELAXED);
+    return p;
+}
+[[gnu::always_inline]] inline void* stdioRealPtr(int i) {
+    void* p = __atomic_load_n(&g_stdio_real[i], __ATOMIC_RELAXED);
+    if (__builtin_expect(!p, 0)) p = stdioResolve(i);
+    return p;
+}
+#define SMASH_STDIO_REAL(fn_t, id) reinterpret_cast<fn_t>(stdioRealPtr(id))
+}  // namespace
+
+// After the stdio probe (102), before the compressor (201).
+__attribute__((constructor(103))) static void smash_resolve_stdio_reals() {
+    for (int i = 0; i < kSR_count; ++i)
+        if (!g_stdio_real[i]) (void)stdioResolve(i);
+}
+
+// Call real (libc's function id) with args, pinning stream's buffer in the
+// fallback. The caller's return address is this wrapper's: a call smash makes
+// itself (fromSmash) pins nothing.
+#define SMASH_STDIO_CALL(fnty, id, stream, locked, alloc, fail, args)                \
+    using smash_fn_t = fnty;                                                          \
+    const smash_fn_t real = SMASH_STDIO_REAL(smash_fn_t, id);                                \
+    if (__builtin_expect(!real, 0)) { errno = ENOSYS; return fail; }                  \
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real args;               \
+    StreamPin pin(stream, __builtin_return_address(0), locked, alloc);                \
+    return real args;
+
+// `ret name params`, calling libc's name.
+#define SMASH_STDIO_WRAP(ret, name, params, args, stream, locked, alloc, fail) \
+    SMASH_VISIBLE ret smash_stdio_##name params __asm__(#name);                 \
+    SMASH_VISIBLE ret smash_stdio_##name params {                               \
+        SMASH_STDIO_CALL(ret(*) params, kSR_##name, stream, locked, alloc, fail, args) \
+    }
+
+// `ret name params`, calling libc's v-form vname (what libc does inside):
+// vprintf -> vfprintf(stdout, ...), and so on.
+#define SMASH_STDIO_VWRAP(ret, name, params, vname, vparams, vargs, stream, fail) \
+    SMASH_VISIBLE ret smash_stdio_##name params __asm__(#name);                   \
+    SMASH_VISIBLE ret smash_stdio_##name params {                                 \
+        SMASH_STDIO_CALL(ret(*) vparams, kSR_##vname, stream, true, true, fail, vargs) \
+    }
+
+// The variadic forms: `ret name(params, ...)` through the v-form vname.
+#define SMASH_STDIO_VARARGS(ret, name, params, last, vname, vparams, vargs, stream, fail) \
+    SMASH_VISIBLE ret smash_stdio_##name params __asm__(#name);                           \
+    SMASH_VISIBLE ret smash_stdio_##name params {                                         \
+        using fn_t = ret(*) vparams;                                                      \
+        const fn_t real = SMASH_STDIO_REAL(fn_t, kSR_##vname);                                   \
+        if (__builtin_expect(!real, 0)) { errno = ENOSYS; return fail; }                  \
+        va_list ap;                                                                       \
+        va_start(ap, last);                                                               \
+        ret r;                                                                            \
+        if (__builtin_expect(!smash::stdioFallback(), 1)) {                               \
+            r = real vargs;                                                               \
+        } else {                                                                          \
+            StreamPin pin(stream, __builtin_return_address(0), true, true);              \
+            r = real vargs;                                                               \
+        }                                                                                 \
+        va_end(ap);                                                                       \
+        return r;                                                                         \
+    }
+
+// Readers.
+SMASH_STDIO_WRAP(int, fgetc, (FILE* f), (f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, getc, (FILE* f), (f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, _IO_getc, (FILE* f), (f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, getchar, (void), (), stdin, true, true, EOF)
+SMASH_STDIO_WRAP(int, fgetc_unlocked, (FILE* f), (f), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, getc_unlocked, (FILE* f), (f), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, getchar_unlocked, (void), (), stdin, false, true, EOF)
+SMASH_STDIO_WRAP(int, __uflow, (FILE* f), (f), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, __underflow, (FILE* f), (f), f, false, true, EOF)
+SMASH_STDIO_WRAP(char*, fgets, (char* s, int n, FILE* f), (s, n, f), f, true, true, nullptr)
+SMASH_STDIO_WRAP(char*, fgets_unlocked, (char* s, int n, FILE* f), (s, n, f), f, false, true, nullptr)
+SMASH_STDIO_WRAP(char*, __fgets_chk, (char* s, size_t sz, int n, FILE* f), (s, sz, n, f), f, true, true, nullptr)
+SMASH_STDIO_WRAP(char*, __fgets_unlocked_chk, (char* s, size_t sz, int n, FILE* f), (s, sz, n, f), f, false,
+                 true, nullptr)
+SMASH_STDIO_WRAP(ssize_t, getline, (char** l, size_t* n, FILE* f), (l, n, f), f, true, true, -1)
+SMASH_STDIO_WRAP(ssize_t, getdelim, (char** l, size_t* n, int d, FILE* f), (l, n, d, f), f, true, true, -1)
+SMASH_STDIO_WRAP(ssize_t, __getdelim, (char** l, size_t* n, int d, FILE* f), (l, n, d, f), f, true, true, -1)
+SMASH_STDIO_WRAP(int, getw, (FILE* f), (f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, vfscanf, (FILE* f, const char* fmt, va_list ap), (f, fmt, ap), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, __isoc99_vfscanf, (FILE* f, const char* fmt, va_list ap), (f, fmt, ap), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, __isoc23_vfscanf, (FILE* f, const char* fmt, va_list ap), (f, fmt, ap), f, true, true, EOF)
+SMASH_STDIO_VWRAP(int, vscanf, (const char* fmt, va_list ap), vfscanf, (FILE*, const char*, va_list),
+                  (stdin, fmt, ap), stdin, EOF)
+SMASH_STDIO_VWRAP(int, __isoc99_vscanf, (const char* fmt, va_list ap), __isoc99_vfscanf,
+                  (FILE*, const char*, va_list), (stdin, fmt, ap), stdin, EOF)
+SMASH_STDIO_VWRAP(int, __isoc23_vscanf, (const char* fmt, va_list ap), __isoc23_vfscanf,
+                  (FILE*, const char*, va_list), (stdin, fmt, ap), stdin, EOF)
+SMASH_STDIO_VARARGS(int, fscanf, (FILE* f, const char* fmt, ...), fmt, vfscanf, (FILE*, const char*, va_list),
+                    (f, fmt, ap), f, EOF)
+SMASH_STDIO_VARARGS(int, scanf, (const char* fmt, ...), fmt, vfscanf, (FILE*, const char*, va_list),
+                    (stdin, fmt, ap), stdin, EOF)
+SMASH_STDIO_VARARGS(int, __isoc99_fscanf, (FILE* f, const char* fmt, ...), fmt, __isoc99_vfscanf,
+                    (FILE*, const char*, va_list), (f, fmt, ap), f, EOF)
+SMASH_STDIO_VARARGS(int, __isoc99_scanf, (const char* fmt, ...), fmt, __isoc99_vfscanf,
+                    (FILE*, const char*, va_list), (stdin, fmt, ap), stdin, EOF)
+SMASH_STDIO_VARARGS(int, __isoc23_fscanf, (FILE* f, const char* fmt, ...), fmt, __isoc23_vfscanf,
+                    (FILE*, const char*, va_list), (f, fmt, ap), f, EOF)
+SMASH_STDIO_VARARGS(int, __isoc23_scanf, (const char* fmt, ...), fmt, __isoc23_vfscanf,
+                    (FILE*, const char*, va_list), (stdin, fmt, ap), stdin, EOF)
+
+// Writers.
+SMASH_STDIO_WRAP(int, fputc, (int c, FILE* f), (c, f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, putc, (int c, FILE* f), (c, f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, _IO_putc, (int c, FILE* f), (c, f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, putchar, (int c), (c), stdout, true, true, EOF)
+SMASH_STDIO_WRAP(int, fputc_unlocked, (int c, FILE* f), (c, f), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, putc_unlocked, (int c, FILE* f), (c, f), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, putchar_unlocked, (int c), (c), stdout, false, true, EOF)
+SMASH_STDIO_WRAP(int, __overflow, (FILE* f, int c), (f, c), f, false, true, EOF)
+SMASH_STDIO_WRAP(int, putw, (int w, FILE* f), (w, f), f, true, true, EOF)
+SMASH_STDIO_WRAP(int, vfprintf, (FILE* f, const char* fmt, va_list ap), (f, fmt, ap), f, true, true, -1)
+SMASH_STDIO_WRAP(int, __vfprintf_chk, (FILE* f, int fl, const char* fmt, va_list ap), (f, fl, fmt, ap), f, true,
+                 true, -1)
+SMASH_STDIO_VWRAP(int, vprintf, (const char* fmt, va_list ap), vfprintf, (FILE*, const char*, va_list),
+                  (stdout, fmt, ap), stdout, -1)
+SMASH_STDIO_VWRAP(int, __vprintf_chk, (int fl, const char* fmt, va_list ap), __vfprintf_chk,
+                  (FILE*, int, const char*, va_list), (stdout, fl, fmt, ap), stdout, -1)
+SMASH_STDIO_VARARGS(int, fprintf, (FILE* f, const char* fmt, ...), fmt, vfprintf, (FILE*, const char*, va_list),
+                    (f, fmt, ap), f, -1)
+SMASH_STDIO_VARARGS(int, printf, (const char* fmt, ...), fmt, vfprintf, (FILE*, const char*, va_list),
+                    (stdout, fmt, ap), stdout, -1)
+SMASH_STDIO_VARARGS(int, __fprintf_chk, (FILE* f, int fl, const char* fmt, ...), fmt, __vfprintf_chk,
+                    (FILE*, int, const char*, va_list), (f, fl, fmt, ap), f, -1)
+SMASH_STDIO_VARARGS(int, __printf_chk, (int fl, const char* fmt, ...), fmt, __vfprintf_chk,
+                    (FILE*, int, const char*, va_list), (stdout, fl, fmt, ap), stdout, -1)
+#undef SMASH_STDIO_VARARGS
+#undef SMASH_STDIO_VWRAP
+#undef SMASH_STDIO_WRAP
+
+// fflush(NULL) flushes every stream: not covered (see above). No buffer is
+// allocated for a flush.
+SMASH_VISIBLE int smash_stdio_fflush(FILE* f) __asm__("fflush");
+SMASH_VISIBLE int smash_stdio_fflush(FILE* f) {
+    SMASH_STDIO_CALL(int (*)(FILE*), kSR_fflush, f, true, false, EOF, (f))
+}
+SMASH_VISIBLE int smash_stdio_fflush_unlocked(FILE* f) __asm__("fflush_unlocked");
+SMASH_VISIBLE int smash_stdio_fflush_unlocked(FILE* f) {
+    SMASH_STDIO_CALL(int (*)(FILE*), kSR_fflush_unlocked, f, false, false, EOF, (f))
+}
+
+// Fortified fread: the caller's buffer as fread's (CallerPin), plus the
+// stream's in the fallback.
+SMASH_VISIBLE size_t smash_stdio___fread_chk(void* p, size_t sz, size_t size, size_t n, FILE* f)
+    __asm__("__fread_chk");
+SMASH_VISIBLE size_t smash_stdio___fread_chk(void* p, size_t sz, size_t size, size_t n, FILE* f) {
+    CallerPin cpin(f, p, size * n, __builtin_return_address(0));
+    SMASH_STDIO_CALL(size_t (*)(void*, size_t, size_t, size_t, FILE*), kSR___fread_chk, f, true, true, 0,
+                     (p, sz, size, n, f))
+}
+SMASH_VISIBLE size_t smash_stdio___fread_unlocked_chk(void* p, size_t sz, size_t size, size_t n, FILE* f)
+    __asm__("__fread_unlocked_chk");
+SMASH_VISIBLE size_t smash_stdio___fread_unlocked_chk(void* p, size_t sz, size_t size, size_t n, FILE* f) {
+    CallerPin cpin(f, p, size * n, __builtin_return_address(0));
+    SMASH_STDIO_CALL(size_t (*)(void*, size_t, size_t, size_t, FILE*), kSR___fread_unlocked_chk, f, false, true,
+                     0, (p, sz, size, n, f))
+}
+
+// fclose / freopen free the buffer they flush from: in the fallback, a
+// stream with pending output is flushed first, under a pin, so the pin is
+// released before the buffer is freed (the close's own flush then has
+// nothing left to write). Returns false if that flush failed.
+namespace {
+bool fallbackPreFlush(FILE* f, const void* ra) {
+    if (__builtin_expect(!smash::stdioFallback(), 1) || !f) return true;
+    if ((f->_flags & kIoNoWrites) || !(f->_flags & kIoCurrentlyPutting)) return true;
+    const auto real = SMASH_STDIO_REAL(int (*)(FILE*), kSR_fflush);
+    if (!real) return true;
+    StreamPin pin(f, ra, true, false);
+    return real(f) == 0;
+}
+}  // namespace
+
 SMASH_VISIBLE size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     using fn_t = size_t(*)(void*, size_t, size_t, FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fread);
     if (!real_fread) return 0;
     CallerPin pin(stream, ptr, size * nmemb, __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fread(ptr, size, nmemb, stream);
+    StreamPin spin(stream, __builtin_return_address(0), true, true);
     return real_fread(ptr, size, nmemb, stream);
 }
 
@@ -1551,6 +1839,8 @@ SMASH_VISIBLE size_t fread_unlocked(void* ptr, size_t size, size_t nmemb, FILE* 
     SMASH_LAZY_RESOLVE(fn_t, fread_unlocked);
     if (!real_fread_unlocked) return 0;
     CallerPin pin(stream, ptr, size * nmemb, __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fread_unlocked(ptr, size, nmemb, stream);
+    StreamPin spin(stream, __builtin_return_address(0), false, true);
     return real_fread_unlocked(ptr, size, nmemb, stream);
 }
 
@@ -1559,6 +1849,8 @@ SMASH_VISIBLE size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* st
     SMASH_LAZY_RESOLVE(fn_t, fwrite);
     if (!real_fwrite) return 0;
     CallerPin pin(stream, ptr, size * nmemb, __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fwrite(ptr, size, nmemb, stream);
+    StreamPin spin(stream, __builtin_return_address(0), true, true);
     return real_fwrite(ptr, size, nmemb, stream);
 }
 
@@ -1567,6 +1859,8 @@ SMASH_VISIBLE size_t fwrite_unlocked(const void* ptr, size_t size, size_t nmemb,
     SMASH_LAZY_RESOLVE(fn_t, fwrite_unlocked);
     if (!real_fwrite_unlocked) return 0;
     CallerPin pin(stream, ptr, size * nmemb, __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fwrite_unlocked(ptr, size, nmemb, stream);
+    StreamPin spin(stream, __builtin_return_address(0), false, true);
     return real_fwrite_unlocked(ptr, size, nmemb, stream);
 }
 
@@ -1575,6 +1869,8 @@ SMASH_VISIBLE int fputs(const char* s, FILE* stream) {
     SMASH_LAZY_RESOLVE(fn_t, fputs);
     if (!real_fputs) return EOF;
     CallerPin pin(stream, s, smashStrlen(s), __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fputs(s, stream);
+    StreamPin spin(stream, __builtin_return_address(0), true, true);
     return real_fputs(s, stream);
 }
 
@@ -1583,6 +1879,8 @@ SMASH_VISIBLE int fputs_unlocked(const char* s, FILE* stream) {
     SMASH_LAZY_RESOLVE(fn_t, fputs_unlocked);
     if (!real_fputs_unlocked) return EOF;
     CallerPin pin(stream, s, smashStrlen(s), __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_fputs_unlocked(s, stream);
+    StreamPin spin(stream, __builtin_return_address(0), false, true);
     return real_fputs_unlocked(s, stream);
 }
 
@@ -1591,6 +1889,8 @@ SMASH_VISIBLE int puts(const char* s) {
     SMASH_LAZY_RESOLVE(fn_t, puts);
     if (!real_puts) return EOF;
     CallerPin pin(stdout, s, smashStrlen(s), __builtin_return_address(0));
+    if (__builtin_expect(!smash::stdioFallback(), 1)) return real_puts(s);
+    StreamPin spin(stdout, __builtin_return_address(0), true, true);
     return real_puts(s);
 }
 
@@ -1634,9 +1934,10 @@ SMASH_VISIBLE int fclose(FILE* stream) {
     // Detach first, so a stream that reuses this FILE* address cannot have
     // its own pin dropped here.
     const int slot = BufPins::detach(stream);
+    const bool flushed = fallbackPreFlush(stream, __builtin_return_address(0));
     const int ret = real_fclose(stream);
     BufPins::release(slot);
-    return ret;
+    return flushed ? ret : EOF;
 }
 
 SMASH_VISIBLE int fcloseall(void) {
@@ -1881,6 +2182,7 @@ SMASH_VISIBLE FILE* freopen(const char* path, const char* mode, FILE* f) {
     // freopen closes the old file (flushing from the buffer) and forgets an
     // application setvbuf buffer: release its pin afterwards (see BufPins).
     const int slot = BufPins::detach(f);
+    (void)fallbackPreFlush(f, __builtin_return_address(0));  // freopen ignores flush errors too
     FILE* ret = real_freopen(path, mode, f);
     BufPins::release(slot);
     return ret;
@@ -1892,6 +2194,7 @@ SMASH_VISIBLE FILE* freopen64(const char* path, const char* mode, FILE* f) {
     SMASH_LAZY_RESOLVE(fn_t, freopen64);
     if (!real_freopen64) { errno = ENOSYS; return nullptr; }
     const int slot = BufPins::detach(f);
+    (void)fallbackPreFlush(f, __builtin_return_address(0));  // freopen ignores flush errors too
     FILE* ret = real_freopen64(path, mode, f);
     BufPins::release(slot);
     return ret;

@@ -123,17 +123,51 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # must not be interposed) but the base GLIBC_2.17 on aarch64. They are
   # placed in the matching version node; a .symver alias to the base node
   # does not work, ld drops it when the plain name is assigned elsewhere.
+  # The stdio fallback wrappers (linux_syscall_wrappers.cpp, StreamPin) for
+  # the fortified and C99 scanf entry points are the same way: GLIBC_2.3.4,
+  # GLIBC_2.4 and GLIBC_2.7 on x86-64, the base version on aarch64.
+  set(_stdio_234 "__printf_chk; __fprintf_chk; __vprintf_chk; __vfprintf_chk;")
+  set(_stdio_24 "__fgets_chk; __fgets_unlocked_chk;")
+  set(_stdio_27 "__fread_chk; __fread_unlocked_chk; __isoc99_fscanf; __isoc99_scanf; __isoc99_vfscanf; __isoc99_vscanf;")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.17")
     set(SMASH_COND_SYMS_BASE "pthread_cond_wait; pthread_cond_timedwait;")
     set(SMASH_COND_SYMS_232 "")
+    set(SMASH_STDIO_SYMS_BASE "${_stdio_234} ${_stdio_24} ${_stdio_27}")
+    set(SMASH_STDIO_SYMS_234 "")
+    set(SMASH_STDIO_SYMS_24 "")
+    set(SMASH_STDIO_SYMS_27 "")
   else()
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.2.5")
     set(SMASH_COND_SYMS_BASE "")
     set(SMASH_COND_SYMS_232 "pthread_cond_wait; pthread_cond_timedwait;")
+    set(SMASH_STDIO_SYMS_BASE "")
+    set(SMASH_STDIO_SYMS_234 "${_stdio_234}")
+    set(SMASH_STDIO_SYMS_24 "${_stdio_24}")
+    set(SMASH_STDIO_SYMS_27 "${_stdio_27}")
   endif()
   # Syscall-guard wrapper exports (generated: tools/sysguard/gen_linux_wrappers.py).
   include(${CMAKE_CURRENT_SOURCE_DIR}/src/sysguard/gen/linux_versions.cmake)
+  # Those versions' nodes come from the generated SMASH_SG_NODES (x86-64):
+  # add the stdio symbols to them, or to the base node where there is none.
+  foreach(_v 234 24 27)
+    if(_v STREQUAL "234")
+      set(_node "GLIBC_2.3.4")
+    elseif(_v STREQUAL "24")
+      set(_node "GLIBC_2.4")
+    else()
+      set(_node "GLIBC_2.7")
+    endif()
+    if(SMASH_STDIO_SYMS_${_v})
+      string(FIND "${SMASH_SG_NODES}" "${_node} { global: " _at)
+      if(_at EQUAL -1)
+        string(APPEND SMASH_STDIO_SYMS_BASE " ${SMASH_STDIO_SYMS_${_v}}")
+      else()
+        string(REPLACE "${_node} { global: " "${_node} { global: ${SMASH_STDIO_SYMS_${_v}} "
+               SMASH_SG_NODES "${SMASH_SG_NODES}")
+      endif()
+    endif()
+  endforeach()
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smash_version_script.map.in
     ${CMAKE_CURRENT_BINARY_DIR}/smash_version_script.map

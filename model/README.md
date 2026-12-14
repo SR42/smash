@@ -178,6 +178,18 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   (take the slot out of the table first, release it after fclose): no error.
   Lean (`SmashStdioBufPin.lean`): `reachable_safe` (no axioms),
   `early_lost`, `lookup_lost`.
+- `SmashStdioFallback` — fail closed when the startup probe of glibc's stream
+  allocation sites finds nothing: the stdio wrappers pin the stream buffer
+  per call (`StreamPin`), under a flag decided at the constructors before the
+  compressor starts. Both probe outcomes are explored; an allocation before
+  the decision is smash memory. `_nofallback_buggy` (master: probe missed, no
+  pins): EFAULT. `_probeonly_buggy` (flag := probe missed, ignoring a buffer
+  allocated before the probe): EFAULT. `_lateflag_buggy` (the flag starts
+  off: a call entered before the decision is unpinned when the compressor
+  starts): EFAULT. `_decide_fixed` (flag starts on; decided as probe missed or
+  an existing stream in smash memory, Rounds = 4): no error. Lean
+  (`SmashStdioFallback.lean`, unbounded calls): `reachable_safe` (propext
+  only), `nofallback_efault`, `probeonly_efault`, `lateflag_efault`.
 
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:

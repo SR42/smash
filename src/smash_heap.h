@@ -685,9 +685,25 @@ struct StdioAllocSites {
     void* rec_ptr[kRec] = {};
     size_t rec_size[kRec] = {};
     int rec_n = 0;
+    // What the probe matched: fopen's FILE, its buffer, fdopen's FILE.
+    bool found_file = false, found_buf = false, found_fdopen = false;
+    // Fail closed: while this is set, the stdio wrappers pin the stream's
+    // buffer for each call that can block in the kernel (StreamPin in
+    // linux_syscall_wrappers.cpp). It starts set and is cleared only when
+    // the probe matched all three sites and no stream that already exists
+    // has its buffer (or itself) in smash's heap (decideStdioFallback). It
+    // is decided at the constructors (102, then 201, before the compressor
+    // starts) and never changes afterwards. SMASH_STDIO_FALLBACK=0 keeps it
+    // off (negative control).
+    std::atomic<bool> fallback{true};
 };
 extern StdioAllocSites g_stdio_sites;
 void probeStdioAllocSites();  // smash_heap.cpp
+// final: the last decision (warns once under SMASH_DEBUG if the fallback is on).
+void decideStdioFallback(bool final);  // smash_heap.cpp
+[[gnu::always_inline]] inline bool stdioFallback() {
+    return g_stdio_sites.fallback.load(std::memory_order_relaxed);
+}
 [[gnu::always_inline]] inline bool fromStdioAllocSite(uintptr_t ra) {
     const int n = g_stdio_sites.n;
     for (int i = 0; i < n; ++i)

@@ -115,6 +115,20 @@
     fclose;
     freopen64;
     fcloseall;
+    # Fail-closed fallback when the stdio probe did not find the stream
+    # allocation sites: the stream buffer is pinned per call
+    # (linux_syscall_wrappers.cpp, StreamPin). __isoc23_* are at GLIBC_2.38.
+    smash_stdio_fallback;
+    fgetc; getc; _IO_getc; getchar; fgetc_unlocked; getc_unlocked; getchar_unlocked;
+    __uflow; __underflow; fgets; fgets_unlocked;
+    getline; getdelim; __getdelim; getw;
+    fscanf; scanf; vfscanf; vscanf;
+    fputc; putc; _IO_putc; putchar; fputc_unlocked; putc_unlocked; putchar_unlocked;
+    __overflow; putw; fprintf; printf; vfprintf; vprintf;
+    fflush; fflush_unlocked;
+    # The fortified and __isoc99_ forms: here on aarch64, in the GLIBC_2.3.4 /
+    # 2.4 / 2.7 nodes on x86-64 (CMakeLists.txt).
+    @SMASH_STDIO_SYMS_BASE@
 
     # Smash syscall wrappers for kernel buffer access
     read;
@@ -468,6 +482,13 @@ GLIBC_2.34 {
     sem_clockwait_234;
     alloc8_pthread_create_glibc234;
 } GLIBC_2.33;
+
+# glibc 2.38's C23 scanf family (binaries built with _GNU_SOURCE or C23 bind
+# scanf to these); stdio fallback wrappers, see linux_syscall_wrappers.cpp.
+GLIBC_2.38 {
+  global:
+    __isoc23_fscanf; __isoc23_scanf; __isoc23_vfscanf; __isoc23_vscanf;
+} GLIBC_2.34;
 
 # C23 free_sized / free_aligned_sized were added in glibc 2.43; alloc8 exports
 # them at that version too (glibc_versions.cpp).

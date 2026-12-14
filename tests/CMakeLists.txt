@@ -392,9 +392,43 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       set_tests_properties(${_name} PROPERTIES TIMEOUT 300)
     endforeach()
   endforeach()
-  add_test(NAME test_stdio_blocked_read_nosystem_fails
+  # Fail closed: when the probe finds no stream allocation sites (forced with
+  # SMASH_STDIO_PROBE_FAIL=1; SMASH_STDIO_SYSTEM_ALLOC=0 skips it), the stream
+  # buffers are smash memory and the wrappers pin them per call. The cases
+  # that use libc's own buffer, uffd reclaim on and off.
+  set(_libc_cases "fgets,fgets_first,fscanf,fgetc_libc,getline_libc,getc_unlocked,fputs_full,fprintf_full,fputc_full,fwrite_full,fclose_full")
+  foreach(_uffd 1 0)
+    set(_sfx "")
+    if(_uffd STREQUAL "0")
+      set(_sfx "_nouffd")
+    endif()
+    add_test(NAME test_stdio_blocked_read_probe_failed${_sfx}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+        "SMASH_STDIO_PROBE_FAIL=1" "SMASH_UFFD=${_uffd}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:stdio_blocked_read_test> ${_libc_cases})
+    set_tests_properties(test_stdio_blocked_read_probe_failed${_sfx} PROPERTIES TIMEOUT 300)
+  endforeach()
+  add_test(NAME test_stdio_blocked_read_no_sites
     COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
       "SMASH_STDIO_SYSTEM_ALLOC=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:stdio_blocked_read_test> ${_libc_cases})
+  set_tests_properties(test_stdio_blocked_read_no_sites PROPERTIES TIMEOUT 300)
+  # The probe finds all three sites in every start (it missed fopen's FILE in
+  # about half of them when an arena-memo entry for fopen's call site existed
+  # before the probe), so the fallback stays off.
+  add_test(NAME test_stdio_probe_sites
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      $<TARGET_FILE:stdio_blocked_read_test> probe_sites)
+  set_tests_properties(test_stdio_probe_sites PROPERTIES TIMEOUT 120)
+  # Negative control: the probe failed and the fallback is off.
+  add_test(NAME test_stdio_blocked_read_probe_failed_nofallback_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_STDIO_PROBE_FAIL=1" "SMASH_STDIO_FALLBACK=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:stdio_blocked_read_test> fgets)
+  set_tests_properties(test_stdio_blocked_read_probe_failed_nofallback_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
+  add_test(NAME test_stdio_blocked_read_nosystem_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+      "SMASH_STDIO_SYSTEM_ALLOC=0" "SMASH_STDIO_FALLBACK=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
       $<TARGET_FILE:stdio_blocked_read_test> fscanf)
   set_tests_properties(test_stdio_blocked_read_nosystem_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
   add_test(NAME test_stdio_blocked_read_nosysguard_fails

@@ -92,6 +92,14 @@ void smash::initRtldRange() {
 // glibc stdio's FILE / buffer allocation sites (see fromStdioAllocSite in
 // smash_heap.h).
 smash::StdioAllocSites smash::g_stdio_sites;
+#if defined(__linux__)
+namespace smash {
+// This thread's call-site arena memo (callsiteArena), emptied.
+static void clearArenaMemo() {
+    for (size_t i = 0; i < kArenaMemoSlots; ++i) g_arena_memo[i].valid = false;
+}
+}  // namespace smash
+#endif
 void smash::probeStdioAllocSites() {
 #if defined(__linux__)
     const char* off = std::getenv("SMASH_STDIO_SYSTEM_ALLOC");
@@ -115,24 +123,42 @@ void smash::probeStdioAllocSites() {
     Dl_info libc_info{};
     void* libc_fopen = dlsym(RTLD_NEXT, "fopen");  // libc's (smash wraps fopen too)
     const void* libc_base = libc_fopen && dladdr(libc_fopen, &libc_info) ? libc_info.dli_fbase : nullptr;
-    auto keep = [&](const void* want) {
-        if (!want || !libc_base) return;
+    // SMASH_STDIO_PROBE_FAIL=1 (tests only): the probe runs but matches
+    // nothing, as when a libc allocates its streams some other way.
+    const char* fail = std::getenv("SMASH_STDIO_PROBE_FAIL");
+    const bool forced_fail = fail && fail[0] == '1';
+    auto keep = [&](const void* want) -> bool {
+        if (!want || !libc_base || forced_fail) return false;
         const auto w = reinterpret_cast<uintptr_t>(want);
         for (int i = 0; i < g.rec_n; ++i) {
             const auto lo = reinterpret_cast<uintptr_t>(g.rec_ptr[i]);
             if (!lo || w < lo || w >= lo + g.rec_size[i]) continue;
             Dl_info ri{};
-            if (!dladdr(reinterpret_cast<void*>(g.rec_ra[i]), &ri) || ri.dli_fbase != libc_base) return;
-            bool dup = false;
-            for (int k = 0; k < g.n; ++k) dup |= g.ra[k] == g.rec_ra[i];
-            if (!dup && g.n < StdioAllocSites::kMax) g.ra[g.n++] = g.rec_ra[i];
-            return;
+            if (!dladdr(reinterpret_cast<void*>(g.rec_ra[i]), &ri) || ri.dli_fbase != libc_base) return false;
+            for (int k = 0; k < g.n; ++k)
+                if (g.ra[k] == g.rec_ra[i]) return true;
+            if (g.n >= StdioAllocSites::kMax) return false;
+            g.ra[g.n++] = g.rec_ra[i];
+            return true;
         }
+        return false;
     };
     const int saved = errno;
     g.prober = pthread_self();
     g.rec_n = 0;
     g.probing.store(true, std::memory_order_release);
+    // The lean malloc path (SmashFastRedirect) serves a small allocation from
+    // this thread's arena memo without the systemAllocCaller check. If
+    // anything fopen()ed on this thread before the probe (threadStackBase's
+    // pthread_getattr_np reads /proc/self/maps with fopen, the likely one),
+    // the memo can already hold an entry for fopen's call site, and the
+    // probe's FILE then came from smash's heap, unrecorded: the probe missed
+    // the FILE site in 19 of 60 runs of /bin/echo on cloudnew, and in none
+    // with this. Clear the memo before probing, and again after, so no entry
+    // for a site the probe finds outlives it (every later allocation from one
+    // takes the full path). The memo caches a deterministic function of its
+    // key: clearing it only costs a recomputation.
+    clearArenaMemo();
     // fopen allocates the FILE (glibc: __fopen_internal); the first read
     // allocates its buffer (glibc: _IO_file_doallocate; macOS: __smakebuf).
     FILE* f = std::fopen("/dev/null", "r");
@@ -151,9 +177,11 @@ void smash::probeStdioAllocSites() {
         if (!d[i]) { ::close(fd); break; }
     }
     g.probing.store(false, std::memory_order_release);
-    keep(f);
-    keep(f_buf);
-    for (int i = 0; i < kStreams; ++i) keep(d[i]);
+    clearArenaMemo();
+    g.found_file = keep(f);
+    g.found_buf = keep(f_buf);
+    g.found_fdopen = kStreams > 0;
+    for (int i = 0; i < kStreams; ++i) g.found_fdopen &= keep(d[i]);
     if (f) std::fclose(f);
     for (int i = 0; i < kStreams; ++i)
         if (d[i]) std::fclose(d[i]);
@@ -186,9 +214,80 @@ void smash::probeStdioAllocSites() {
 #endif
 }
 
+#if defined(__linux__)
+extern "C" {
+// glibc's list of open streams (exported, GLIBC_2.2.5; struct _IO_FILE_plus
+// begins with the FILE, linked through _chain).
+extern FILE* _IO_list_all;
+void _IO_list_lock(void);
+void _IO_list_unlock(void);
+}
+#endif
+
+// Fail closed when the probe did not find every stream allocation site (see
+// StdioAllocSites::fallback). Also when a stream opened before the probe ran
+// (another library's constructor) has its FILE or buffer in smash's heap:
+// those allocations were not routed, whatever the probe found.
+void smash::decideStdioFallback(bool final) {
+#if defined(__linux__)
+    auto& g = g_stdio_sites;
+    const char* off = std::getenv("SMASH_STDIO_FALLBACK");
+    const bool disabled = off && off[0] == '0';
+    const bool sites = g.found_file && g.found_buf && g.found_fdopen;
+    bool early = false;  // an existing stream in smash's heap
+    const char* early_why = "";
+    if (sites && !disabled) {
+        if (VmRegion* vm = g_smash_vm_region) {
+            _IO_list_lock();
+            for (FILE* f = _IO_list_all; f; f = f->_chain) {
+                if (vm->contains(reinterpret_cast<uintptr_t>(f))) { early = true; early_why = "FILE"; break; }
+                if (f->_IO_buf_base && vm->contains(reinterpret_cast<uintptr_t>(f->_IO_buf_base))) {
+                    early = true;
+                    early_why = "buffer";
+                    break;
+                }
+            }
+            _IO_list_unlock();
+        }
+    }
+    const bool on = !disabled && (!sites || early);
+    g.fallback.store(on, std::memory_order_relaxed);
+    if (!final || !on) return;
+    static bool warned = false;
+    if (warned) return;
+    warned = true;
+    if (const char* dbg = std::getenv("SMASH_DEBUG"); dbg && dbg[0] && dbg[0] != '0') {
+        char buf[320];
+        int len;
+        if (early)
+            len = smash::safe_snprintf(buf, sizeof(buf),
+                "[smash] WARNING: a stream opened before smash's stdio probe has its %s in smash's heap; "
+                "stdio calls pin their stream buffer per call (slower)\n", early_why);
+        else
+            len = smash::safe_snprintf(buf, sizeof(buf),
+                "[smash] WARNING: stdio probe did not find libc's stream allocation sites (FILE %d, buffer %d, "
+                "fdopen %d); stdio calls pin their stream buffer per call (slower)\n",
+                int(g.found_file), int(g.found_buf), int(g.found_fdopen));
+        if (len > 0) (void)!::write(2, buf, static_cast<size_t>(len));
+    }
+#else
+    (void)final;
+#endif
+}
+
 // For tests: how many libc stdio allocation sites the startup probe found.
 extern "C" __attribute__((visibility("default"))) int smash_stdio_alloc_sites(void) {
     return smash::g_stdio_sites.n;
+}
+
+// For tests: 1 if the stdio wrappers pin stream buffers per call (the probe
+// did not find every site; see decideStdioFallback).
+extern "C" __attribute__((visibility("default"))) int smash_stdio_fallback(void) {
+#if defined(__linux__)
+    return smash::stdioFallback() ? 1 : 0;
+#else
+    return 0;
+#endif
 }
 
 #if defined(__linux__)
@@ -208,6 +307,11 @@ static void smash_probe_stdio_sites() {
     // code, so without this the first one moved later (test_futex_rust hung).
     (void)smash::threadStackBase();
     smash::probeStdioAllocSites();
+#ifdef SMASH_NO_THREAD_HOOKS_BUILD
+    smash::decideStdioFallback(true);  // no second chance at 201
+#else
+    smash::decideStdioFallback(false);
+#endif
 }
 #pragma GCC diagnostic pop
 #endif
@@ -2088,6 +2192,7 @@ static void smash_start_main_thread() {
     // Second chance for the stdio allocation-site probe (no-op if it already
     // found the sites at priority 102), before the compressor starts.
     smash::probeStdioAllocSites();
+    smash::decideStdioFallback(true);
     xxthread_init();
 #ifdef __APPLE__
     // Second call satisfies the macOS >= 1 guard in threadInit().
