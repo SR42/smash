@@ -3011,6 +3011,74 @@ SMASH_VISIBLE ssize_t pwritev2_226(int fd, const struct iovec* iov, int iovcnt, 
     return pwritev2(fd, iov, iovcnt, offset, flags);
 }
 
+// The large-file names. Where a 32-bit system has two functions, glibc on a
+// 64-bit one has one function under two names: pread and pread64, preadv and
+// preadv64, getrlimit and getrlimit64. A program built with
+// -D_FILE_OFFSET_BITS=64 binds the second (the headers redirect the first to
+// it), and so does one that calls it by name: Python, git, the
+// distributions' SQLite, libuv. A wrapper under the first name only does not
+// exist for them: a pread64 into a compressed buffer was EFAULT. The types
+// are the same on LP64, so each is the wrapper again. (And prlimit, the other
+// way round: the wrapper was prlimit64's alone.)
+SMASH_VISIBLE ssize_t pread64(int fd, void* buf, size_t count, off64_t offset) {
+    return pread(fd, buf, count, offset);
+}
+SMASH_VISIBLE ssize_t pwrite64(int fd, const void* buf, size_t count, off64_t offset) {
+    return pwrite(fd, buf, count, offset);
+}
+SMASH_VISIBLE ssize_t preadv64(int fd, const struct iovec* iov, int iovcnt, off64_t offset) {
+    return preadv(fd, iov, iovcnt, offset);
+}
+SMASH_VISIBLE ssize_t pwritev64(int fd, const struct iovec* iov, int iovcnt, off64_t offset) {
+    return pwritev(fd, iov, iovcnt, offset);
+}
+SMASH_VISIBLE ssize_t preadv64v2(int fd, const struct iovec* iov, int iovcnt, off64_t offset, int flags) {
+    return preadv2(fd, iov, iovcnt, offset, flags);
+}
+SMASH_VISIBLE ssize_t pwritev64v2(int fd, const struct iovec* iov, int iovcnt, off64_t offset, int flags) {
+    return pwritev2(fd, iov, iovcnt, offset, flags);
+}
+SMASH_VISIBLE ssize_t preadv64_210(int fd, const struct iovec* iov, int iovcnt, off64_t offset) {
+    return preadv(fd, iov, iovcnt, offset);
+}
+SMASH_VISIBLE ssize_t pwritev64_210(int fd, const struct iovec* iov, int iovcnt, off64_t offset) {
+    return pwritev(fd, iov, iovcnt, offset);
+}
+SMASH_VISIBLE ssize_t preadv64v2_226(int fd, const struct iovec* iov, int iovcnt, off64_t offset, int flags) {
+    return preadv2(fd, iov, iovcnt, offset, flags);
+}
+SMASH_VISIBLE ssize_t pwritev64v2_226(int fd, const struct iovec* iov, int iovcnt, off64_t offset, int flags) {
+    return pwritev2(fd, iov, iovcnt, offset, flags);
+}
+static_assert(sizeof(struct rlimit64) == sizeof(struct rlimit) && sizeof(struct statfs64) == sizeof(struct statfs) &&
+              sizeof(struct statvfs64) == sizeof(struct statvfs) && sizeof(off64_t) == sizeof(off_t),
+              "the large-file names are the plain wrappers only where the types are the same");
+SMASH_VISIBLE int getrlimit64(__rlimit_resource_t resource, struct rlimit64* rlim) __THROW {
+    return getrlimit(resource, reinterpret_cast<struct rlimit*>(rlim));
+}
+SMASH_VISIBLE int setrlimit64(__rlimit_resource_t resource, const struct rlimit64* rlim) __THROW {
+    return setrlimit(resource, reinterpret_cast<const struct rlimit*>(rlim));
+}
+SMASH_VISIBLE int prlimit(__pid_t pid, enum __rlimit_resource resource, const struct rlimit* new_limit,
+                          struct rlimit* old_limit) __THROW {
+    return prlimit64(pid, resource, reinterpret_cast<const struct rlimit64*>(new_limit),
+                     reinterpret_cast<struct rlimit64*>(old_limit));
+}
+SMASH_VISIBLE int prlimit_213(__pid_t pid, enum __rlimit_resource resource, const struct rlimit* new_limit,
+                              struct rlimit* old_limit) {
+    return prlimit64(pid, resource, reinterpret_cast<const struct rlimit64*>(new_limit),
+                     reinterpret_cast<struct rlimit64*>(old_limit));
+}
+SMASH_VISIBLE int statvfs64(const char* path, struct statvfs64* st) __THROW {
+    return statvfs(path, reinterpret_cast<struct statvfs*>(st));
+}
+SMASH_VISIBLE int fstatvfs64(int fd, struct statvfs64* st) __THROW {
+    return fstatvfs(fd, reinterpret_cast<struct statvfs*>(st));
+}
+SMASH_VISIBLE int fstatfs64(int fd, struct statfs64* st) __THROW {
+    return fstatfs(fd, reinterpret_cast<struct statfs*>(st));
+}
+
 // ── External-mapping interposers (mmap / munmap / madvise / mprotect / mremap)
 //
 // Application-direct mmap calls (bundled jemalloc / mimalloc arenas, CPython
@@ -3337,6 +3405,11 @@ __asm__(".symver getdents64_230,getdents64@GLIBC_2.30");
 __asm__(".symver preadv_210,preadv@GLIBC_2.10");
 __asm__(".symver pwritev_210,pwritev@GLIBC_2.10");
 __asm__(".symver preadv2_226,preadv2@GLIBC_2.26");
+__asm__(".symver preadv64_210,preadv64@GLIBC_2.10");
+__asm__(".symver pwritev64_210,pwritev64@GLIBC_2.10");
+__asm__(".symver preadv64v2_226,preadv64v2@GLIBC_2.26");
+__asm__(".symver pwritev64v2_226,pwritev64v2@GLIBC_2.26");
+__asm__(".symver prlimit_213,prlimit@GLIBC_2.13");
 __asm__(".symver pwritev2_226,pwritev2@GLIBC_2.26");
 __asm__(".symver ppoll_24,ppoll@GLIBC_2.4");
 __asm__(".symver readlinkat_24,readlinkat@GLIBC_2.4");

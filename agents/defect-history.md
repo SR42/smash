@@ -2413,3 +2413,30 @@ calls are wrapped and read their strings first. Details:
 exec calls with cold arguments".
 
 **Test.** `test_spawn_cold_{actions,attr,pid,busy,pidfd,system,popen,exec}[_large_only]`.
+
+## pread64 and the other large-file names went past the wrappers (fixed 2026-12-14)
+
+This branch's find; in the branch and upstream (until its #176, whose
+generated wrappers have `pread64` and `pwrite64`) for as long as the
+wrappers have existed.
+
+**Symptom.** `EFAULT` ("Bad address") from `pread64`, `pwrite64`,
+`preadv64`, `pwritev64`, `preadv64v2`, `pwritev64v2`, `getrlimit64`,
+`setrlimit64`, `statvfs64`, `fstatfs64` or `prlimit` when the buffer,
+structure or path is on a page that has been compressed. Python
+(`os.pread`, `os.preadv`, `os.pwrite`), git and the distributions' SQLite
+call these names; in SQLite it is a "disk I/O error".
+
+**Cause.** glibc on a 64-bit system gives one function two names, and a
+program built with `-D_FILE_OFFSET_BITS=64` binds the `64` one. libsmash
+defined `pread` and not `pread64`: the program called glibc.
+
+**Fix and test.** [syscall-compat.md](syscall-compat.md), "The large-file
+names of wrapped functions"; `test_lfs_names[_large_only]`.
+
+**Why nothing caught it.** Every test and benchmark of this tree is built
+without `_FILE_OFFSET_BITS`, and `bench_sqlite` builds its own SQLite
+from the amalgamation, without the `USE_PREAD64` the distributions set. `test_symbol_versions` compares the functions
+libsmash defines with the versions glibc gives them; a name libsmash does
+not define is not in its sweep.
+

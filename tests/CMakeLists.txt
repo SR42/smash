@@ -1247,6 +1247,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# The large-file names of wrapped functions (pread64, preadv64, getrlimit64,
+# ...; and prlimit beside prlimit64): one function under two names in
+# glibc, and libsmash defined one, so Python, git and SQLite called past the
+# wrapper. One call per name with its buffer or path on compressed pages.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(lfs_names_test lfs_names_test.cpp)
+  set_target_properties(lfs_names_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(lfs_names_test PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_lfs_names lfs_names_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
+  smash_add_preload_test(test_lfs_names_large_only lfs_names_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

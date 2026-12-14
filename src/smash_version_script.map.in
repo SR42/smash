@@ -178,6 +178,9 @@
     write;
     pread;
     pwrite;
+    # The large-file names of wrapped functions (one function, two names).
+    pread64; pwrite64; preadv64; pwritev64; preadv64v2; pwritev64v2;
+    getrlimit64; setrlimit64; prlimit; statvfs64; fstatvfs64; fstatfs64;
     readv;
     writev;
     recv;
@@ -598,6 +601,8 @@ GLIBC_2.10 {
     pwritev;
     preadv_210;
     pwritev_210;
+    preadv64_210;
+    pwritev64_210;
     accept4_210;
 } @SMASH_GLIBC_BASE_VERSION@;
 
@@ -607,6 +612,8 @@ GLIBC_2.26 {
     pwritev2;
     preadv2_226;
     pwritev2_226;
+    preadv64v2_226;
+    pwritev64v2_226;
     reallocarray_226;
 } GLIBC_2.10;
 # Wrappers glibc versions above the base (symbol_version_test sweeps them all).
@@ -617,6 +624,7 @@ GLIBC_2.11 {
 GLIBC_2.13 {
   global:
     prlimit64_213;
+    prlimit_213;
 } @SMASH_GLIBC_BASE_VERSION@;
 GLIBC_2.25 {
   global:

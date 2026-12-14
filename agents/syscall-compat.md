@@ -1200,6 +1200,110 @@ its exec goes through the exec wrappers.)
 
 `test_spawn_cold_*`.
 
+## The large-file names of wrapped functions (fixed 2026-12-14)
+
+This branch's find, made while holding upstream #176's list of guarded
+functions against what libsmash defines.
+
+Where a 32-bit system has two functions, glibc on a 64-bit one has one
+function under two names: `pread` and `pread64`, `preadv` and `preadv64`,
+`getrlimit` and `getrlimit64`. A program built with
+`-D_FILE_OFFSET_BITS=64` binds the second (the headers redirect the first
+to it), and so does one that names it outright. libsmash defined the first
+only, so for such a program the wrapper did not exist. Who binds the second
+name, of 2661 programs and libraries of an Ubuntu 24.04 that import
+anything:
+
+| name | importers | for instance |
+| --- | --- | --- |
+| `pread64` | 41 | python3, git, libsqlite3, libext2fs |
+| `getrlimit64` | 40 | python3, git |
+| `pwrite64` | 29 | python3, libsqlite3 |
+| `setrlimit64` | 22 | python3 |
+| `fstatfs64` | 19 | libuv |
+| `statvfs64` | 15 | python3, git, libQt6Core |
+| `fstatvfs64` | 7 | libpython3.12 |
+| `pwritev64`, `preadv64` | 4, 3 | libuv |
+| `pwritev64v2`, `preadv64v2` | 3, 2 | libpython3.12 |
+| `prlimit` | 1 | prlimit(1) |
+
+(`prlimit` is the other way round: the wrapper was `prlimit64`'s.)
+
+**Symptom.** `EFAULT` from a positioned read or write whose buffer had been
+compressed, in both modes: Python's `os.preadv` into a `bytearray` of 8 MiB
+that had gone cold raised `OSError: [Errno 14] Bad address`
+(`PYTHONMALLOC=malloc`, `SMASH_LARGE_ONLY=1` too), and SQLite as the
+distributions build it reads its pages with `pread64`. All 12 calls of the
+test failed on the library as it was.
+
+**The fix.** Each name is the wrapper again (`linux_syscall_wrappers.cpp`,
+"The large-file names"): the types are the same on LP64, which a
+`static_assert` holds. `preadv64`/`pwritev64` are also exported at
+`GLIBC_2.10`, `preadv64v2`/`pwritev64v2` at `2.26` and `prlimit` at `2.13`,
+where glibc has them.
+
+**How the names were found**, and how to look again: every dynamic symbol
+of libc that is at the address of a function libsmash defines and that
+libsmash does not define (51 on glibc 2.39), then which of those any
+installed program imports. The ones nobody imports are glibc's internal
+spellings (`__read`, `__open`, `__poll`, `_IO_fread`, `__libc_pread`): of
+those only `__poll`, `__mmap`, `__munmap` and `__madvise` are imported at
+all, once each, by `libnsl` and glibc's own `libc_malloc_debug`. Not
+exported.
+
+`fstatvfs64` is exported with the rest and is not in the test: glibc fills
+the caller's structure itself, in user mode, from an `fstatfs` into a
+buffer of its own.
+
+Test: `test_lfs_names[_large_only]`.
+
+## Upstream's syscall guard, and what is not covered here (2026-12-14)
+
+Upstream #176 replaced its hand-written handling with a guard that pins,
+for the length of a call, every page a description of the call says the
+kernel touches (`src/sysguard/`, 31 000 lines, 25 000 of them tables
+generated from syzkaller's descriptions), for `syscall()`, `ioctl`, the 84
+hand-written wrappers and 103 more libc functions. **Not taken**: the
+wrappers here are of another kind (retry where the kernel did nothing, a
+stack copy where it writes after acting, a peek before a consuming
+receive, holds for `posix_spawn`), each measured, and a second mechanism
+over the same calls is a second set of defects. What the guard covers and
+this branch does not, measured with upstream's test and by the list of
+names:
+
+- **A raw `syscall()` with its strings or buffers on a compressed page**
+  (upstream's `sysguard_test`: `raw_execve`, `raw_recvmsg_control`,
+  `raw_nested` fail here; the other five cases pass). `syscall()` is
+  libsmash's and looks at futex calls and the descriptor calls only.
+- **72 of the 103 libc functions** have no wrapper here; 11 of them are the
+  names of the section above, fixed. The rest, by what they hand the
+  kernel:
+  - a path or a name: `acct`, `chroot`, `futimesat`, `inotify_add_watch`,
+    `mknod`, `mknodat`, `mount`, `umount2`, `pivot_root`, `swapon`,
+    `swapoff`, `utime`, `utimes`, `memfd_create`, `mq_open`, `mq_unlink`,
+    `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr`,
+    `fremovexattr`, `name_to_handle_at`, `sethostname`, `setdomainname`.
+    The kernel copies these before it acts, so `retryPath` would do
+    (`SMASH_PATH_CALL`), and a heap string gone cold is as likely here as
+    for `open`;
+  - a structure in or out, nearly always on the caller's stack: `fcntl`
+    (the lock calls), `getitimer`, `setitimer`, `timerfd_gettime`,
+    `timerfd_settime`, `times`, `ustat`, `adjtimex`, `clock_adjtime`,
+    `clock_settime`, `settimeofday`, `sched_getparam`, `sched_setparam`,
+    `sched_setscheduler`, `sched_rr_get_interval`, `getresuid`,
+    `getresgid`, `setgroups`, `capget`, `capset`, `signalfd`,
+    `open_by_handle_at`, `msgctl`, `semctl`, `shmctl`, `semop`,
+    `semtimedop`, `mq_notify`, `arch_prctl`, `modify_ldt`, `quotactl`,
+    `fanotify_mark`, `ptrace`, `init_module`, `delete_module`;
+  - data, where a fault after the kernel has acted loses something:
+    `msgrcv` and `mq_timedreceive` (the message is taken off the queue
+    first), `splice`, `copy_file_range` (the offsets are written after the
+    bytes have moved), `epoll_pwait2`; and `msgsnd`, `mq_timedsend`,
+    `vmsplice`, which fail clean.
+
+  None of these has been probed on a compressed page here; the first group
+  is the one a program is likely to meet.
+
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
 Everything above assumes the access to a compressed page comes either from an
