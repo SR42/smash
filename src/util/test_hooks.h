@@ -40,6 +40,15 @@ struct SmashTestHooks {
     std::atomic<int> watch_restored{0};
     // Set while the fork prepare waits for in-flight restores (fork gate).
     std::atomic<int> gate_draining{0};
+    // tests/guard_settle_retry_test.cpp: the syscall guard's window. Right
+    // after the guard's SECOND `settled` check of page `guard_window_page`
+    // (the one after its read-touch; smash_heap.h), with the check's answer
+    // already taken, `guard_window_cb(page)` runs once (the test frees and
+    // decommits the page there), then the guard goes on with that answer.
+    std::atomic<uintptr_t> guard_window_page{0};
+    std::atomic<void (*)(uintptr_t)> guard_window_cb{nullptr};
+    std::atomic<int> guard_window_checks{0};
+    std::atomic<int> guard_window_fired{0};
 };
 
 #ifdef SMASH_TEST_HOOKS

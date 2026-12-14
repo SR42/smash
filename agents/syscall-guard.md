@@ -30,7 +30,7 @@ A description says which arguments are pointers and what they point to: a buffer
 
 A smash pointee with no length is pinned to the end of its heap object (`SmashHeap::objectBounds`). A wrong or missing length only widens the pin.
 
-A pinned page whose settle failed (VMA cap) is touched in user mode so the fault handler restores it: first a read, then, only if it is still not settled (a PROT_READ page), a write. A write-first touch gave a private frame to a page freed and decommitted between the check and the touch (`model/SmashGuardTouch.tla`); a read of a decommitted page maps the zero page.
+A pinned page whose settle failed (VMA cap) is first read-touched in user mode, so the fault handler restores it if it is inaccessible; a read of a decommitted page maps only the zero page. A page still unsettled after that is a PROT_READ page (ACTIVE_MONITORING, COMPRESSED_SHADOW). It is not written: `Hooks::resettle` decides and settles under the page lock, leaving an EMPTY (freed) page alone, and is retried while the settle keeps failing. Each user-mode write that used to be there could give a page freed and decommitted between the check and the write a private frame (`model/SmashGuardTouch.tla`, `_checkwrite_buggy`, `_readfirst_monitor_residual_buggy`; `tests/guard_settle_retry_test.cpp`). `SMASH_SYSGUARD_RESETTLE=0` restores the write (negative control).
 
 Commands no description knows fall back to the ioctl command's encoded argument size (`_IOC_SIZE` / `IOCPARM_LEN`) plus the heap pointers in it, and to every argument pointing into smash memory, pinned to the end of its object.
 

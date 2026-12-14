@@ -1693,6 +1693,9 @@ public:
                 std::memory_order_release);
             // Syscall guard (src/sysguard): a pointee with no length is
             // pinned to the end of its heap object.
+            static_assert(CompressorThread::kResettleDone == sysguard::kResettleDone &&
+                          CompressorThread::kResettleFree == sysguard::kResettleFree &&
+                          CompressorThread::kResettleRetry == sysguard::kResettleRetry);
             sysguard::install(sysguard::Hooks{
                 +[](uintptr_t a) -> bool { return s_external_self_->vm_region_.contains(a); },
                 +[](uintptr_t addr, size_t* idx) -> bool {
@@ -1717,11 +1720,29 @@ public:
                     auto& vm = s_external_self_->vm_region_;
                     if (!vm.contains(a)) return false;
                     const PageState st = s_external_self_->page_states_.get(vm.pageIndex(a));
-                    return st == PageState::ACTIVE || st == PageState::EMPTY;
+                    const bool settled = st == PageState::ACTIVE || st == PageState::EMPTY;
+#ifdef SMASH_TEST_HOOKS
+                    {   // the window after the guard's second check (test_hooks.h)
+                        auto& h = testHooks();
+                        const uintptr_t w = h.guard_window_page.load(std::memory_order_acquire);
+                        if (w && (a & ~(uintptr_t{kPageSize} - 1)) == w &&
+                            h.guard_window_checks.fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
+                            uintptr_t e = w;
+                            if (h.guard_window_page.compare_exchange_strong(e, 0)) {
+                                h.guard_window_fired.fetch_add(1, std::memory_order_acq_rel);
+                                if (auto cb = h.guard_window_cb.load(std::memory_order_acquire)) cb(w);
+                            }
+                        }
+                    }
+#endif
+                    return settled;
                 },
                 +[]() -> bool { return vm::FaultHandler::ensureOwnedSegv(); },
                 +[]() -> uintptr_t { return threadStackBase(); },
-                +[]() -> bool { return isCompressorThread(); }});
+                +[]() -> bool { return isCompressorThread(); },
+                // A pinned page still unsettled after the guard's read-touch:
+                // decide and settle again under the page lock (no write).
+                +[](uintptr_t a) -> int { return s_external_self_->compressor_.resettlePinnedPage(a); }});
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -2469,6 +2490,11 @@ public:
 #endif
     }
 #ifdef SMASH_TEST_HOOKS
+#ifdef SMASH_TEST_HOOKS
+    bool testArmReadOnly(const void* p) {
+        return compression_inited_ && compressor_.testArmReadOnly(reinterpret_cast<uintptr_t>(p));
+    }
+#endif
     int testPageState(const void* p) const {
         return compression_inited_ ? compressor_.testPageState(reinterpret_cast<uintptr_t>(p)) : -1;
     }

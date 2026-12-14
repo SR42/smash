@@ -1547,6 +1547,37 @@ if(NOT APPLE)
     set_tests_properties(${_get_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endforeach()
 
+  # The guard's touch of a pinned PROT_READ page whose settle failed: a page
+  # freed and decommitted between the guard's check and its write got a
+  # private frame (model/SmashGuardTouch.tla). Deterministic through
+  # libsmash_testhooks; full, large-only and classic reclaim. _write_touch
+  # (SMASH_SYSGUARD_RESETTLE=0, the old write) must find the frame.
+  add_executable(guard_settle_retry_test guard_settle_retry_test.cpp)
+  set_target_properties(guard_settle_retry_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(guard_settle_retry_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_gsr_case window own_buffer)
+    foreach(_gsr_cfg full large_only classic)
+      set(_gsr_env "SMASH_LARGE_ONLY=0")
+      if(_gsr_cfg STREQUAL "large_only")
+        set(_gsr_env "SMASH_LARGE_ONLY=1")
+      elseif(_gsr_cfg STREQUAL "classic")
+        set(_gsr_env "SMASH_UFFD=0")
+      endif()
+      set(_gsr_name test_guard_settle_retry_${_gsr_case})
+      if(NOT _gsr_cfg STREQUAL "full")
+        set(_gsr_name ${_gsr_name}_${_gsr_cfg})
+      endif()
+      add_test(NAME ${_gsr_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" ${_gsr_env}
+          "SMASH_COLD_TIMEOUT_SEC=600" $<TARGET_FILE:guard_settle_retry_test> ${_gsr_case})
+      set_tests_properties(${_gsr_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+  add_test(NAME test_guard_settle_retry_window_write_touch
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_SYSGUARD_RESETTLE=0"
+      "SMASH_COLD_TIMEOUT_SEC=600" $<TARGET_FILE:guard_settle_retry_test> window_write_touch)
+  set_tests_properties(test_guard_settle_retry_window_write_touch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
   # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
   # recursion guard was process-wide: ENOSYS for the other thread).
   add_executable(lazy_resolve_race_test lazy_resolve_race_test.cpp)

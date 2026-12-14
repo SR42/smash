@@ -2406,6 +2406,18 @@ int smash_test_page_state(const void* p) {
     auto* heap = SmashRedirect::getHeap();
     return heap ? heap->testPageState(p) : -1;
 }
+// tests/guard_settle_retry_test.cpp: arm the page holding p PROT_READ /
+// ACTIVE_MONITORING (1: armed), and make the next n makeResidentPageWritable
+// mprotects "fail" (the VMA cap; SMASH_TEST_FAIL_RESIDENT_MPROTECT, at run time).
+extern "C" __attribute__((visibility("default")))
+int smash_test_arm_readonly(const void* p) {
+    auto* heap = SmashRedirect::getHeap();
+    return heap && heap->testArmReadOnly(p) ? 1 : 0;
+}
+extern "C" __attribute__((visibility("default")))
+void smash_test_fail_resident(long long n) {
+    smash::CompressorThread::s_test_fail_resident_.store(n, std::memory_order_relaxed);
+}
 #endif
 extern "C" __attribute__((visibility("default")))
 int smash_disable(void) {

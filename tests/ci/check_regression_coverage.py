@@ -53,6 +53,8 @@ REQUIRED = [
      r"test_sysguard_.*", "macos", 7),
     ("Syscall guard: device-specific variants (write$sndseq) applied to every fd pinned and restored "
      "ranges named by ordinary write() data (clangd)", r"test_sysguard_fdcond_.*", "linux", 6),
+    ("Syscall guard: write-touch of a pinned PROT_READ page whose settle failed gave a page freed and "
+     "decommitted in the window a hidden frame", r"test_guard_settle_retry_.*", "linux", 7),
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
      r"test_symbol_versions", "linux", 1),
     ("Lazily resolved wrappers: ENOSYS on concurrent first calls", r"test_lazy_resolve_race", "linux", 1),

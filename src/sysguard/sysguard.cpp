@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
@@ -206,6 +207,7 @@ std::atomic<SettledFn> g_settled{nullptr};
 std::atomic<OwnFaultsFn> g_own_faults{nullptr};
 std::atomic<StackTopFn> g_stack_top{nullptr};
 std::atomic<SmashThreadFn> g_smash_thread{nullptr};
+std::atomic<ResettleFn> g_resettle{nullptr};
 
 struct Counters {
     std::atomic<uint64_t> calls{0}, fallback{0}, pinned_pages{0}, overflow{0}, bad_ptr{0}, unbounded{0};
@@ -439,6 +441,7 @@ void install(const Hooks& h) {
     g_own_faults.store(h.own_faults, std::memory_order_release);
     g_stack_top.store(h.stack_top, std::memory_order_release);
     g_smash_thread.store(h.smash_thread, std::memory_order_release);
+    g_resettle.store(h.resettle, std::memory_order_release);
     g_pin.store(h.pin, std::memory_order_release);
     g_unpin.store(h.unpin, std::memory_order_release);
     g_contains.store(h.contains, std::memory_order_release);  // last: arms the guard
@@ -528,11 +531,38 @@ void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
     // decommitted one. Only a page still unsettled after it (PROT_READ: an
     // ACTIVE_MONITORING or COMPRESSED_SHADOW page whose settle failed) gets
     // the write.
+    //
+    // Not a user-mode write, though (model/SmashGuardTouch.tla, resettle):
+    // the page can still be freed and decommitted between the second check
+    // and the write, and the write then gives the zero page a private frame
+    // (_readfirst_monitor_residual_buggy). Hooks::resettle decides and
+    // settles under the page lock instead, the lock the free path takes for a
+    // non-ACTIVE page, and writes nothing: a page freed meanwhile is left
+    // alone. A settle that keeps failing is retried, as the fault handler
+    // retried the write (VMA cap: it re-faulted and yielded until mprotect
+    // succeeded).
     SettledFn settled = g_settled.load(std::memory_order_acquire);
     if (!settled || !settled(a_byte)) {
         uint64_t v = 0;
         (void)smash_sg_probe1(reinterpret_cast<const void*>(a_byte), &v);
-        if (!settled || !settled(a_byte)) touchForWrite(a_byte);
+        if (!settled || !settled(a_byte)) {
+            static const bool resettle_on = [] {  // SMASH_SYSGUARD_RESETTLE=0: the old write (negative control)
+                const char* e = std::getenv("SMASH_SYSGUARD_RESETTLE");
+                return !(e && e[0] == '0');
+            }();
+            ResettleFn rs = resettle_on ? g_resettle.load(std::memory_order_acquire) : nullptr;
+            if (rs) {
+                while (rs(a_byte) == kResettleRetry) {
+#if defined(__linux__)
+                    syscall(SYS_sched_yield);
+#else
+                    sched_yield();
+#endif
+                }
+            } else {
+                touchForWrite(a_byte);
+            }
+        }
     }
     if (nruns_ && runs_[nruns_ - 1].first + runs_[nruns_ - 1].n == idx &&
         runs_[nruns_ - 1].page + runs_[nruns_ - 1].n * kPageSize == page) {

@@ -65,6 +65,13 @@ using StackTopFn = uintptr_t (*)();
 //             calls reach the wrappers through libraries (fopen -> sysconf ->
 //             getrlimit), past fromSmash's return-address check, and must not pin.
 using SmashThreadFn = bool (*)();
+//   resettle  a pinned page the guard's read-touch left unsettled (PROT_READ,
+//             its settle failed): under the page lock, leave it if it is free
+//             (EMPTY), else settle it again (CompressorThread::
+//             resettlePinnedPage). kResettleDone: settled; kResettleFree: free,
+//             the kernel has no business there; kResettleRetry: still failing.
+inline constexpr int kResettleDone = 0, kResettleFree = 1, kResettleRetry = 2;
+using ResettleFn = int (*)(uintptr_t addr);
 struct Hooks {
     IsSmashFn contains;
     PinFn pin;
@@ -74,6 +81,7 @@ struct Hooks {
     OwnFaultsFn own_faults;
     StackTopFn stack_top;
     SmashThreadFn smash_thread;
+    ResettleFn resettle = nullptr;
 };
 void install(const Hooks& h);
 

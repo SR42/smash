@@ -11426,6 +11426,54 @@ public:
                                                          std::memory_order_relaxed)) {}
     }
 
+    // The syscall guard's retry for a page it pinned whose settle failed (VMA
+    // cap) and that a read did not settle either: a PROT_READ page
+    // (ACTIVE_MONITORING, COMPRESSED_SHADOW). Before, the guard wrote one
+    // byte of it so the fault handler would make it writable; when the page
+    // was freed and decommitted between the guard's check and that write,
+    // the write gave the zero page a private frame the allocator believes
+    // released (model/SmashGuardTouch.tla, _readfirst_monitor_residual_buggy).
+    // Here the decision and the settle are one step under the page lock, the
+    // lock the free path's release hook takes for every non-ACTIVE page: a
+    // page freed meanwhile is EMPTY and left alone, any other is settled
+    // again; nothing is ever written. App thread, the caller holds the pin,
+    // no smash lock held.
+    enum : int { kResettleDone = 0, kResettleFree = 1, kResettleRetry = 2 };
+    int resettlePinnedPage(uintptr_t addr) {
+        if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return kResettleDone;
+        const size_t i = vm_->pageIndex(addr);
+        if (i >= vm_->totalPages()) return kResettleDone;
+        ForkGateScope gate(this);  // settlePinnedLocked restores: not across a fork()
+        locks_->lock(i);
+        int r = kResettleDone;
+        if (states_->get(i) == PageState::EMPTY) {
+            r = kResettleFree;
+        } else {
+            settlePinnedLocked(i);
+            if (states_->get(i) != PageState::ACTIVE) r = kResettleRetry;
+        }
+        locks_->unlock(i);
+        return r;
+    }
+#ifdef SMASH_TEST_HOOKS
+    // tests/guard_settle_retry_test.cpp: arm the page holding `a` PROT_READ /
+    // ACTIVE_MONITORING the way Phase 3 does (under the page lock, only an
+    // unpinned ACTIVE page). True if armed.
+    bool testArmReadOnly(uintptr_t a) {
+        if (!vm_ || !states_ || !locks_ || !vm_->contains(a)) return false;
+        const size_t i = vm_->pageIndex(a);
+        locks_->lock(i);
+        bool ok = false;
+        if (!waitPinned(i) && states_->get(i) == PageState::ACTIVE &&
+            vm::protectPages(vm_->pageAddress(i), kPageSize, true, false)) {
+            states_->set(i, PageState::ACTIVE_MONITORING);
+            ok = true;
+        }
+        locks_->unlock(i);
+        return ok;
+    }
+#endif
+
     // ── Futex-waiter scan (#147) ─────────────────────────────────────────
     //
     // The pthread / sem / syscall() interposers pin a futex word's page for
