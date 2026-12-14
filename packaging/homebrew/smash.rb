@@ -23,10 +23,10 @@ class Smash < Formula
   # On each release, bump url to the new tag and sha256 to the value the
   # publish job writes to its step summary ("Source tarball sha256"), or use
   # `brew bump-formula-pr --url=<tarball>`. Never hand-enter a guessed hash.
-  # v0.1.3-alpha: sha256 from the publish job summary, matched by an
+  # v0.1.4-alpha: sha256 from the publish job summary, matched by an
   # independent download.
-  url "https://github.com/emeryberger/smash/archive/refs/tags/v0.1.3-alpha.tar.gz"
-  sha256 "87d11856197fb00a479567d2c22c11abcbc6738c16f045886648fe654bff08f3"
+  url "https://github.com/emeryberger/smash/archive/refs/tags/v0.1.4-alpha.tar.gz"
+  sha256 "28bd2dc322e893b3d4747994f046a93546875cd84a48a8b66282e35e590db763"
   license "Apache-2.0"
   head "https://github.com/emeryberger/smash.git", branch: "master"
 
