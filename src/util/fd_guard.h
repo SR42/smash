@@ -206,8 +206,14 @@ inline bool moveAway(int fd) {
         if (moved < 0) {
             static constexpr int kBases[] = {512, 64, 3};
             for (const int base : kBases) {
-                // (Not onto the number it has: a move to "fd or above".)
-                moved = ::syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, base > fd ? base : fd + 1);
+                // The lowest free number from `base` up, which is never
+                // the number it has (that one is open). The base itself,
+                // not "above fd": with the table full above fd (a limit of
+                // 1024 and a program that has taken the numbers up to it)
+                // the lower bases are where there is room, and asked for
+                // "fd + 1 or above" all three failed and the descriptor was
+                // given up.
+                moved = ::syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, base);
                 if (moved >= 0) break;
             }
         }

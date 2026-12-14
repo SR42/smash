@@ -55,6 +55,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -160,6 +161,20 @@ size_t wrongBytes(const unsigned char* d) {
 // failures.
 int dupOver(bool three) {
     int failures = 0, done = 0;
+    // Under a limit of 1024 descriptors, whatever the host's is: the walk
+    // below then takes every number up to the limit, a descriptor of smash's
+    // that made room by moving up ends against it, and has to find its room
+    // below. (With the limit a million, as on the host this was written on,
+    // it moved past 1023 and out of the walk: the test passed with a
+    // moveAway that could not move down, and failed on a host whose limit
+    // is the usual 1024.)
+    {
+        struct rlimit rl {};
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 1024) {
+            rl.rlim_cur = 1024;
+            setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
     const int src = static_cast<int>(syscall(SYS_memfd_create, "fd_guard_src", 0u));
     if (src < 0) return 1;
     struct stat want {};

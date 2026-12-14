@@ -1066,7 +1066,7 @@ and five functions of libc's are libsmash's:
 |---|---|
 | `close(fd)` | fails with `EBADF`, as for a number that is not open |
 | `close_range(a, b, flags)`, `closefrom(a)` | close around them (`CLOSE_RANGE_CLOEXEC` passes: they all are close-on-exec) |
-| `dup2(old, n)`, `dup3(old, n, flags)` | the program gets the number; smash's descriptor moves to another, 512 or above, first (`moveAway`), and its variable follows |
+| `dup2(old, n)`, `dup3(old, n, flags)` | the program gets the number; smash's descriptor moves to another first (`moveAway`: the lowest free one from 512 up, else from 64, else from 3), and its variable follows |
 | `syscall(SYS_close ...)`, `SYS_close_range`, `SYS_dup2`, `SYS_dup3` | the same (`syscall()` is libsmash's) |
 
 smash's own close of one of them clears the variable first and closes with
