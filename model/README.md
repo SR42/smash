@@ -718,3 +718,24 @@ Every row: `bash model/run_all.sh` (TLC 4 workers, cloudnew). Violated runs stop
 `SmashUffdPublish.lean` (sequential consistency, which the fences and `commit_lock_` provide for these accesses): any index type of pages, each a commit, a drop or an external page, and any interleaving. `reachable_safe`: with the fix, every reachable state in which all actors are done has every registered page mapped. `master_violates`: the master madvise wrapper reaches a final state with a registered page MISSING. Axioms: propext only.
 
 Regression test: `tests/uffd_publish_race_test.cpp` (`test_uffd_publish_race_madvise{,_large_only}`): 16 of 16 pages EFAULT on master, all pass with the fix.
+
+## The syscall guard's touch of freed pages (SmashGuardEmpty)
+
+Before a syscall the guard (src/sysguard) pins every smash page of the ranges it derives from the call's description and write-touches each page its `settled` hook does not call settled (an atomic OR of 0), so a reclaimed page is restored in user mode before the kernel gets to it. The ranges over-approximate: `write()` has 30 merged variant descriptions and the guard applies them all, so the 28-byte ALSA sequencer event in one of them reads a length (bytes 16..19) and a pointer (20..27) out of ordinary write() data. `settled` was "state = ACTIVE", so freed (EMPTY) pages in such a range were touched, and each touch turned the zero page into a private frame that the allocator believes it released (it decommitted the page) and that the compressor never visits (it skips EMPTY pages). On clangd this was the run-to-run `data_empty` (0.6-2.6 GB). Fix: `settled` = ACTIVE or EMPTY (src/smash_heap.h).
+
+Actors: the guard (pin with settle, check, touch, then the kernel accesses the caller's own page b, then unpin; both page orders), another thread that allocates, writes and frees page f (which the guard's range covers by over-reach), the allocator's decommit of a freed page, and the compressor (any unpinned ACTIVE page). f starts decommitted, freed while compressed (still inaccessible), freed with its frame, or in use; b starts accessible or compressed. Invariants: `KernelSafe` (the kernel never meets an inaccessible page of the caller's buffer), `NoHiddenFrame` (no frame on a page the allocator believes released), `HiddenOnlyAfterSettleFail`.
+
+| cfg | settled | settle may fail | TLC (deadlock checking on, local, 4 workers) |
+|---|---|---|---|
+| `_master_buggy` | ACTIVE | no | NoHiddenFrame violated (6-state trace: pins, check, touch of decommitted f) |
+| `_fixed` | ACTIVE or EMPTY | no | no error (198 distinct states, depth 14) |
+| `_settlefail_fixed` | ACTIVE or EMPTY | yes | no error (810 distinct states, depth 16) for KernelSafe and HiddenOnlyAfterSettleFail |
+| `_notouch_buggy` | always | yes | KernelSafe violated (10-state trace): a page whose settle failed stays compressed |
+
+What the fix leaves: with settle failures (VMA cap), a page that is COMPRESSED when checked, then freed and decommitted before the touch, still gets a frame (`NoHiddenFrame` fails for `_settlefail_fixed`; 8-state trace: check, free, decommit, touch). One page per occurrence, and it needs a failed settle; closing it would mean touching under the page lock with a re-check of the state, inside src/sysguard.
+
+`SmashGuardEmpty.lean`: any index type of pages, any guard page list, any interleaving of other threads, allocator and compressor steps. `reachable_safe`: with the fix and settles that do not fail, every reachable state has no hidden frame and the kernel never met an inaccessible caller page. `master_hidden_frame`: the master hook reaches a hidden frame (one free decommitted page: pin, check, touch). Axioms: propext only.
+
+Not modeled: a caller page that is ACTIVE but inaccessible (a recycled uffd page never touched since); the touch decision for it is ACTIVE = settled both before and after this fix.
+
+Regression test: `tests/guard_empty_touch_test.cpp` (`test_guard_empty_touch{,_large_only,_classic}`): master makes 16384 of 16384 freed pages resident (+64 MiB RSS) in all three; the fix none.

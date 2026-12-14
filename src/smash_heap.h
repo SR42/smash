@@ -1702,10 +1702,22 @@ public:
                 +[](uintptr_t a, uintptr_t* lo, uintptr_t* hi) -> bool {
                     return s_external_self_->objectBounds(a, lo, hi);
                 },
+                // "Settled": the guard need not write-touch the page. ACTIVE:
+                // plain resident memory, pinned. EMPTY: a freed page holds no
+                // object, so no correct syscall makes the kernel access it;
+                // it is in a guarded range only when the guard over-reaches
+                // (a pointer-shaped word in write() data read through
+                // another variant's description, a length past an object).
+                // Touching it there turned the zero page into a private
+                // frame nothing released: the allocator believes the page
+                // decommitted and the compressor skips EMPTY pages. clangd:
+                // 0.6-2.6 GB of such frames, run to run (model/
+                // SmashGuardEmpty.tla, tests/guard_empty_touch_test.cpp).
                 +[](uintptr_t a) -> bool {
                     auto& vm = s_external_self_->vm_region_;
-                    return vm.contains(a) &&
-                           s_external_self_->page_states_.get(vm.pageIndex(a)) == PageState::ACTIVE;
+                    if (!vm.contains(a)) return false;
+                    const PageState st = s_external_self_->page_states_.get(vm.pageIndex(a));
+                    return st == PageState::ACTIVE || st == PageState::EMPTY;
                 },
                 +[]() -> bool { return vm::FaultHandler::ensureOwnedSegv(); },
                 +[]() -> uintptr_t { return threadStackBase(); },

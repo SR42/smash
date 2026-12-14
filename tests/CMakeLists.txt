@@ -1523,6 +1523,30 @@ if(NOT APPLE)
     set_tests_properties(${_upr_name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endforeach()
 
+  # The syscall guard must not write-touch freed (EMPTY) pages: a write() of
+  # data holding a pointer-shaped word made a freed 64 MiB block resident
+  # again (clangd: 0.6-2.6 GB of data_empty). Full and large-only mode, uffd
+  # and classic reclaim.
+  add_executable(guard_empty_touch_test guard_empty_touch_test.cpp)
+  set_target_properties(guard_empty_touch_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(guard_empty_touch_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_get_cfg full large_only classic)
+    set(_get_env "SMASH_LARGE_ONLY=0")
+    if(_get_cfg STREQUAL "large_only")
+      set(_get_env "SMASH_LARGE_ONLY=1")
+    elseif(_get_cfg STREQUAL "classic")
+      set(_get_env "SMASH_UFFD=0")
+    endif()
+    set(_get_name test_guard_empty_touch)
+    if(NOT _get_cfg STREQUAL "full")
+      set(_get_name ${_get_name}_${_get_cfg})
+    endif()
+    add_test(NAME ${_get_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" ${_get_env}
+        $<TARGET_FILE:guard_empty_touch_test>)
+    set_tests_properties(${_get_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endforeach()
+
   # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
   # recursion guard was process-wide: ENOSYS for the other thread).
   add_executable(lazy_resolve_race_test lazy_resolve_race_test.cpp)
