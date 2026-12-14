@@ -992,6 +992,98 @@ connects inside `fork()`, where a daemon that does not answer costs the
 fork up to 2 s (it cost a tick that before); that path has not run here
 (the daemon needs root).
 
+## The program closes a descriptor of smash's, or takes its number (fixed 2026-12-14)
+
+This branch's; upstream has the defect. Found while porting #176, which opens
+more descriptors before `main`.
+
+smash keeps descriptors open for the life of the process: `/proc/self/mem`
+(every restore is written through it; four since the port of #176), the
+pagemap, `clear_refs`, as root the idle bitmap, a log. Each is a number in
+the program's descriptor table, and programs do two ordinary things to
+numbers they did not open:
+
+- **close them all.** A daemon closes everything above 2 when it starts:
+  `closefrom(3)`, `close_range(3, ~0U, 0)`, or `close()` in a loop.
+- **put their own descriptor there.** A fork child prepares the descriptors
+  of the program it is about to start with `dup2(fd, 3)`, `dup2(fd, 4)`.
+
+The number then names a file of the program's, and smash went on using it.
+What a restore's write does there depends on the file: a pipe or a socket
+refuses a positioned write, ext4 refuses the offset (an address is past its
+16 TiB), and in both cases the restore fell back to `mremap` and nothing was
+lost. A file on a tmpfs, XFS or btrfs takes the write. Measured, a program
+that closes every descriptor at the start of `main`, opens a file on a
+tmpfs and lets 8 MiB go cold: **8 251 089 of 8 388 608 bytes read back as
+zeros, and the file is 128 TiB long with the 8 MiB in it**. The same for
+`"4"` written to `clear_refs` and for a log line, into whatever took the
+number.
+
+**The fix** (`src/util/fd_guard.h`, the wrappers in
+`linux_syscall_wrappers.cpp`). The process's compressor registers the
+variables that hold its descriptors (`guardDescriptors`, `fdguard::track`),
+and five functions of libc's are libsmash's:
+
+| Call | on one of smash's descriptors |
+|---|---|
+| `close(fd)` | fails with `EBADF`, as for a number that is not open |
+| `close_range(a, b, flags)`, `closefrom(a)` | close around them (`CLOSE_RANGE_CLOEXEC` passes: they all are close-on-exec) |
+| `dup2(old, n)`, `dup3(old, n, flags)` | the program gets the number; smash's descriptor moves to another, 512 or above, first (`moveAway`), and its variable follows |
+| `syscall(SYS_close ...)`, `SYS_close_range`, `SYS_dup2`, `SYS_dup3` | the same (`syscall()` is libsmash's) |
+
+smash's own close of one of them clears the variable first and closes with
+a raw system call (`fdguard::closeOwn`): **never `close(x_fd_); x_fd_ = -1;`,
+which is now refused and leaks the descriptor.** A descriptor kept in a new
+member is added to `guardDescriptors()`.
+
+**A vfork child is let through, and `/proc/self/mem` is kept at 512 and
+above** (`openSelfMem`: 64 and above where the limit on descriptors is
+under 512, else the number the kernel gave). A `vfork` child has the
+parent's memory and a descriptor table of its own. A move there would
+store, in the variable the parent's restores read, a number that is open
+in the child's table only; so in a process that is not the one that
+registered (`fdguard::g_owner`, set at start and in the fork child's
+handler; one `getpid` on a `dup2` onto one of smash's numbers, none
+otherwise) the `dup2` is made and nothing moves. What then keeps a restore
+in that child off the program's file is the number: such a child names 3,
+4, 5 for the program it is about to start, not 512. The same for the
+`dup2` of a `posix_spawn` file action, which runs inside libc and is not
+seen at all.
+
+**Cost.** `close(-1)` 326.2 → 326.1 ns, `dup` + `close` 760.6 → 770.8 ns,
+`dup2` 367.5 → 375.8 ns (medians of 7 interleaved runs of 2 M calls; a
+system call on this host is 0.32 µs).
+
+`close()` is on the path of every close the program makes, so it first
+looks at one word, a bit per descriptor number modulo 64 (`g_filter`), and
+reads the variables only for a number whose bit is set. The word is
+recomputed where descriptors are opened before `main` and in the fork
+child's handler, and at each tick: a descriptor opened by a tick is refused
+to `close()` from the next tick on. `close_range` reads the variables
+always.
+
+**What is not covered.**
+- A close made by an instruction of the program's own, inside libc (the
+  file actions of `posix_spawn`, which run in the child and close only the
+  child's table), or by io_uring.
+- A move is not atomic: a thread of smash's that read the number just
+  before a `dup2` onto it uses it once more. In a fork child, where the
+  call is common, there is no such thread.
+- Descriptors smash opens, reads and closes within one function (`/proc`
+  files, a few each tick): a close-all on another thread in that moment
+  closes one, and the read fails or reads what took the number.
+- The idle bitmap is opened once per compressor thread (root only), in a
+  variable that does not outlive the thread: those are known by number
+  (`adoptNumber`), refused to `close`, and a `dup2` onto one is let through.
+- A `vfork` child that puts its descriptor on a number `/proc/self/mem`
+  has (512 to 515) and then touches a compressed page before it execs: the
+  restore goes to its file, and the page, which is the parent's too, reads
+  as zeros.
+- A child made by a `fork` or `clone` system call that libc does not see
+  (no atfork handler runs) is taken for a `vfork` child: nothing moves.
+- The descriptors other than `/proc/self/mem` take the lowest free numbers,
+  as before.
+
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 
 Everything above assumes the access to a compressed page comes either from an

@@ -1781,6 +1781,8 @@ public:
                 const int v = std::atoi(e);
                 migrate_page_pct_ = static_cast<unsigned>(v < 0 ? 0 : v > 100 ? 100 : v);
             }
+            // Before the first of them is opened (util/fd_guard.h).
+            compressor_.guardDescriptors();
             compressor_.init(&vm_region_, &page_states_, &page_locks_,
                              &compress_store_, &compress_engine_,
                              compress_only ? nullptr : &page_map_, &fault_handler_);

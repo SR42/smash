@@ -1190,6 +1190,30 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# The descriptors smash keeps open (/proc/self/mem above all: every restore
+# is written through it) are numbers in the program's table. A program that
+# closes every descriptor, or puts one of its own on such a number with
+# dup2, must not leave smash writing restored pages into a file of the
+# program's (util/fd_guard.h). Each case does one of those, opens files of
+# its own, and compresses and restores 8 MiB. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fd_guard_test fd_guard_test.cpp)
+  set_target_properties(fd_guard_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(fd_guard_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_fg_case loop range from raw dup2 dup3 forkdup vforkdup)
+    foreach(_fg_lo 0 1)
+      set(_fg_name test_fd_guard_${_fg_case})
+      if(_fg_lo)
+        set(_fg_name test_fd_guard_${_fg_case}_large_only)
+      endif()
+      smash_add_preload_test(${_fg_name} fd_guard_test
+        ARGS ${_fg_case}
+        ENV "SMASH_LARGE_ONLY=${_fg_lo}" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 90)
+    endforeach()
+  endforeach()
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

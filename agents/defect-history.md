@@ -2355,3 +2355,32 @@ compiler had removed the test's allocations, and a process with nothing in
 the heap never reaches the probe. A test's workload has to be shown to
 happen (here: its own pages counted as compressed), not only its failure to
 be absent.
+
+## A program that closed every descriptor had its heap written into its own file (fixed 2026-12-14)
+
+This branch's find, while porting upstream #176; in the branch (and
+upstream) since restores go through `/proc/self/mem`.
+
+**Symptom.** A program that closes every descriptor above 2 after smash has
+started (a daemon's `closefrom(3)`), or a fork child that puts descriptors
+on fixed numbers with `dup2`, and then opens or holds a file on a
+filesystem that takes a write at any offset (tmpfs, XFS, btrfs): pages that
+were compressed read back as zeros, and the file grows to an address-sized
+length with those pages in it. On ext4, a pipe or a socket nothing shows:
+the write is refused and the restore falls back.
+
+**Cause.** smash's descriptors are numbers in the program's table. Closed
+by the program, the numbers go to its next files, and smash wrote restored
+pages (and `"4"` for `clear_refs`, and log lines) to whatever had them.
+
+**Fix.** `close`, `close_range`, `closefrom`, `dup2`, `dup3` and the same
+system calls through `syscall()` are libsmash's: smash's descriptors are
+not closed, and one whose number the program takes with `dup2` moves to
+another number first (`src/util/fd_guard.h`); `/proc/self/mem` is kept at
+512 and above, out of the way of a `vfork` child, where nothing can move
+(the child's table is its own, smash's variables are the parent's).
+Details and what is not
+covered: [syscall-compat.md](syscall-compat.md), "The program closes a
+descriptor of smash's, or takes its number".
+
+**Test.** `test_fd_guard_{loop,range,from,raw,dup2,dup3,forkdup,vforkdup}[_large_only]`.

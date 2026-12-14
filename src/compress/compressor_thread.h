@@ -35,6 +35,7 @@
 #include "../util/safe_printf.h"
 #include "../util/thread_stack.h"
 #include "../util/park.h"
+#include "../util/fd_guard.h"       // the descriptors kept open stay smash's
 #include "../vm/uffd_uapi.h"  // signal-handler-safe snprintf for SIGUSR2 stats
 
 namespace smash {
@@ -2197,6 +2198,33 @@ public:
     }
 
     // Resume after fork() in the parent.
+    // The descriptors this compressor keeps open, made known to the
+    // wrappers of close, close_range, closefrom, dup2 and dup3
+    // (util/fd_guard.h): a program that closes every descriptor, or puts
+    // one of its own on a number of these, must not leave smash writing
+    // restored pages, "4" or log lines into a file of the program's. For
+    // the process's one heap only (SmashHeap calls it): the variables have
+    // to outlive every close() the process makes. A descriptor kept in a
+    // new member is added here.
+    void guardDescriptors() {
+#ifdef __linux__   // the wrappers that ask are Linux's
+        fdguard::ownerIs(static_cast<int>(syscall(SYS_getpid)));
+        fdguard::track(&self_mem_fd_);
+        for (int& fd : self_mem_more_) fdguard::track(&fd);
+        fdguard::track(&pagemap_fd_);
+        fdguard::track(&clear_refs_fd_);
+        fdguard::track(&page_idle_fd_);
+        fdguard::track(&kpageflags_fd_);
+        fdguard::track(&idled_fd_);
+        fdguard::track(&spill_fd_);
+        fdguard::track(&pressure_.fd);
+        fdguard::track(&metrics_claim_.lock_fd);
+        fdguard::track(&obs_claim_.lock_fd);
+        for (YtSlot& s : yt_slots_) fdguard::track(&s.fd);
+        static_assert(sizeof(std::atomic<int>) == sizeof(int));
+        fdguard::track(reinterpret_cast<int*>(&s_uffd_fd_));
+#endif
+    }
     void resumeAfterFork() {
         paused_.store(false, std::memory_order_release);
     }
@@ -2264,8 +2292,8 @@ public:
         // the child's on first use. (Writing through a stale parent-mem fd
         // would corrupt the parent or fail — must reset.)
 #ifdef __linux__
-        if (clear_refs_fd_ >= 0) { close(clear_refs_fd_); clear_refs_fd_ = -1; }
-        if (pagemap_fd_ >= 0)    { close(pagemap_fd_);    pagemap_fd_ = -1; }
+        fdguard::closeOwn(clear_refs_fd_);
+        fdguard::closeOwn(pagemap_fd_);
         closeSelfMemFdsForFork();
         if (fork_canary_) *fork_canary_ = 1;
         mem_fd_pid_ = static_cast<int>(syscall(SYS_getpid));
@@ -2275,15 +2303,15 @@ public:
         openSelfMemFds();
         // page_idle bitmap fd is process-global (not /proc/self), but re-probe
         // in the child since PFNs and privilege may differ; reset the cache.
-        if (page_idle_fd_ >= 0)  { close(page_idle_fd_);  page_idle_fd_ = -1; }
-        if (kpageflags_fd_ >= 0) { close(kpageflags_fd_); kpageflags_fd_ = -1; }
+        fdguard::closeOwn(page_idle_fd_);
+        fdguard::closeOwn(kpageflags_fd_);
         // What the parent's probe found decides whether the child makes one.
         const bool parent_probed = idled_tried_;
         const bool parent_tracked = idled_ || idle_read_ok_ == 1;
         idle_read_ok_ = -1;
         // The smash-idled socket is the parent's connection, registered for
         // the parent's pid: drop this copy.
-        if (idled_fd_ >= 0) { close(idled_fd_); idled_fd_ = -1; }
+        fdguard::closeOwn(idled_fd_);
         idled_ = false;
         idled_armn_ = 0;
         pthread_mutex_init(&idled_mu_, nullptr);
@@ -2297,6 +2325,11 @@ public:
         // not noticed by the parent either.
         idled_tried_ = parent_probed && !parent_tracked;
         idledProbeEarly();
+#ifdef __linux__
+        // (Only the process's compressor is ever reset for a fork.)
+        if (fdguard::any()) fdguard::ownerIs(static_cast<int>(syscall(SYS_getpid)));
+#endif
+        fdguard::refresh();
         // The youngtrace descriptors' open files are shared with the parent,
         // and each holds one scan's output: the child opens its own.
         ytCloseAll();
@@ -2342,7 +2375,7 @@ public:
         }
         spilled_count_.store(0, std::memory_order_relaxed);
         if (spill_map_) { munmap(spill_map_, spill_map_size_); spill_map_ = nullptr; }
-        if (spill_fd_ >= 0) { close(spill_fd_); spill_fd_ = -1; }
+        fdguard::closeOwn(spill_fd_);
         spill_map_size_ = 0;
         spill_meta_ = nullptr;
         spill_.reset();                // forget inherited parent spill, !ready
@@ -8163,8 +8196,7 @@ private:
     // process's life (what an unprivileged process has without a daemon);
     // never retried. Pages armed through it are disarmed by Phase 1.
     void idledDrop() {
-        if (idled_fd_ >= 0) close(idled_fd_);
-        idled_fd_ = -1;
+        fdguard::closeOwn(idled_fd_);
         idled_ = false;
         if (debug_enabled_) {
             const char m[] = "[smash] smash-idled connection lost; read tracking through it is off\n";
@@ -8225,8 +8257,7 @@ private:
         }
         idled_fd_ = fd;
         if (!idledRecv(&r, sizeof(r)) || r.status != 0) {
-            close(fd);
-            idled_fd_ = -1;
+            fdguard::closeOwn(idled_fd_);
             if (r.status == -EPERM && debug_enabled_) {
                 const char m[] = "[smash] smash-idled refused this process (not its launcher's descendant); no read tracking through it\n";
                 (void)!::write(2, m, sizeof(m) - 1);
@@ -8238,8 +8269,7 @@ private:
         if (!idled_out_) idled_out_ = bootstrapArray<uint8_t>(kMaxBatch, "idled_out");
         if (!idle_armed_) idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "idle_armed");
         if (!idle_hit_ || !idled_buf_ || !idled_out_ || !idle_armed_) {
-            close(fd);
-            idled_fd_ = -1;
+            fdguard::closeOwn(idled_fd_);
             return;
         }
         idled_npages_ = np;
@@ -8362,8 +8392,7 @@ private:
         if (!idle_armed_ && vm_)
             idle_armed_ = bootstrapArray<uint8_t>(vm_->totalPages(), "idle_armed");
         if (!idle_armed_) {  // no per-page arm state → cannot use the bit safely
-            close(page_idle_fd_);
-            page_idle_fd_ = -1;
+            fdguard::closeOwn(page_idle_fd_);
             return false;
         }
         // A page of a large folio answers through the folio's head frame
@@ -8603,7 +8632,7 @@ private:
             } else {
                 // SMASH_KPAGEFLAGS: tests, to make this refusal happen as root.
                 const char* kpf = std::getenv("SMASH_KPAGEFLAGS");
-                if (kpageflags_fd_ >= 0) { close(kpageflags_fd_); kpageflags_fd_ = -1; }
+                fdguard::closeOwn(kpageflags_fd_);
                 if (kpf || arenaMayHoldLargeFolios()) {
                     kpageflags_fd_ = open(kpf ? kpf : "/proc/kpageflags", O_RDONLY | O_CLOEXEC);
                     if (kpageflags_fd_ < 0) why = "/proc/kpageflags cannot be read";
@@ -8628,7 +8657,10 @@ private:
     // until exit, so the file is never closed. page_idle_fd_ if the open fails.
     int idleBitmapFd() const {
         static thread_local int fd = -1;
-        if (fd < 0) fd = open("/sys/kernel/mm/page_idle/bitmap", O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            fd = open("/sys/kernel/mm/page_idle/bitmap", O_RDWR | O_CLOEXEC);
+            fdguard::adoptNumber(fd);   // no variable that outlives the thread
+        }
         return fd >= 0 ? fd : page_idle_fd_;
     }
 
@@ -8983,8 +9015,7 @@ private:
         for (YtSlot& s : yt_slots_) {
             if (s.map) ::munmap(const_cast<unsigned char*>(s.map), yt_cap_);
             s.map = nullptr;
-            if (s.fd >= 0) close(s.fd);
-            s.fd = -1;
+            fdguard::closeOwn(s.fd);
             s.busy.store(0, std::memory_order_relaxed);
         }
     }
@@ -9344,7 +9375,25 @@ private:
         // (A raw openat: this can run in the fault handler, and open() is a
         // wrapper of libsmash's that resolves libc's by dlsym at its first call.)
 #ifdef __linux__
-        return static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC));
+        // Kept on a number well above those programs name. The wrappers
+        // (util/fd_guard.h) see a dup2 onto one of these and move it, but
+        // not the dup2 of a posix_spawn file action: that runs inside libc,
+        // in a child that shares this address space until it execs, and a
+        // fault there is restored through this variable's number in the
+        // child's table. And the low numbers stay the program's, as they are
+        // without the preload. Where the limit on descriptors is lower than
+        // that, the number the kernel gave.
+        static constexpr int kBases[] = {512, 64};
+        for (const int base : kBases) {
+            if (fd < 0 || fd >= base) break;
+            const long high = syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, base);
+            if (high >= 0) {
+                syscall(SYS_close, fd);
+                fd = static_cast<int>(high);
+            }
+        }
+        return fd;
 #else
         return -1;
 #endif
@@ -9356,17 +9405,14 @@ private:
         if (self_mem_fd_ < 0) return;
         for (int& fd : self_mem_more_)
             if (fd < 0) fd = openSelfMem();
+        fdguard::refresh();   // closing these is refused from here on
     }
     // In a fork child: the descriptors are the parent's memory, and a lock
     // may have been a thread's that the child does not have.
     void closeSelfMemFdsForFork() {
 #ifdef __linux__
-        if (self_mem_fd_ >= 0) syscall(SYS_close, self_mem_fd_);
-        self_mem_fd_ = -1;
-        for (int& fd : self_mem_more_) {
-            if (fd >= 0) syscall(SYS_close, fd);
-            fd = -1;
-        }
+        fdguard::closeOwn(self_mem_fd_);
+        for (int& fd : self_mem_more_) fdguard::closeOwn(fd);
         for (auto& l : self_mem_lock_) l.store(0, std::memory_order_relaxed);
         for (long& o : self_mem_off_) o = -1;
         self_mem_wait_.store(0, std::memory_order_relaxed);
@@ -11022,6 +11068,9 @@ private:
         // idle bit for ACTIVE_MONITORING pages as the fault-free read signal.
         // The daemon's probe is not made here: idledProbeEarly().
         (void)ensureIdleReadFds();
+        // What this tick or the last opened (a tracker's files, a log) is
+        // refused to a close() from here on (util/fd_guard.h).
+        fdguard::refresh();
         if (idled_) idledQuery(committed);
 #endif
         // Observe mode: the read check only where arming it protects nothing.
@@ -12171,6 +12220,7 @@ public:
         // any filter: a tick makes no probe (idledProbeEarly).
         idledProbeEarly();
 #endif
+        fdguard::refresh();
         if (cfg_start_disabled_ && !ks_disabled_.load(std::memory_order_relaxed)) {
             setSafetyReason(safety::kReasonStartup, nullptr);
             ks_disabled_.store(true, std::memory_order_release);
@@ -12874,7 +12924,7 @@ public:
     void pressureAfterFork() {
         if (pressure_.fd < 0 || !pressure_.path) return;
         if (pressure_.fd != 2 && std::strstr(pressure_.path, "%p")) {
-            close(pressure_.fd);
+            fdguard::closeOwn(pressure_.fd);
             pressure_.fd = pressureOpen();
             if (pressure_.fd < 0) return;
         }

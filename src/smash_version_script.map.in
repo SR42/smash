@@ -192,6 +192,11 @@
     pselect;
     accept;
     accept4;
+    close;
+    close_range;
+    closefrom;
+    dup2;
+    dup3;
     recvmmsg;
     sendmmsg;
     getsockopt;
@@ -533,6 +538,7 @@ GLIBC_2.9 {
   global:
     pipe2;
     pipe2_29;
+    dup3_29;
 } GLIBC_2.6;
 
 GLIBC_2.15 {
@@ -683,6 +689,9 @@ GLIBC_2.34 {
     sem_wait_234;
     sem_timedwait_234;
     sem_clockwait_234;
+    # The descriptors smash keeps open (util/fd_guard.h).
+    close_range_234;
+    closefrom_234;
 } GLIBC_2.32;
 
 # glibc 2.43 added C23's free_sized and free_aligned_sized at this version

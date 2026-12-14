@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "safe_printf.h"
+#include "fd_guard.h"
 
 namespace smash::logsink {
 
@@ -116,8 +117,7 @@ inline bool snapshotPath(const char* tmpl, SnapshotClaim& c, char* out, size_t c
         // First snapshot in this process. A fork child arrives here holding
         // the parent's lock fd; closing our copy leaves the parent's lock in
         // place (flock locks belong to the shared open file description).
-        if (c.lock_fd >= 0) close(c.lock_fd);
-        c.lock_fd = -1;
+        fdguard::closeOwn(c.lock_fd);
         c.pid = me;
         c.owner = true;  // no lock possible (path too long, open fails): legacy behaviour
         char lp[1100];

@@ -24,6 +24,7 @@
 #include "vm/syscall_compat.h"
 #include "external_track.h"
 #include "wait_pin.h"
+#include "util/fd_guard.h"
 
 #include <atomic>
 #include <dlfcn.h>
@@ -279,6 +280,14 @@ static ssize_t (*g_real_readlinkat_chk)(int, const char*, char*, size_t, size_t)
 static int (*g_real_getgroups_chk)(int, gid_t*, size_t) = nullptr;
 static char* (*g_real_fgets_chk)(char*, size_t, int, FILE*) = nullptr;
 static size_t (*g_real_fread_chk)(void*, size_t, size_t, size_t, FILE*) = nullptr;
+// libc's close, close_range, dup2 and dup3, for the wrappers that keep the
+// program off smash's descriptors (further down). Resolved once, with the
+// fortified aliases: a program's first close() is often in a fork child,
+// where a dlsym can wait for a lock that a thread of the parent's held.
+static int (*g_real_close)(int) = nullptr;
+static int (*g_real_close_range)(unsigned int, unsigned int, int) = nullptr;
+static int (*g_real_dup2)(int, int) = nullptr;
+static int (*g_real_dup3)(int, int, int) = nullptr;
 
 // Resolve one fortified alias, refusing any pointer that lands back inside
 // libsmash. RTLD_NEXT is NOT trustworthy here: resolved from a constructor it
@@ -322,6 +331,10 @@ static void smash_resolve_fortified_syscalls() {
     g_real_getgroups_chk = reinterpret_cast<decltype(g_real_getgroups_chk)>(resolveFortified(libc, "__getgroups_chk", self_base));
     g_real_fgets_chk = reinterpret_cast<decltype(g_real_fgets_chk)>(resolveFortified(libc, "__fgets_chk", self_base));
     g_real_fread_chk = reinterpret_cast<decltype(g_real_fread_chk)>(resolveFortified(libc, "__fread_chk", self_base));
+    g_real_close = reinterpret_cast<decltype(g_real_close)>(resolveFortified(libc, "close", self_base));
+    g_real_close_range = reinterpret_cast<decltype(g_real_close_range)>(resolveFortified(libc, "close_range", self_base));
+    g_real_dup2 = reinterpret_cast<decltype(g_real_dup2)>(resolveFortified(libc, "dup2", self_base));
+    g_real_dup3 = reinterpret_cast<decltype(g_real_dup3)>(resolveFortified(libc, "dup3", self_base));
     // Intentionally no dlclose: the handle is RTLD_NOLOAD on a library that is
     // never unloaded, and dropping the refcount buys nothing.
     t_resolving_syscalls = false;
@@ -2488,6 +2501,125 @@ __attribute__((noinline)) long futexWaitvPinned(long nr, long a, long b, long c,
 }
 }  // namespace
 
+// ── The descriptors smash keeps open are not the program's to close ────────
+// util/fd_guard.h has the why. close() of one of them fails with EBADF, as
+// for a number that is not open; close_range() and closefrom() close around
+// them; dup2() and dup3() onto one of them get the number, and smash's
+// descriptor another. syscall() below sends the same four system calls here.
+// SMASH_NO_SYSCALL_WRAP=1 switches this off with the other wrappers.
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+namespace {
+inline int rawFdCall(long nr, long a, long b, long c) {
+    return static_cast<int>(syscallResult(rawSyscall6(nr, a, b, c, 0, 0, 0)));
+}
+int closeRangeReal(unsigned first, unsigned last, int flags) {
+    if (g_real_close_range) return g_real_close_range(first, last, flags);
+    return rawFdCall(SYS_close_range, first, last, flags);
+}
+int closeRangeGuarded(unsigned first, unsigned last, int flags) {
+    // (Marking them close-on-exec changes nothing: they all are.)
+    if (g_syscall_wrap_disabled || !smash::fdguard::any() || first > last ||
+        (static_cast<unsigned>(flags) & CLOSE_RANGE_CLOEXEC))
+        return closeRangeReal(first, last, flags);
+    int own[smash::fdguard::kMaxSlots + smash::fdguard::kMaxNumbers];
+    const int n = smash::fdguard::ownedIn(first, last, own, static_cast<int>(sizeof(own) / sizeof(own[0])));
+    unsigned lo = first;
+    for (int i = 0; i < n; ++i) {
+        const unsigned mine = static_cast<unsigned>(own[i]);
+        if (mine > lo)
+            if (const int r = closeRangeReal(lo, mine - 1, flags)) return r;
+        lo = mine + 1;
+    }
+    return lo <= last ? closeRangeReal(lo, last, flags) : 0;
+}
+int dupOntoReal(int oldfd, int newfd, int flags, bool three) {
+    if (three) return g_real_dup3 ? g_real_dup3(oldfd, newfd, flags) : rawFdCall(SYS_dup3, oldfd, newfd, flags);
+    if (g_real_dup2) return g_real_dup2(oldfd, newfd);
+#ifdef SYS_dup2
+    return rawFdCall(SYS_dup2, oldfd, newfd, 0);
+#else
+    if (oldfd == newfd) return rawFdCall(SYS_fcntl, oldfd, F_GETFD, 0) < 0 ? -1 : newfd;
+    return rawFdCall(SYS_dup3, oldfd, newfd, 0);
+#endif
+}
+int dupOnto(int oldfd, int newfd, int flags, bool three) {
+    // smash's descriptor makes room only for a call that can succeed, and
+    // what it leaves on the number (a second name for smash's open file,
+    // which the call replaces) is closed if the call fails after all.
+    bool left = false;
+    if (oldfd != newfd && !g_syscall_wrap_disabled && smash::fdguard::owned(newfd) &&
+        rawSyscall6(SYS_fcntl, oldfd, F_GETFD, 0, 0, 0, 0) >= 0)
+        left = smash::fdguard::moveAway(newfd);
+    const int r = dupOntoReal(oldfd, newfd, flags, three);
+    if (r < 0 && left) {
+        const int e = errno;
+        (void)rawSyscall6(SYS_close, newfd, 0, 0, 0, 0, 0);
+        errno = e;
+    }
+    return r;
+}
+// What syscall() makes of the same calls.
+__attribute__((noinline)) long guardedFdCall(long nr, long a, long b, long c) {
+    if (nr == SYS_close_range)
+        return closeRangeGuarded(static_cast<unsigned>(a), static_cast<unsigned>(b), static_cast<int>(c));
+    if (nr == SYS_close) {
+        if (!g_syscall_wrap_disabled && smash::fdguard::owned(static_cast<int>(a))) {
+            errno = EBADF;
+            return -1;
+        }
+        return syscallResult(rawSyscall6(nr, a, 0, 0, 0, 0, 0));
+    }
+    return dupOnto(static_cast<int>(a), static_cast<int>(b), nr == SYS_dup3 ? static_cast<int>(c) : 0,
+                   nr == SYS_dup3);
+}
+inline bool isFdCall(long nr) {
+#ifdef SYS_dup2
+    if (nr == SYS_dup2) return true;
+#endif
+    return nr == SYS_close || nr == SYS_close_range || nr == SYS_dup3;
+}
+}  // namespace
+
+SMASH_VISIBLE int close(int fd) {
+    if (__builtin_expect(smash::fdguard::owned(fd), 0) && !g_syscall_wrap_disabled) {
+        errno = EBADF;
+        return -1;
+    }
+    if (g_real_close) return g_real_close(fd);
+    return rawFdCall(SYS_close, fd, 0, 0);
+}
+SMASH_VISIBLE int close_range(unsigned int first, unsigned int last, int flags) noexcept {
+    return closeRangeGuarded(first, last, flags);
+}
+SMASH_VISIBLE void closefrom(int lowfd) noexcept {
+    const unsigned lo = lowfd < 0 ? 0u : static_cast<unsigned>(lowfd);
+    if (closeRangeGuarded(lo, ~0u, 0) == 0) return;
+    // A kernel without close_range (before 5.9): every number up to the
+    // limit, as glibc does it then, less smash's.
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > (1L << 20)) max = 1L << 20;
+    for (long fd = lo; fd < max; ++fd)
+        if (g_syscall_wrap_disabled || !smash::fdguard::owned(static_cast<int>(fd)))
+            (void)rawSyscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+SMASH_VISIBLE int dup2(int oldfd, int newfd) noexcept { return dupOnto(oldfd, newfd, 0, false); }
+SMASH_VISIBLE int dup3(int oldfd, int newfd, int flags) noexcept { return dupOnto(oldfd, newfd, flags, true); }
+// The versions callers bind (symbol_version_test): dup3 is GLIBC_2.9 on
+// x86-64, close_range and closefrom are GLIBC_2.34 everywhere.
+SMASH_VISIBLE int dup3_29(int oldfd, int newfd, int flags) noexcept { return dup3(oldfd, newfd, flags); }
+SMASH_VISIBLE int close_range_234(unsigned int first, unsigned int last, int flags) noexcept {
+    return close_range(first, last, flags);
+}
+SMASH_VISIBLE void closefrom_234(int lowfd) noexcept { closefrom(lowfd); }
+__asm__(".symver dup3_29,dup3@GLIBC_2.9");
+__asm__(".symver close_range_234,close_range@GLIBC_2.34");
+__asm__(".symver closefrom_234,closefrom@GLIBC_2.34");
+
 SMASH_VISIBLE long syscall(long nr, ...) noexcept {
     va_list ap;
     va_start(ap, nr);
@@ -2503,6 +2635,8 @@ SMASH_VISIBLE long syscall(long nr, ...) noexcept {
         }
     } else if (__builtin_expect(nr == SYS_futex_waitv, 0)) {
         if (a && b > 0 && b <= 128 && smash::g_smash_vm_region) return futexWaitvPinned(nr, a, b, c, d, e, f);
+    } else if (__builtin_expect(isFdCall(nr), 0)) {
+        return guardedFdCall(nr, a, b, c);
     }
     return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
 }
