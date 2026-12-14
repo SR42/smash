@@ -56,6 +56,9 @@ smash_add_test(test_altstack_release test_altstack_release.cpp)
 # SpillStore test (file-backed very-cold blob storage; no codec dependency)
 smash_add_test(test_spill_store test_spill_store.cpp)
 
+# CompressStore free lists: O(1) allocation under churn, blob integrity
+smash_add_test(test_store_freelist test_store_freelist.cpp)
+
 # Integration test includes smash_heap.cpp for thread cache methods (needs LZ4 + zstd)
 add_executable(test_integration
   test_integration.cpp

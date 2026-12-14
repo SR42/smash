@@ -88,6 +88,8 @@ REQUIRED = [
     ("#141 TE auto", r"test_te_auto.*", "linux", 4),
     ("soak", r"test_soak(_large_only)?", "all", 2),
     ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
+    ("CompressStore first-fit free-list walk under recompression churn (45% of Unbound's CPU)",
+     r"test_store_freelist", "all", 1),
 ]
 
 # A test output line that means "this case did not exercise its subject".

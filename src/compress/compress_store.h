@@ -2,6 +2,8 @@
 //
 // Backed by its own mmap regions (NOT VmRegion — avoids recursive compression).
 // Exact-size bump allocator with 16-byte alignment.  No power-of-2 rounding.
+// Freed slots go on per-region segregated free lists (one per 16-byte size,
+// see kFreeBins), so reusing one costs O(1) however many slots are free.
 // Sharded by page index to reduce lock contention across compressor workers.
 //
 // Region reclamation: each region tracks live bytes.  When live_bytes drops
@@ -72,6 +74,26 @@ class CompressStore {
     static_assert(sizeof(FreeNode) <= 16, "FreeNode must fit minimum-alignment slot");
 
     static constexpr size_t kRegionSize = 16 * 1024 * 1024;  // 16MB per region
+
+    // Free slots are kept in segregated lists by size, one per 16-byte size
+    // (16 .. 4096 B) plus one overflow list for larger slots. A single
+    // first-fit list walked every free slot of a region on a miss: under
+    // recompression churn (Unbound: each heap page compressed ~3 times in a
+    // 150 s Zipf phase) a region held tens of thousands of small free slots,
+    // and the walk, a chain of cache-missing loads, was 45% of the process's
+    // CPU, with fault-path releases waiting on the shard lock meanwhile.
+    // Now an allocation takes the head of the smallest non-empty bin that
+    // fits (bitmap scan), so its cost does not depend on how many slots are
+    // free.
+    static constexpr size_t kFreeBinShift = 4;
+    static constexpr size_t kFreeExactBins = 4096 >> kFreeBinShift;     // bins 1..256: exact sizes
+    static constexpr size_t kFreeBins = kFreeExactBins + 2;             // + bin 0 (unused) + overflow
+    static constexpr size_t kFreeOverflowBin = kFreeBins - 1;
+    static constexpr size_t kFreeBinWords = (kFreeBins + 63) / 64;
+    static size_t binOf(size_t size) {
+        const size_t b = size >> kFreeBinShift;
+        return b <= kFreeExactBins ? b : kFreeOverflowBin;
+    }
     // Per-page bookkeeping is sized for the smallest page size (4 KiB); larger
     // OS pages (16/64 KiB) use a prefix of the arrays.
     static constexpr size_t kMaxRegionPages = kRegionSize / 4096;
@@ -90,9 +112,12 @@ class CompressStore {
         size_t capacity;
         std::atomic<size_t> offset;
         std::atomic<size_t> live_bytes;  // bytes currently in use (not freed)
-        uint32_t free_head;              // offset of first free slot, 0 = none
         uint32_t dead_count;             // pages flagged in dead_bits
         Region* next;
+        // Segregated free lists (see binOf): head offset per size bin, 0 =
+        // empty, and a bitmap of the non-empty bins.
+        uint32_t bin_head[kFreeBins];
+        uint64_t bin_bits[kFreeBinWords];
         uint16_t page_live[kMaxRegionPages];      // live blobs touching page
         uint64_t dead_bits[kMaxRegionPages / 64]; // page_live hit 0; trim pending
     };
@@ -184,7 +209,7 @@ class CompressStore {
         r->capacity = kRegionSize;
         r->offset.store(kDataStart, std::memory_order_relaxed);
         r->live_bytes.store(0, std::memory_order_relaxed);
-        r->free_head = 0;
+        clearBins(r);
         r->dead_count = 0;
         r->next = nullptr;
 
@@ -217,7 +242,7 @@ class CompressStore {
                               r->capacity - decommit_start);
         }
         r->offset.store(kDataStart, std::memory_order_relaxed);
-        r->free_head = 0;
+        clearBins(r);
         // live_bytes and every page_live[] are already 0; the whole data
         // range was just decommitted, so no trim is pending.
         std::memset(r->dead_bits, 0, sizeof(r->dead_bits));
@@ -231,66 +256,98 @@ class CompressStore {
     // by a larger blob (e.g. LZ4, 1.3 KB).  Caller (bumpAlloc) holds the
     // shard lock.  Returns nullptr if no fitting free slot exists; on
     // success writes the actual returned-slot size into *out_alloc_size.
-    static void* tryFreeList(Region* r, size_t requested,
-                             size_t* out_alloc_size) {
-        if (r->free_head == 0) return nullptr;
-        uint32_t prev_off = 0;
-        uint32_t cur_off = r->free_head;
-        while (cur_off != 0) {
-            auto* node = reinterpret_cast<FreeNode*>(r->base + cur_off);
-            uint32_t slot_size = node->size;
-            if (slot_size >= requested) {
-                uint32_t next_off = node->next_offset;
-                size_t remainder = slot_size - requested;
-                if (remainder >= sizeof(FreeNode)) {
-                    // Split: requested bytes go to caller; remainder
-                    // stays on the free list at offset cur_off+requested.
-                    // requested is 16-byte aligned (enforced in store()),
-                    // and so is slot_size (originally allocated 16-byte
-                    // aligned, never broken since), so the new node's
-                    // offset is also 16-byte aligned.
-                    uint32_t rem_off = cur_off +
-                        static_cast<uint32_t>(requested);
-                    auto* rem_node = reinterpret_cast<FreeNode*>(
-                        r->base + rem_off);
-                    rem_node->size = static_cast<uint32_t>(remainder);
-                    rem_node->next_offset = next_off;
-                    if (prev_off == 0) {
-                        r->free_head = rem_off;
-                    } else {
-                        auto* prev = reinterpret_cast<FreeNode*>(
-                            r->base + prev_off);
-                        prev->next_offset = rem_off;
-                    }
-                    *out_alloc_size = static_cast<uint32_t>(requested);
-                    r->live_bytes.fetch_add(requested,
-                        std::memory_order_relaxed);
-                    accountSlot(r, cur_off, requested, +1);
-                    // The remainder's header may sit on a page with no live
-                    // blob (possibly one trim() already returned and this
-                    // write just faulted back in): flag it so trim() drops
-                    // the node and returns the page again.
-                    if (r->page_live[rem_off >> pageShift()] == 0)
-                        setDead(r, rem_off >> pageShift());
-                    return r->base + cur_off;
-                }
-                // No-split: hand the whole slot to caller — remainder
-                // too small to manage on its own.
-                if (prev_off == 0) {
-                    r->free_head = next_off;
-                } else {
-                    auto* prev = reinterpret_cast<FreeNode*>(r->base + prev_off);
-                    prev->next_offset = next_off;
-                }
-                *out_alloc_size = slot_size;
-                r->live_bytes.fetch_add(slot_size, std::memory_order_relaxed);
-                accountSlot(r, cur_off, slot_size, +1);
-                return r->base + cur_off;
-            }
-            prev_off = cur_off;
-            cur_off = node->next_offset;
+    static void clearBins(Region* r) {
+        std::memset(r->bin_head, 0, sizeof(r->bin_head));
+        std::memset(r->bin_bits, 0, sizeof(r->bin_bits));
+    }
+    static bool hasFree(const Region* r) {
+        for (size_t w = 0; w < kFreeBinWords; ++w)
+            if (r->bin_bits[w]) return true;
+        return false;
+    }
+    // Link the free slot [off, off+size) into its bin. Caller holds the lock.
+    static void pushFree(Region* r, uint32_t off, uint32_t size) {
+        const size_t b = binOf(size);
+        auto* node = reinterpret_cast<FreeNode*>(r->base + off);
+        node->size = size;
+        node->next_offset = r->bin_head[b];
+        r->bin_head[b] = off;
+        r->bin_bits[b >> 6] |= 1ULL << (b & 63);
+    }
+    // First non-empty bin >= b, or kFreeBins if none.
+    static size_t nextBin(const Region* r, size_t b) {
+        for (size_t w = b >> 6; w < kFreeBinWords; ++w) {
+            uint64_t m = r->bin_bits[w];
+            if (w == (b >> 6)) m &= ~0ULL << (b & 63);
+            if (m) return (w << 6) + static_cast<size_t>(__builtin_ctzll(m));
         }
-        return nullptr;
+        return kFreeBins;
+    }
+    // Free-list nodes visited by allocations (statistics; tests bound it).
+    std::atomic<uint64_t> free_probes_{0};
+
+    // Try to satisfy an allocation from a region's free lists: the head of
+    // the smallest non-empty bin that fits (best fit by size class). Splits
+    // the slot when the remainder can hold its own header, recovering the
+    // tail when a smaller blob (e.g. zstd-9, 0.7 KB) takes a slot freed by a
+    // larger one (e.g. LZ4, 1.3 KB). Caller (bumpAlloc) holds the shard
+    // lock. Returns nullptr if no fitting free slot exists; on success
+    // writes the actual returned-slot size into *out_alloc_size.
+    void* tryFreeList(Region* r, size_t requested, size_t* out_alloc_size) {
+        size_t b = binOf(requested);
+        uint32_t cur_off = 0, prev_off = 0, slot_size = 0;
+        uint64_t probes = 0;
+        for (b = nextBin(r, b); b < kFreeBins; b = nextBin(r, b + 1)) {
+            if (b != kFreeOverflowBin) {
+                // Every slot in an exact bin is b*16 bytes >= requested.
+                cur_off = r->bin_head[b];
+                prev_off = 0;
+                slot_size = reinterpret_cast<FreeNode*>(r->base + cur_off)->size;
+                ++probes;
+                break;
+            }
+            // Overflow bin (slots > 4 KiB; blobs that large fail the ratio
+            // gate, so it is normally empty): first fit.
+            prev_off = 0;
+            for (uint32_t o = r->bin_head[b]; o != 0;) {
+                auto* n = reinterpret_cast<FreeNode*>(r->base + o);
+                ++probes;
+                if (n->size >= requested) { cur_off = o; slot_size = n->size; break; }
+                prev_off = o;
+                o = n->next_offset;
+            }
+            break;
+        }
+        if (probes) free_probes_.fetch_add(probes, std::memory_order_relaxed);
+        if (cur_off == 0) return nullptr;
+        // Unlink cur_off from bin b.
+        const uint32_t next_off = reinterpret_cast<FreeNode*>(r->base + cur_off)->next_offset;
+        if (prev_off == 0) r->bin_head[b] = next_off;
+        else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next_off;
+        if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
+
+        size_t remainder = slot_size - requested;
+        if (remainder >= sizeof(FreeNode)) {
+            // Split: requested bytes go to the caller; the remainder (16-byte
+            // aligned: requested and slot_size both are) goes to its bin.
+            const uint32_t rem_off = cur_off + static_cast<uint32_t>(requested);
+            pushFree(r, rem_off, static_cast<uint32_t>(remainder));
+            *out_alloc_size = static_cast<uint32_t>(requested);
+            r->live_bytes.fetch_add(requested, std::memory_order_relaxed);
+            accountSlot(r, cur_off, requested, +1);
+            // The remainder's header may sit on a page with no live blob
+            // (possibly one trim() already returned and this write just
+            // faulted back in): flag it so trim() drops the node and returns
+            // the page again.
+            if (r->page_live[rem_off >> pageShift()] == 0)
+                setDead(r, rem_off >> pageShift());
+            return r->base + cur_off;
+        }
+        // No split: hand the whole slot to the caller.
+        *out_alloc_size = slot_size;
+        r->live_bytes.fetch_add(slot_size, std::memory_order_relaxed);
+        accountSlot(r, cur_off, slot_size, +1);
+        return r->base + cur_off;
     }
 
     void* bumpAlloc(Shard& shard, size_t size, size_t* out_alloc_size)
@@ -318,7 +375,7 @@ class CompressStore {
             // has free-list slots we can reuse.
             Region* scan = r->next;
             while (scan) {
-                if (scan->free_head != 0) {
+                if (hasFree(scan)) {
                     if (void* p = tryFreeList(scan, size, out_alloc_size))
                         return p;
                 }
@@ -442,7 +499,7 @@ public:
 
         if (prev <= alloc_size) {
             // Region is now empty — decommit its data pages.  This also
-            // clears free_head, dropping any free-list nodes (their backing
+            // clears the bins, dropping any free-list nodes (their backing
             // memory is about to be decommitted).
             resetRegion(r);
         } else {
@@ -451,10 +508,7 @@ public:
             // without bumping the offset.
             uint32_t off = static_cast<uint32_t>(
                 static_cast<char*>(ptr) - r->base);
-            auto* node = reinterpret_cast<FreeNode*>(ptr);
-            node->size = static_cast<uint32_t>(alloc_size);
-            node->next_offset = r->free_head;
-            r->free_head = off;
+            pushFree(r, off, static_cast<uint32_t>(alloc_size));
         }
     }
 
@@ -477,17 +531,20 @@ public:
             for (Region* r = shards_[s].current; r; r = r->next) {
                 if (r->dead_count == 0) continue;
                 // 1. Unlink free nodes stored on dead pages.
-                uint32_t prev_off = 0, cur = r->free_head;
-                while (cur != 0) {
-                    auto* node = reinterpret_cast<FreeNode*>(r->base + cur);
-                    uint32_t next = node->next_offset;
-                    if (isDead(r, cur >> sh)) {
-                        if (prev_off == 0) r->free_head = next;
-                        else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next;
-                    } else {
-                        prev_off = cur;
+                for (size_t b = nextBin(r, 0); b < kFreeBins; b = nextBin(r, b + 1)) {
+                    uint32_t prev_off = 0, cur = r->bin_head[b];
+                    while (cur != 0) {
+                        auto* node = reinterpret_cast<FreeNode*>(r->base + cur);
+                        uint32_t next = node->next_offset;
+                        if (isDead(r, cur >> sh)) {
+                            if (prev_off == 0) r->bin_head[b] = next;
+                            else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next;
+                        } else {
+                            prev_off = cur;
+                        }
+                        cur = next;
                     }
-                    cur = next;
+                    if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
                 }
                 // 2. Decommit dead pages in contiguous runs.
                 size_t p = first_data;
@@ -508,6 +565,8 @@ public:
     }
 
     size_t trimmedPages() const { return trimmed_pages_.load(std::memory_order_relaxed); }
+    // Free-list nodes visited by store() since start (tests: must stay O(1) per store).
+    uint64_t freeProbes() const { return free_probes_.load(std::memory_order_relaxed); }
 
     // Keep resident blob pages young in the kernel's LRU (SMASH_CGROUP,
     // pressure only): read one byte of every resident, live store page so
