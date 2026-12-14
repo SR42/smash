@@ -3222,6 +3222,8 @@ __asm__(".symver posix_spawn_215,posix_spawn@GLIBC_2.15");
 __asm__(".symver posix_spawnp_215,posix_spawnp@GLIBC_2.15");
 __asm__(".symver getrandom_225,getrandom@GLIBC_2.25");
 __asm__(".symver reallocarray_226,reallocarray@GLIBC_2.26");
+__asm__(".symver free_sized_243,free_sized@GLIBC_2.43");
+__asm__(".symver free_aligned_sized_243,free_aligned_sized@GLIBC_2.43");
 
 // ══════════════════════════════════════════════════════════════════════════════
 // TBB scalable_allocator interposition
@@ -3556,6 +3558,23 @@ SMASH_VISIBLE ssize_t getrandom_225(void* buf, size_t buflen, unsigned int flags
 // the sweep demands every replaced function match.
 SMASH_VISIBLE void* reallocarray_226(void* ptr, size_t nmemb, size_t size) {
     return reallocarray(ptr, nmemb, size);
+}
+
+// The C23 sized frees, at the version glibc 2.43 introduced them at (from
+// upstream #174, where alloc8 exports them; this branch keeps its alloc8 pin
+// and makes the aliases itself, like reallocarray's). A program linked
+// against glibc 2.43 binds free_sized@GLIBC_2.43, and exported at the base
+// version alone smash's never ran for it: glibc's forwards to free(), which
+// is smash's, so the block was freed all the same, without the size. Named
+// through the symbol, not the header: no glibc before 2.43 declares them,
+// and 2.43's declarations carry an exception specification.
+void smashFreeSizedEntry(void*, size_t) __asm__("free_sized");
+void smashFreeAlignedSizedEntry(void*, size_t, size_t) __asm__("free_aligned_sized");
+SMASH_VISIBLE void free_sized_243(void* ptr, size_t size) {
+    smashFreeSizedEntry(ptr, size);
+}
+SMASH_VISIBLE void free_aligned_sized_243(void* ptr, size_t alignment, size_t size) {
+    smashFreeAlignedSizedEntry(ptr, alignment, size);
 }
 
 } // extern "C"

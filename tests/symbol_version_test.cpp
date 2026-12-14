@@ -219,6 +219,32 @@ int main() {
     }
     std::printf("dlvsym: %d lookups at libc's default version resolve into libsmash\n", looked);
 
+    // Versions newer than this host's glibc, which the sweep above cannot
+    // know: C23's sized frees are free_sized@GLIBC_2.43 in a program linked
+    // against glibc 2.43 (from upstream #174). Looked up by that version and
+    // called: the block must really be freed by the allocator it came from.
+    {
+        using FreeSized = void (*)(void*, size_t);
+        using FreeAlignedSized = void (*)(void*, size_t, size_t);
+        void* fs = dlvsym(RTLD_DEFAULT, "free_sized", "GLIBC_2.43");
+        void* fas = dlvsym(RTLD_DEFAULT, "free_aligned_sized", "GLIBC_2.43");
+        if (!inLibsmash(fs)) FAIL("dlvsym(%s, %s) resolves outside libsmash", "free_sized", "GLIBC_2.43");
+        if (!inLibsmash(fas)) FAIL("dlvsym(%s, %s) resolves outside libsmash", "free_aligned_sized", "GLIBC_2.43");
+        if (inLibsmash(fs) && inLibsmash(fas)) {
+            for (int i = 0; i < 2000; ++i) {
+                const size_t n = (i % 4 == 0) ? (2u << 20) : 64 + static_cast<size_t>(i % 512);
+                void* p = std::malloc(n);
+                if (!p) { FAIL("malloc(%zu) failed", n); break; }
+                std::memset(p, 0x5a, n < 4096 ? n : 4096);
+                reinterpret_cast<FreeSized>(fs)(p, n);
+                void* q = std::aligned_alloc(64, 4096);
+                if (!q) { FAIL("aligned_alloc failed after %d rounds", i); break; }
+                reinterpret_cast<FreeAlignedSized>(fas)(q, 64, 4096);
+            }
+            std::printf("free_sized, free_aligned_sized at GLIBC_2.43: resolve into libsmash, 2000 blocks freed\n");
+        }
+    }
+
     if (g_failures) { std::printf("symbol_version_test: %d FAILURES\n", g_failures); return 1; }
     std::printf("symbol_version_test: all checks passed\n");
     return 0;

@@ -685,6 +685,15 @@ GLIBC_2.34 {
     sem_clockwait_234;
 } GLIBC_2.32;
 
+# glibc 2.43 added C23's free_sized and free_aligned_sized at this version
+# (from upstream #174). Only the _243 aliases are listed: the names
+# themselves are exported at the base version above.
+GLIBC_2.43 {
+  global:
+    free_sized_243;
+    free_aligned_sized_243;
+} GLIBC_2.34;
+
 # C++ operator new/delete with libstdc++ versioning
 # libBIR.so and other walrus libraries request these versions, not GLIBC_2.2.5.
 # Without these, LD_PRELOAD interposition fails to capture C++ allocations,

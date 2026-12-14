@@ -303,7 +303,7 @@ One line each; the incident and measurements behind each are in [agents/conventi
 - Double-free detection needs **both** the thread-cache lane scan (the common case) and the `Span::deallocate` bitmap check, and must **drop** the second free, or `--allocated_count` underflows.
 - Never export both `name@@VER` and `name@VER` for one interposed function (the forwarder jumps to itself). List only the `_NN` alias in the version script.
 - The generated version script must be a `LINK_DEPENDS` of `smash` and `smash_noopt`, or editing it relinks nothing (`smash_testhooks` copies the property from `smash`).
-- Interposed thread hooks must be exported at the version callers bind: `pthread_create`/`pthread_exit` at the base version **and** `GLIBC_2.34`.
+- Interposed thread hooks must be exported at the version callers bind: `pthread_create`/`pthread_exit` at the base version **and** `GLIBC_2.34`. The same for any function glibc introduces at a later version than this host's (`free_sized`, `free_aligned_sized` at `GLIBC_2.43`, from upstream #174): `test_symbol_versions` sweeps only what the loaded glibc defines.
 - A thread cache must be reclaimable without the interposer (`pthread_key_t` destructor); keep both double-return guards. `newThreadCache()` can return nullptr and every caller handles it.
 - Every file-scope `extern thread_local` is `constinit`, declared and defined.
 - A thread parking on a futex checks its exit flag **before** parking, not only after a generation change.

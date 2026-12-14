@@ -92,6 +92,18 @@ has an `_NN` alias with `.symver` in `linux_syscall_wrappers.cpp`, listed alone
 in the version script (never the bare name at the same version: the self-jump
 trap); `epoll_pwait_232` is gone.
 
+**A version newer than the build host's glibc is not in that sweep.** glibc
+2.43 added C23's `free_sized` and `free_aligned_sized` at `GLIBC_2.43`;
+libsmash had them at the base version only, so a program linked against 2.43
+would call glibc's, which forward to `free()` (smash's): the block is freed,
+without the size. Both have `_243` aliases now (from upstream #174, 2026-12-14,
+which takes them from a newer alloc8 together with `pthread_create@GLIBC_2.34`
+and `reallocarray@GLIBC_2.26`; this branch has had those two as its own
+aliases and keeps its alloc8 pin). `test_symbol_versions` looks the two up by
+that version; CI's "Check versioned exports" step counts each export in the
+built library. When a new glibc versions a function libsmash defines, the
+sweep finds it only on a host that has that glibc.
+
 `test_symbol_versions` keeps it swept: in-process, from the dynamic symbol and
 version tables of every loaded object (`dl_iterate_phdr`), every function
 libsmash defines — exported or hidden — that a system library exports at a
