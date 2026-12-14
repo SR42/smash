@@ -507,6 +507,11 @@ struct SystemAllocFns {
     ReallocFn realloc = nullptr;
     MemalignFn posix_memalign = nullptr;
     MallocSizeFn malloc_size = nullptr;
+    // Set when a host allocator handed smash its own functions to use as the
+    // "system" allocator (Firefox's mozjemalloc via replace_init, see
+    // integrations/moz_replace_malloc.inc). resolve() must then never
+    // overwrite them: every pointer smash does not own belongs to that host.
+    bool pinned = false;
 
     // Find the pre-interposition original of a function by scanning the
     // __DATA,__interpose section.  Each entry is {replacement, original}.
@@ -537,6 +542,7 @@ struct SystemAllocFns {
 #endif
 
     void resolve() {
+        if (pinned) return;
         // dlsym may allocate (glibc < 2.34 callocs a dlerror record on a
         // thread's first call); with no system calloc yet that allocation is
         // served from the early arena instead of resolving again.

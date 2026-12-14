@@ -1261,6 +1261,36 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
 endif()
 
+# Firefox's replace-malloc hook (from upstream #176;
+# src/integrations/moz_replace_malloc.inc). moz_replace_host stands in for
+# mozjemalloc: the executable defines malloc and the rest itself (so it wins
+# over the preload, as Firefox's does on Linux), sends them through a table
+# backed by an allocator of its own that tags its blocks, and calls the weak
+# replace_init at first use. smash must take the table, every pointer of the
+# host's must go back to the host and none of smash's reach it, large-only
+# must leave the small sizes with the host, and a realloc across the
+# threshold must keep its data. `declined` is SMASH_MOZ_REPLACE=0.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(moz_replace_host moz_replace_host.cpp)
+  set_target_properties(moz_replace_host PROPERTIES CXX_STANDARD 20)
+  # -O2 whatever the build type: the host's malloc must jump into the table,
+  # not call it, for smash to see the allocation's real caller (the file's
+  # head says what depends on it).
+  target_compile_options(moz_replace_host PRIVATE -O2 -fno-builtin -fno-lto)
+  target_link_options(moz_replace_host PRIVATE -fno-lto)
+  # Exported from the executable, as firefox-bin exports its own, so that
+  # every library binds to the host's malloc ahead of the preload. (LTO
+  # makes the definitions local whatever --export-dynamic says.)
+  set_target_properties(moz_replace_host PROPERTIES ENABLE_EXPORTS ON
+                        INTERPROCEDURAL_OPTIMIZATION OFF)
+  target_link_libraries(moz_replace_host PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_moz_replace_full moz_replace_host TIMEOUT 60)
+  smash_add_preload_test(test_moz_replace_large_only moz_replace_host
+    ENV "SMASH_LARGE_ONLY=1" TIMEOUT 60)
+  smash_add_preload_test(test_moz_replace_declined moz_replace_host
+    ENV "SMASH_MOZ_REPLACE=0" TIMEOUT 60)
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

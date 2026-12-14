@@ -127,6 +127,10 @@
     smash_test_reopens;
     smash_test_hooks;
     smash_test_tagged_faults;
+    # Firefox's replace-malloc hook (src/integrations/moz_replace_malloc.inc):
+    # mozjemalloc looks this weak symbol up when it starts, in a build with
+    # replace-malloc enabled.
+    replace_init;
     smash_peak_info;
     smash_slab_table_info;
     smash_vma_budget_info;

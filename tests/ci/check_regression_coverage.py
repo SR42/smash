@@ -46,6 +46,7 @@ REQUIRED = [
     ("spawn and exec with arguments on cold pages",
      r"test_spawn_cold_(actions|attr|pid|busy|system|popen|exec)(_large_only)?", "linux", 14),
     ("the large-file names of wrapped functions (pread64, ...)", r"test_lfs_names.*", "linux", 2),
+    ("Firefox's replace-malloc hook", r"test_moz_replace_.*", "linux", 3),
     ("fault address with a tag (upstream #158)", r"test_tagged_fault(_large_only)?", "linux-aarch64", 2),
     ("fault signals never blocked", r"test_fault_signal_mask_.*", "linux", 7),
     ("page lock word and parking (upstream #153)", r"test_page_lock_(word|park)", "linux", 2),
