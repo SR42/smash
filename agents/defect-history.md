@@ -2258,3 +2258,66 @@ as their first allocation would wait for each other the same way; with the
 base found at thread start neither asks.
 
 Test: `test_thread_getattr` (see [tests.md](tests.md)).
+
+## A direct block grown in place was recorded larger than its mapping (fixed 2026-12-14)
+
+Found by `test_soak_external`, which failed once in a full suite run ("object
+mismatch"). In the branch since the block cache (2026-11-05); not from the
+merge of master, and not in large-only mode.
+
+**Symptom.** Full mode, Linux. A program that grows a block of 16 KiB to
+1 MiB with `realloc` dies of SIGSEGV on a page-aligned address that is not
+mapped ("Not smash memory"), or finds one page of a block holding another
+block's bytes. The same can happen to memory the program mapped itself, or a
+library did: a page of it is unmapped, or written.
+
+**Cause.** Blocks of that size are direct mappings, and a freed one is kept
+in `LargeBlockCache`, whose sizes lie on a grid of 8 steps per power of two:
+above 16 pages not every page count is on it (17 is 18, 19 is 20, 33 is 36).
+`LargeAlloc::resizeInPlace` keeps a cacheable block on the grid. It rounded
+the new page count, and then grew the mapping with `mremap` to the size
+asked for: 17 pages mapped, 18 recorded in the span. The 18th page was a
+hole or the first page of the next mapping.
+
+- The block is freed, cached as 18 pages and unmapped as 18 pages when its
+  bucket has been idle for 2 ticks: the next mapping loses its first page.
+  If that is another block, its owner faults on an unmapped address.
+- The hole that leaves is one page. A block that ends there and is grown in
+  place takes it (correctly: it is free), while the block that lost it still
+  counts it as its own: two blocks share a page, and each sees the other's
+  bytes there. That is the mismatch the soak reported: the first 4096 bytes
+  of a 7-page block held another object's pattern from its offset 8192 on.
+
+Shrinking was right (the tail is unmapped from the rounded count on), and so
+is the arena, where `tryExtendRun` takes the rounded count.
+
+**Fix.** The mapping is resized to the page count the span records, after
+the rounding (`new_bytes` in `resizeInPlace`).
+
+**Measured.** `soak_test 120 8` (two minutes, 8 threads), eight at a time,
+runs that failed:
+
+| library | tracking and kill-switch toggling on | both off |
+|---|---|---|
+| before the fix | 8 of 24 | 4 of 32 |
+| the branch before the merge of master (7fb4f15) | | 3 of 16 |
+| a binary of 2026-10-27, before the block cache | | 0 of 16 |
+| glibc, no preload | | 0 of 16 |
+| fixed | 0 of 24 | 0 of 32 |
+
+The suite's 20 s form failed about once in 65 runs, which is why it passed
+for five weeks.
+
+**What the search taught.** A bisect over the merge's commits, two batches
+of eight runs for each verdict, ended at a commit that changes two
+documentation lines: the library it called good failed 1 of 16 in the next
+two batches. At one failure in six runs, sixteen clean runs happen one time
+in twenty. What found the defect was making the failure say what it was:
+the test's check printed which bytes were wrong, what was there instead and
+the mapping around them, and a page of another object at a block's start
+means two blocks overlap.
+
+**Not covered.** Windows and macOS never grow a direct block in place.
+`SMASH_LARGE_CACHE_MB=0` has no grid, and never had the defect.
+
+Test: `test_realloc_direct` (see [tests.md](tests.md)).

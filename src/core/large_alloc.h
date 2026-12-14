@@ -544,14 +544,22 @@ public:
     // the block cannot be resized where it is: the caller copies, as every
     // realloc of a smash block used to.
     bool resizeInPlace(Span* span, size_t new_size) {
-        const size_t new_bytes = roundUp(new_size, kPageSize);
-        if (new_bytes < new_size || new_bytes / kPageSize > UINT32_MAX) return false;
-        uint32_t new_pages = static_cast<uint32_t>(new_bytes / kPageSize);
+        const size_t asked_bytes = roundUp(new_size, kPageSize);
+        if (asked_bytes < new_size || asked_bytes / kPageSize > UINT32_MAX) return false;
+        uint32_t new_pages = static_cast<uint32_t>(asked_bytes / kPageSize);
         // A cacheable block keeps its size on the cache's grid: within the
         // grid step the block just changes size, and a resize that moves it
         // takes the whole step, so the block can still be cached when freed.
         if (span->block_cacheable && new_pages <= LargeBlockCache::kMaxPages)
             new_pages = static_cast<uint32_t>(LargeBlockCache::roundPages(new_pages));
+        // What the block is resized to is what the span will record: the
+        // pages after the rounding, never the size asked for. The mapping of
+        // a direct block was grown to the size asked for: 17 pages mapped,
+        // 18 recorded, and the 18th was the next mapping's first page or a
+        // hole. The block's free unmapped it under its owner (a fault on an
+        // address that is not mapped), or the cache handed it out twice
+        // (test_realloc_direct, test_soak).
+        const size_t new_bytes = size_t{new_pages} * kPageSize;
         const uint32_t old_pages = span->page_count;
         auto* base = static_cast<char*>(span->base);
         const bool arena = vm_region_ && vm_region_->inContigArena(reinterpret_cast<uintptr_t>(base));

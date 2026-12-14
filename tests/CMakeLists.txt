@@ -2570,6 +2570,17 @@ if(NOT APPLE)
     $<TARGET_FILE:realloc_test>)
   set_tests_properties(test_realloc_large_only test_realloc_subarenas test_realloc_full PROPERTIES TIMEOUT 60)
   set_tests_properties(test_realloc_commit PROPERTIES TIMEOUT 150)
+
+  # A direct-mapped block that realloc grows where it is, to a page count
+  # off the block cache's grid: every page smash records for it must be
+  # mapped, or its free takes the next mapping's first page
+  # (tests/realloc_direct_test.cpp). Full mode: in large-only mode a block
+  # of that size is the system allocator's.
+  add_executable(realloc_direct_test realloc_direct_test.cpp)
+  set_target_properties(realloc_direct_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(realloc_direct_test PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_realloc_direct realloc_direct_test
+    ENV "SMASH_LARGE_ONLY=0" TIMEOUT 60)
 endif()
 
 # exit() leaves the compressed set compressed and the handler installed
