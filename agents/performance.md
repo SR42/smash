@@ -1800,3 +1800,54 @@ agrees** (an unused `static char[16]` is enough to make one). The step-by-
 step comparisons before this one compared larson between builds without
 that control; the results that were acted on were larger (upstream's span
 lengths: 15-25 %, in every variant).
+
+## Churn of 1-4 MiB blocks from many threads (2026-12-14, upstream #177/#178)
+
+Upstream's issue #177: each thread keeps 8 blocks of 1-4 MiB and, in a
+loop, frees one, allocates another of a random size in that range, writes
+it whole and reads a byte of every page. Upstream measured its large-only
+mode 26-56 times slower than glibc there and fixed two things (#178): its
+userfaultfd mode zero-filled a freed block with one failing ioctl per page,
+and its cache of freed blocks, which there holds arena blocks up to 8 MiB,
+had a fixed cap of 32 MiB that such a program overflows on nearly every
+free (the cap now follows the live large bytes, `SMASH_LARGE_CACHE_FRAC`).
+After it upstream is 3.4 times slower than glibc at 16 threads.
+
+**Neither cause is here**: there is no userfaultfd zero-fill, and the block
+cache holds direct mappings under `SMASH_LARGE_ALLOC_VM_THRESHOLD` only; a
+freed arena block takes the release path. So nothing of #178 is taken, and
+the workload was measured as it is (8 CPUs, 8 threads, 8 s, two rounds,
+interleaved; iterations and peak RSS):
+
+| | iterations | peak RSS | user / sys CPU |
+| --- | --- | --- | --- |
+| glibc | 72 194, 69 570 | 252, 253 MiB | 42 / 21 s |
+| `SMASH_LARGE_ONLY=1` | 27 069, 26 854 | 448, 401 MiB | 7 / 55 s |
+| the same, `SMASH_SUBARENAS=1` | 77 910, 75 937 | 337, 321 MiB | 61 / 2 s |
+| the same, `SMASH_RUN_CACHE_MIB=64` (other rounds: default 27 195, 26 733; glibc 64 005, 63 574) | 26 757, 26 761 | 595, 567 MiB | 7 / 56 s |
+
+Full mode is the same as large-only (33 932, 33 804 against 33 331, 33 683
+in 10 s; these sizes are the arena's in both).
+
+- **The default is 0.38 of glibc here, and nearly all of it is the
+  kernel**: every free gives its block's frames back (one `madvise` per
+  iteration, by count) and every allocation faults them in again, 640 pages
+  for the average block. glibc keeps the memory: its mmap threshold has
+  grown past these sizes after the first frees.
+- **`SMASH_SUBARENAS=1` is this branch's answer and it is opt-in**: a block
+  freed warm goes back to its sub-arena resident and the next allocation
+  that fits takes it, whatever its size. 1.08 of glibc, at 1.3 times its
+  peak RSS and less than the default's. Whether it should be the default
+  is a trade nobody has measured across the benchmark set (resident memory
+  up to `SMASH_DIRTY_MAX_MIB` per sub-arena for `SMASH_DIRTY_DECAY_MS`).
+- **The run cache does nothing for this workload**: it hands a run back
+  only to an allocation of the same page count, and the sizes are random.
+
+**The block cache's cap, where it does apply** (direct mappings: the same
+loop with blocks of 128 KiB to 1 MiB, 8 freed and then 8 allocated at a
+time, full mode): glibc 216 176 and 214 456 iterations; the 32 MiB cap
+550 768 and 507 800 at 61 MiB peak; `SMASH_LARGE_CACHE_MB=512` 496 784 and
+507 792 at 84 MiB. At 8 threads a larger cap buys nothing. What 192
+threads do to a fixed 32 MiB (upstream's case) cannot be measured on this
+host; the cap stays fixed until it has been.
+
