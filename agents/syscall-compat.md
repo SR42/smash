@@ -81,6 +81,7 @@ wrong** on x86-64:
 | `GLIBC_2.6` | `epoll_pwait` (exported at `GLIBC_2.3.2`, which glibc never gave it) |
 | `GLIBC_2.10`, `2.11`, `2.13` | `accept4`, `execvpe`, `prlimit64` |
 | `GLIBC_2.15` | `posix_spawn`, `posix_spawnp` |
+| `GLIBC_2.34`, `2.39` (added 2026-12-14) | `execveat`; `pidfd_spawn`, `pidfd_spawnp` |
 | `GLIBC_2.25`, `2.26` | `getrandom`, `reallocarray` |
 | `CXXABI_1.3.11` | the aligned nothrow `operator delete` and `delete[]` (alloc8 defines them; the version script hid them) |
 
@@ -523,7 +524,9 @@ Two things that follow from `open` being a function of libsmash now:
 Not covered: a path passed by a raw system call, and library calls that are
 not in the list and hand a caller's string to the kernel unread (`mount`,
 `chroot`, `mknod`, `mkfifo`, `inotify_add_watch`, `setxattr`, `acct`,
-`swapon`, `execveat`, `name_to_handle_at`). `test_path_efault*`.
+`swapon`, `name_to_handle_at`; `execveat` is wrapped since 2026-12-14, see
+"posix_spawn, system, popen and the exec calls with cold arguments").
+`test_path_efault*`.
 
 **`connect` had no wrapper**, here or upstream: a socket's path, like any
 peer address, is in the `sockaddr` the kernel copies before it does anything
@@ -1083,6 +1086,84 @@ always.
   (no atfork handler runs) is taken for a `vfork` child: nothing moves.
 - The descriptors other than `/proc/self/mem` take the lowest free numbers,
   as before.
+
+## posix_spawn, system, popen and the exec calls with cold arguments (fixed 2026-12-14)
+
+This branch's; found while looking at what a `posix_spawn` child does with
+descriptors (the section before).
+
+**`posix_spawn` and `posix_spawnp`.** glibc's child is made with
+`CLONE_VM | CLONE_VFORK`: it runs on the parent's memory. Before it reads
+the attributes and walks the file actions it has every signal blocked (the
+parent blocked them before the clone, with a system call instruction of its
+own, so `FaultSignalsKept` never sees that mask) and sets every handler to
+the default. A fault there is not delivered to smash's handler: the kernel
+kills the child. And the parent stores `*pid` with every signal blocked
+too. Measured on the library before, each on a compressed page:
+
+| What | Result |
+|---|---|
+| the list of file actions (2 actions in full mode, or 40 000) | the child dies of SIGSEGV before it runs anything; `posix_spawn` returns 0 |
+| the attributes object | the calling process dies of SIGSEGV |
+| the `pid_t` | the calling process dies of SIGSEGV |
+
+The first is what a supervisor that builds its file actions once and spawns
+from them for hours meets in full mode: the list is a small object, and its
+page goes cold between spawns.
+
+The wrapper **holds** what the child reads in user mode and what the parent
+writes, for the length of the call (`SpawnPins`, a wait pin per page:
+`pinWaitPage`, see "A thread blocked on a pthread or semaphore object"):
+the `pid_t`, the attributes, the file actions object, its list, the path of
+each `open` and `chdir` action, the program's path, `argv` and `envp` with
+their strings, and for `posix_spawnp` the process's environment (the child
+looks `PATH` up there). The child runs only while the caller is inside the
+call, so the holds end when it returns. The list's layout is glibc's
+(`spawn_int.h`: 32-byte entries, the same since 2.29).
+
+**Touching the pages before the call is not enough**, which is all the
+wrapper did for the path, `argv` and `envp` (the kernel reads those: a
+fault there is `EFAULT` and a failed spawn, not a death). A read is not a
+write: under soft-dirty it does not start a page's count again, so a page
+that is read by spawn after spawn and never written reaches its floor, and
+the read check makes it inaccessible in the middle of a child's walk. With
+a list of 500 000 actions used for one spawn after another and the floor at
+1 s, the child of the fifth spawn dies, after 2.6 s, every time
+(`test_spawn_cold_busy` with the holds taken out).
+
+`pidfd_spawn` and `pidfd_spawnp` (glibc 2.39) are the same child and are
+wrapped the same way, at `GLIBC_2.39` too.
+
+**`system()` and `popen()`** start `sh -c <command>` through glibc's own
+`posix_spawn`, not the wrapper, and the kernel reads the command line when
+the child execs. On a compressed page that is `EFAULT` in the child: the
+shell is not started. `system()` returned 127, as for a command that was
+not found; `popen()` failed with "Bad address". Both hold the command line
+until the call returns.
+
+**`execl`, `execlp`, `execle`, `fexecve`, `execveat`** had no wrapper
+(`execve`, `execv`, `execvp`, `execvpe` did): each returned `EFAULT` with
+the path or an argument on a compressed page. The three list forms collect
+their list on the stack as glibc does and go to `execve`/`execvp`;
+`fexecve` and `execveat` read their strings first. **An exec wrapper reads
+and does not hold**: a hold is taken back when the call returns, a
+successful exec does not return, and in a `vfork` child the holds are
+counts in the parent's memory, which would never go down.
+
+Not covered:
+- the window an exec wrapper leaves between its read and the kernel's (a
+  page armed for the read check in between: `EFAULT`, and the caller sees
+  the exec fail);
+- more than 64 separate runs of pages in one spawn (every string on a page
+  of its own): the rest are read before the call, not held;
+- a libc that is not glibc (the list of file actions is not walked);
+- `execv*` through a raw system call.
+
+(A `vfork` child of the program's own is not this case: it has the
+parent's handlers and mask, its faults are restored like a thread's, and
+its exec goes through the exec wrappers.)
+
+`test_spawn_cold_*`.
 
 ## Kernel-side access the handler cannot see (2026-10-29, documented, not fixed)
 

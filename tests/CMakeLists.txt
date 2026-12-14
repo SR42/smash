@@ -1214,6 +1214,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# posix_spawn with its file actions, attributes or pid_t on pages that have
+# gone cold. glibc's child shares the parent's memory and runs with every
+# signal blocked and at its default: a fault there kills it, so the wrapper
+# holds what the child reads (and what the parent writes) for the length of
+# the call. `busy` is the case that tells holding from touching beforehand.
+# And the calls that handed a caller's string to execve unread: system(),
+# popen(), execl/execlp/execle, fexecve, execveat. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(spawn_cold_test spawn_cold_test.cpp)
+  set_target_properties(spawn_cold_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(spawn_cold_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_sc_case actions attr pid busy pidfd system popen exec)
+    foreach(_sc_lo 0 1)
+      set(_sc_name test_spawn_cold_${_sc_case})
+      if(_sc_lo)
+        set(_sc_name test_spawn_cold_${_sc_case}_large_only)
+      endif()
+      smash_add_preload_test(${_sc_name} spawn_cold_test
+        ARGS ${_sc_case}
+        ENV "SMASH_LARGE_ONLY=${_sc_lo}" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 120)
+    endforeach()
+  endforeach()
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

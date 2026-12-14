@@ -371,12 +371,23 @@
     execv;
     execvp;
     execvpe;
+    execl;
+    execlp;
+    execle;
+    fexecve;
+    execveat;
 
     # posix_spawn / posix_spawnp — Python 3.8+'s subprocess module uses
     # these (default when close_fds=True) instead of fork+exec. Same
     # warm-then-call pattern as execve.
     posix_spawn;
     posix_spawnp;
+    # The same child: pidfd_spawn (glibc 2.39), and the command line of
+    # system() and popen(), which glibc hands to its own posix_spawn.
+    pidfd_spawn;
+    pidfd_spawnp;
+    system;
+    popen;
 
     # TBB scalable_allocator interposition
     # Allows Smash to manage TBB's memory allocations by intercepting its
@@ -692,7 +703,16 @@ GLIBC_2.34 {
     # The descriptors smash keeps open (util/fd_guard.h).
     close_range_234;
     closefrom_234;
+    execveat_234;
 } GLIBC_2.32;
+
+# glibc 2.39 added pidfd_spawn and pidfd_spawnp at this version. Only the
+# _239 aliases are listed: the names are exported at the base version above.
+GLIBC_2.39 {
+  global:
+    pidfd_spawn_239;
+    pidfd_spawnp_239;
+} GLIBC_2.34;
 
 # glibc 2.43 added C23's free_sized and free_aligned_sized at this version
 # (from upstream #174). Only the _243 aliases are listed: the names
@@ -701,7 +721,7 @@ GLIBC_2.43 {
   global:
     free_sized_243;
     free_aligned_sized_243;
-} GLIBC_2.34;
+} GLIBC_2.39;
 
 # C++ operator new/delete with libstdc++ versioning
 # libBIR.so and other walrus libraries request these versions, not GLIBC_2.2.5.

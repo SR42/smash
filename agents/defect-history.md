@@ -2384,3 +2384,32 @@ covered: [syscall-compat.md](syscall-compat.md), "The program closes a
 descriptor of smash's, or takes its number".
 
 **Test.** `test_fd_guard_{loop,range,from,raw,dup2,dup3,forkdup,vforkdup}[_large_only]`.
+
+## posix_spawn with cold file actions: the child died before it ran (fixed 2026-12-14)
+
+This branch's find; in the branch and upstream for as long as `posix_spawn`
+has been wrapped (the wrapper read the path, `argv` and `envp`, and nothing
+else).
+
+**Symptom.** `posix_spawn` returns 0 and the child is reaped dead of
+SIGSEGV, having run nothing; or the calling process dies of SIGSEGV inside
+`posix_spawn`. `system()` returns 127 for a command that exists, `popen()`
+fails with "Bad address", `execl`/`execlp`/`execle`/`fexecve`/`execveat`
+return `EFAULT`.
+
+**Cause.** glibc's spawn child runs on the parent's memory with every
+signal blocked and at its default, and the parent stores `*pid` with every
+signal blocked: a fault on a compressed or armed page there is not
+delivered, the kernel kills. The file actions, the attributes and the
+`pid_t` were never looked at. `system()` and `popen()` use glibc's internal
+`posix_spawn` and hand the command line to the kernel unread; the list
+forms of exec and `fexecve`/`execveat` had no wrapper.
+
+**Fix.** The spawn wrappers (`pidfd_spawn` too) hold every page the child
+reads and the parent writes for the length of the call (`SpawnPins`, wait
+pins); `system()` and `popen()` hold the command line; the missing exec
+calls are wrapped and read their strings first. Details:
+[syscall-compat.md](syscall-compat.md), "posix_spawn, system, popen and the
+exec calls with cold arguments".
+
+**Test.** `test_spawn_cold_{actions,attr,pid,busy,pidfd,system,popen,exec}[_large_only]`.

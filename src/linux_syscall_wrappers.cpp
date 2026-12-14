@@ -3345,6 +3345,9 @@ __asm__(".symver __fxstatat64_24,__fxstatat64@GLIBC_2.4");
 __asm__(".symver epoll_pwait_26,epoll_pwait@GLIBC_2.6");
 __asm__(".symver accept4_210,accept4@GLIBC_2.10");
 __asm__(".symver execvpe_211,execvpe@GLIBC_2.11");
+__asm__(".symver execveat_234,execveat@GLIBC_2.34");
+__asm__(".symver pidfd_spawn_239,pidfd_spawn@GLIBC_2.39");
+__asm__(".symver pidfd_spawnp_239,pidfd_spawnp@GLIBC_2.39");
 __asm__(".symver prlimit64_213,prlimit64@GLIBC_2.13");
 __asm__(".symver getxattr_23,getxattr@GLIBC_2.3");
 __asm__(".symver lgetxattr_23,lgetxattr@GLIBC_2.3");
@@ -3587,10 +3590,184 @@ SMASH_VISIBLE int execvpe(const char* file, char* const argv[], char* const envp
     return real_execvpe(file, argv, envp);
 }
 
+// The exec calls the wrappers above did not see. execl, execlp and execle
+// collect their list on the stack and make the system call inside glibc;
+// fexecve and execveat are entries of their own. With the path or an
+// argument on a compressed page each returned EFAULT. The lists are
+// collected here the same way and handed to the wrappers above.
+#define SMASH_COLLECT_EXEC_ARGS(argv, arg, ap)                                         \
+    size_t n_args_ = 0;                                                                \
+    va_start(ap, arg);                                                                 \
+    for (const char* a_ = arg; a_; a_ = va_arg(ap, const char*)) ++n_args_;            \
+    va_end(ap);                                                                        \
+    char** const argv = static_cast<char**>(__builtin_alloca((n_args_ + 1) * sizeof(char*))); \
+    va_start(ap, arg);                                                                 \
+    {                                                                                  \
+        size_t i_ = 0;                                                                 \
+        for (const char* a_ = arg; a_; a_ = va_arg(ap, const char*)) argv[i_++] = const_cast<char*>(a_); \
+        argv[n_args_] = nullptr;                                                       \
+    }
+
+SMASH_VISIBLE int execl(const char* path, const char* arg, ...) {
+    va_list ap;
+    SMASH_COLLECT_EXEC_ARGS(argv, arg, ap)
+    va_end(ap);
+    return execve(path, argv, environ);
+}
+
+SMASH_VISIBLE int execlp(const char* file, const char* arg, ...) {
+    va_list ap;
+    SMASH_COLLECT_EXEC_ARGS(argv, arg, ap)
+    va_end(ap);
+    return execvp(file, argv);
+}
+
+SMASH_VISIBLE int execle(const char* path, const char* arg, ...) {
+    va_list ap;
+    SMASH_COLLECT_EXEC_ARGS(argv, arg, ap)
+    char* const* const envp = va_arg(ap, char* const*);   // after the list's null
+    va_end(ap);
+    return execve(path, argv, envp);
+}
+
+SMASH_VISIBLE int fexecve(int fd, char* const argv[], char* const envp[]) {
+    using fn_t = int(*)(int, char* const[], char* const[]);
+    SMASH_LAZY_RESOLVE(fn_t, fexecve);
+    warm_argv(argv);
+    warm_argv(envp);
+    if (!real_fexecve) return syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
+    return real_fexecve(fd, argv, envp);
+}
+
+SMASH_VISIBLE int execveat(int dirfd, const char* pathname, char* const argv[], char* const envp[], int flags) {
+    using fn_t = int(*)(int, const char*, char* const[], char* const[], int);
+    SMASH_LAZY_RESOLVE(fn_t, execveat);
+    warm_str(pathname);
+    warm_argv(argv);
+    warm_argv(envp);
+    if (!real_execveat) return syscall(SYS_execveat, dirfd, pathname, argv, envp, flags);
+    return real_execveat(dirfd, pathname, argv, envp, flags);
+}
+
 // posix_spawn / posix_spawnp — Python's subprocess uses these by default
-// since 3.8 when close_fds is True. Same warming pattern as execve.
-struct posix_spawn_file_actions_t_opaque;
-struct posix_spawnattr_t_opaque;
+// since 3.8 when close_fds is True.
+//
+// Warming is not enough here. glibc's child shares this memory, has every
+// signal blocked and sets every handler to the default before it reads the
+// attributes and walks the file actions, and the parent stores *pid with
+// every signal blocked too: a fault there is not delivered to smash's
+// handler, the kernel kills the process that took it. A list of file
+// actions built once and used for every spawn, once its page had been
+// compressed, gave a child dead of SIGSEGV before it ran, and posix_spawn
+// returned 0. And a page that was touched before the call can be made
+// inaccessible during it (the read check arms a page at its floor, and a
+// read is not a write: the touch does not start the page's count again).
+// So everything the child reads in user mode, and the pid, is held for the
+// length of the call, as a blocked thread's futex word is (wait_pin.h): the
+// child runs only while this thread is inside the call.
+namespace {
+class SpawnPins {
+public:
+    SpawnPins() = default;
+    SpawnPins(const SpawnPins&) = delete;
+    SpawnPins& operator=(const SpawnPins&) = delete;
+    ~SpawnPins() {
+        if (!nruns_) return;
+        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
+        if (!unpin) return;
+        for (int r = 0; r < nruns_; ++r)
+            for (size_t k = 0; k < run_[r].n; ++k) unpin(run_[r].first + k);
+    }
+    // Every page of [p, p+len) that is smash's: held, and accessible now.
+    void add(const void* p, size_t len, bool written = false) {
+        if (!p || !len || !smash::waitpin::onSmashMemory(p, len)) return;
+        const smash::WaitPinFn pin = smash::g_smash_wait_pin.load(std::memory_order_acquire);
+        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
+        const auto lo = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t hi = lo + len - 1;
+        for (uintptr_t a = lo;;) {
+            size_t idx = 0;
+            if (pin && unpin && pin(a, &idx) && !note(idx)) unpin(idx);
+            // In user mode, once: a page that is ACTIVE can still have a
+            // protection on it from before the hold (pinWaitPage), and where
+            // the holds are switched off (SMASH_WAIT_PIN=0) or the table
+            // below is full, this is all there is.
+            if (written) smash::vm::touchByteWritable(a);
+            else (void)*reinterpret_cast<const volatile char*>(a);
+            const uintptr_t next = (a | (smash::kPageSize - 1)) + 1;
+            if (next > hi || next < a) break;
+            a = next;
+        }
+    }
+    void str(const char* s) {
+        if (s && smash::waitpin::onSmashMemory(s, 1)) add(s, strlen(s) + 1);
+    }
+    void strv(char* const* v) {
+        if (!v) return;
+        size_t n = 0;
+        while (v[n]) ++n;
+        add(v, (n + 1) * sizeof(char*));
+        for (size_t i = 0; i < n; ++i) str(v[i]);
+    }
+
+private:
+    // Runs of consecutive page indices: a list of any length is one run.
+    bool note(size_t idx) {
+        if (nruns_ && run_[nruns_ - 1].first + run_[nruns_ - 1].n == idx) {
+            ++run_[nruns_ - 1].n;
+            return true;
+        }
+        if (nruns_ > 0 && idx >= run_[nruns_ - 1].first && idx < run_[nruns_ - 1].first + run_[nruns_ - 1].n) {
+            // The page the run ends on, again (two strings on one page):
+            // one hold is enough, and it is the run's.
+            return false;
+        }
+        if (nruns_ == kRuns) return false;
+        run_[nruns_++] = {idx, 1};
+        return true;
+    }
+    static constexpr int kRuns = 64;
+    struct Run { size_t first, n; };
+    Run run_[kRuns];
+    int nruns_ = 0;
+};
+
+// What glibc's child reads of a posix_spawn_file_actions_t (spawn_int.h;
+// the same since 2.29, and before it for the tags below 3): the object,
+// its list of 32-byte entries, and the path of an open (tag 2, pointer at
+// 16) or chdir (tag 3, pointer at 8) entry.
+void pinSpawnActions(SpawnPins& pins, const void* file_actions) {
+    if (!file_actions) return;
+    pins.add(file_actions, 80);
+#ifdef __GLIBC__
+    const int used = *(static_cast<const int*>(file_actions) + 1);
+    const char* const list = *reinterpret_cast<const char* const*>(static_cast<const char*>(file_actions) + 8);
+    if (used <= 0 || used > (1 << 24) || !list) return;
+    pins.add(list, static_cast<size_t>(used) * 32);
+    for (int i = 0; i < used; ++i) {
+        const char* const e = list + static_cast<size_t>(i) * 32;
+        const int tag = *reinterpret_cast<const int*>(e);
+        if (tag == 2) pins.str(*reinterpret_cast<const char* const*>(e + 16));
+        else if (tag == 3) pins.str(*reinterpret_cast<const char* const*>(e + 8));
+    }
+#endif
+}
+
+void pinSpawnArgs(SpawnPins& pins, pid_t* pid, const char* path, const void* file_actions, const void* attrp,
+                  char* const argv[], char* const envp[], bool search_path) {
+    // What kills first: the parent's store, then what the child reads
+    // before it execs. The strings last: the kernel reads those (EFAULT,
+    // and posix_spawn fails), except that posix_spawnp's child reads the
+    // name, and PATH out of this process's environment.
+    pins.add(pid, sizeof(pid_t), true);
+    pins.add(attrp, 336);   // sizeof(posix_spawnattr_t); <spawn.h> would declare the functions defined here
+    pinSpawnActions(pins, file_actions);
+    pins.str(path);
+    pins.strv(argv);
+    pins.strv(envp);
+    if (search_path && environ != envp) pins.strv(environ);
+}
+}  // namespace
 
 SMASH_VISIBLE int posix_spawn(pid_t* pid, const char* path,
                                const void* file_actions,
@@ -3599,10 +3776,9 @@ SMASH_VISIBLE int posix_spawn(pid_t* pid, const char* path,
     using fn_t = int(*)(pid_t*, const char*, const void*, const void*,
                         char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, posix_spawn);
-    warm_str(path);
-    warm_argv(argv);
-    warm_argv(envp);
     if (!real_posix_spawn) return ENOSYS;
+    SpawnPins pins;
+    pinSpawnArgs(pins, pid, path, file_actions, attrp, argv, envp, false);
     return real_posix_spawn(pid, path, file_actions, attrp, argv, envp);
 }
 
@@ -3613,11 +3789,62 @@ SMASH_VISIBLE int posix_spawnp(pid_t* pid, const char* file,
     using fn_t = int(*)(pid_t*, const char*, const void*, const void*,
                         char* const[], char* const[]);
     SMASH_LAZY_RESOLVE(fn_t, posix_spawnp);
-    warm_str(file);
-    warm_argv(argv);
-    warm_argv(envp);
     if (!real_posix_spawnp) return ENOSYS;
+    SpawnPins pins;
+    pinSpawnArgs(pins, pid, file, file_actions, attrp, argv, envp, true);
     return real_posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+}
+
+// pidfd_spawn / pidfd_spawnp (glibc 2.39): posix_spawn with a pidfd for the
+// child. The same child, and the same store with every signal blocked.
+SMASH_VISIBLE int pidfd_spawn(int* pidfd, const char* path, const void* file_actions, const void* attrp,
+                              char* const argv[], char* const envp[]) {
+    using fn_t = int(*)(int*, const char*, const void*, const void*, char* const[], char* const[]);
+    SMASH_LAZY_RESOLVE(fn_t, pidfd_spawn);
+    if (!real_pidfd_spawn) return ENOSYS;
+    SpawnPins pins;
+    pinSpawnArgs(pins, pidfd, path, file_actions, attrp, argv, envp, false);
+    return real_pidfd_spawn(pidfd, path, file_actions, attrp, argv, envp);
+}
+
+SMASH_VISIBLE int pidfd_spawnp(int* pidfd, const char* file, const void* file_actions, const void* attrp,
+                               char* const argv[], char* const envp[]) {
+    using fn_t = int(*)(int*, const char*, const void*, const void*, char* const[], char* const[]);
+    SMASH_LAZY_RESOLVE(fn_t, pidfd_spawnp);
+    if (!real_pidfd_spawnp) return ENOSYS;
+    SpawnPins pins;
+    pinSpawnArgs(pins, pidfd, file, file_actions, attrp, argv, envp, true);
+    return real_pidfd_spawnp(pidfd, file, file_actions, attrp, argv, envp);
+}
+
+// system() and popen() start "sh -c <command>" through glibc's own
+// posix_spawn, which is not the wrapper above, and the kernel reads the
+// command line when the child execs: on a compressed page that is EFAULT in
+// the child, the shell is not started, and system() returns 127 as for a
+// command that was not found. The command line is held until the call
+// returns (the child has exec'd by then; system() also waits for it).
+SMASH_VISIBLE int system(const char* command) {
+    using fn_t = int(*)(const char*);
+    SMASH_LAZY_RESOLVE(fn_t, system);
+    if (!real_system) {
+        errno = ENOSYS;
+        return -1;
+    }
+    SpawnPins pins;
+    pins.str(command);
+    return real_system(command);
+}
+
+SMASH_VISIBLE FILE* popen(const char* command, const char* type) {
+    using fn_t = FILE*(*)(const char*, const char*);
+    SMASH_LAZY_RESOLVE(fn_t, popen);
+    if (!real_popen) {
+        errno = ENOSYS;
+        return nullptr;
+    }
+    SpawnPins pins;
+    pins.str(command);
+    return real_popen(command, type);
 }
 
 // ── Versioned aliases for wrappers glibc versions above the base ────────────
@@ -3653,6 +3880,17 @@ SMASH_VISIBLE int accept4_210(int sockfd, struct sockaddr* addr, socklen_t* addr
 }
 SMASH_VISIBLE int execvpe_211(const char* file, char* const argv[], char* const envp[]) {
     return execvpe(file, argv, envp);
+}
+SMASH_VISIBLE int execveat_234(int dirfd, const char* pathname, char* const argv[], char* const envp[], int flags) {
+    return execveat(dirfd, pathname, argv, envp, flags);
+}
+SMASH_VISIBLE int pidfd_spawn_239(int* pidfd, const char* path, const void* file_actions, const void* attrp,
+                                  char* const argv[], char* const envp[]) {
+    return pidfd_spawn(pidfd, path, file_actions, attrp, argv, envp);
+}
+SMASH_VISIBLE int pidfd_spawnp_239(int* pidfd, const char* file, const void* file_actions, const void* attrp,
+                                   char* const argv[], char* const envp[]) {
+    return pidfd_spawnp(pidfd, file, file_actions, attrp, argv, envp);
 }
 SMASH_VISIBLE int prlimit64_213(pid_t pid, enum __rlimit_resource resource,
                                 const struct rlimit64* new_limit, struct rlimit64* old_limit) {

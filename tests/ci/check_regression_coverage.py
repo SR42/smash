@@ -42,6 +42,9 @@ REQUIRED = [
     ("SIGSYS on smash's threads (upstream #163)", r"test_seccomp_trap(_large_only)?", "linux", 2),
     ("calls a system call filter forbids (upstream #176)", r"test_seccomp_socket_.*", "linux", 6),
     ("smash's descriptors closed or taken by the program", r"test_fd_guard_.*", "linux", 16),
+    # (not pidfd: it needs glibc 2.39 and skips below that)
+    ("spawn and exec with arguments on cold pages",
+     r"test_spawn_cold_(actions|attr|pid|busy|system|popen|exec)(_large_only)?", "linux", 14),
     ("fault address with a tag (upstream #158)", r"test_tagged_fault(_large_only)?", "linux-aarch64", 2),
     ("fault signals never blocked", r"test_fault_signal_mask_.*", "linux", 7),
     ("page lock word and parking (upstream #153)", r"test_page_lock_(word|park)", "linux", 2),
