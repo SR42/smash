@@ -152,4 +152,141 @@ AppLoop:
 end process;
 
 end algorithm; *)
+\* BEGIN TRANSLATION (chksum(pcal) = "ce9483b4" /\ chksum(tla) = "2df1e63d")
+VARIABLES pc, state, pageProt, coldCount, hasBlob, tick, workersCreated, 
+          justCreated
+
+(* define statement *)
+TlsFaultCount == Cardinality({p \in TlsPages : pageProt[p] = "PROT_NONE"})
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ThreadCreateSafe ==
+    justCreated => (TlsFaultCount <= MaxFaultable)
+
+SafetyInv == ThreadCreateSafe
+
+VARIABLE target
+
+vars == << pc, state, pageProt, coldCount, hasBlob, tick, workersCreated, 
+           justCreated, target >>
+
+ProcSet == {"compressor"} \cup {"app"}
+
+Init == (* Global variables *)
+        /\ state = [p \in Pages |-> "ACTIVE"]
+        /\ pageProt = [p \in Pages |-> "PROT_RW"]
+        /\ coldCount = [p \in Pages |-> 0]
+        /\ hasBlob = [p \in Pages |-> FALSE]
+        /\ tick = 0
+        /\ workersCreated = PreCreateWorkers
+        /\ justCreated = FALSE
+        (* Process AppThread *)
+        /\ target = 1
+        /\ pc = [self \in ProcSet |-> CASE self = "compressor" -> "CompressorLoop"
+                                        [] self = "app" -> "AppLoop"]
+
+CompressorLoop == /\ pc["compressor"] = "CompressorLoop"
+                  /\ pc' = [pc EXCEPT !["compressor"] = "Phase2"]
+                  /\ UNCHANGED << state, pageProt, coldCount, hasBlob, tick, 
+                                  workersCreated, justCreated, target >>
+
+Phase2 == /\ pc["compressor"] = "Phase2"
+          /\ \E p \in Pages:
+               IF state[p] = "ACTIVE" /\ coldCount[p] >= ColdThreshold
+                  THEN /\ state' = [state EXCEPT ![p] = "COMPRESSED"]
+                       /\ hasBlob' = [hasBlob EXCEPT ![p] = TRUE]
+                  ELSE /\ TRUE
+                       /\ UNCHANGED << state, hasBlob >>
+          /\ pc' = [pc EXCEPT !["compressor"] = "MaybeCreateWorker"]
+          /\ UNCHANGED << pageProt, coldCount, tick, workersCreated, 
+                          justCreated, target >>
+
+MaybeCreateWorker == /\ pc["compressor"] = "MaybeCreateWorker"
+                     /\ IF ~workersCreated /\ (\E p \in Pages : pageProt[p] = "PROT_NONE")
+                           THEN /\ workersCreated' = TRUE
+                                /\ justCreated' = TRUE
+                           ELSE /\ justCreated' = FALSE
+                                /\ UNCHANGED workersCreated
+                     /\ pc' = [pc EXCEPT !["compressor"] = "DeferredSweep"]
+                     /\ UNCHANGED << state, pageProt, coldCount, hasBlob, tick, 
+                                     target >>
+
+DeferredSweep == /\ pc["compressor"] = "DeferredSweep"
+                 /\ pageProt' = [p \in Pages |-> IF state[p] = "COMPRESSED"
+                                                 THEN "PROT_NONE"
+                                                 ELSE pageProt[p]]
+                 /\ pc' = [pc EXCEPT !["compressor"] = "AdvanceTick"]
+                 /\ UNCHANGED << state, coldCount, hasBlob, tick, 
+                                 workersCreated, justCreated, target >>
+
+AdvanceTick == /\ pc["compressor"] = "AdvanceTick"
+               /\ IF tick < ColdThreshold + 3
+                     THEN /\ tick' = tick + 1
+                     ELSE /\ TRUE
+                          /\ tick' = tick
+               /\ justCreated' = FALSE
+               /\ coldCount' = [p \in Pages |-> IF state[p] = "ACTIVE"
+                                                THEN IF coldCount[p] < ColdThreshold + 1
+                                                     THEN coldCount[p] + 1
+                                                     ELSE coldCount[p]
+                                                ELSE coldCount[p]]
+               /\ pc' = [pc EXCEPT !["compressor"] = "CompressorLoop"]
+               /\ UNCHANGED << state, pageProt, hasBlob, workersCreated, 
+                               target >>
+
+Compressor == CompressorLoop \/ Phase2 \/ MaybeCreateWorker
+                 \/ DeferredSweep \/ AdvanceTick
+
+AppLoop == /\ pc["app"] = "AppLoop"
+           /\ \E p \in Pages:
+                target' = p
+           /\ pc' = [pc EXCEPT !["app"] = "AppAccess"]
+           /\ UNCHANGED << state, pageProt, coldCount, hasBlob, tick, 
+                           workersCreated, justCreated >>
+
+AppAccess == /\ pc["app"] = "AppAccess"
+             /\ IF pageProt[target] = "PROT_NONE" /\ state[target] = "COMPRESSED"
+                   THEN /\ state' = [state EXCEPT ![target] = "ACTIVE"]
+                        /\ pageProt' = [pageProt EXCEPT ![target] = "PROT_RW"]
+                        /\ hasBlob' = [hasBlob EXCEPT ![target] = FALSE]
+                        /\ UNCHANGED coldCount
+                   ELSE /\ IF pageProt[target] \in {"PROT_RW", "PROT_READ"}
+                              THEN /\ coldCount' = [coldCount EXCEPT ![target] = 0]
+                              ELSE /\ TRUE
+                                   /\ UNCHANGED coldCount
+                        /\ UNCHANGED << state, pageProt, hasBlob >>
+             /\ pc' = [pc EXCEPT !["app"] = "AppLoop"]
+             /\ UNCHANGED << tick, workersCreated, justCreated, target >>
+
+AppThread == AppLoop \/ AppAccess
+
+Next == Compressor \/ AppThread
+
+Spec == /\ Init /\ [][Next]_vars
+        /\ WF_vars(Compressor)
+        /\ WF_vars(AppThread)
+
+\* END TRANSLATION 
 ===============================================================================

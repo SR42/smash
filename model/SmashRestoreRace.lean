@@ -138,7 +138,7 @@ def stepFUnlock (s : State) : State :=
     staleRead if the backing disagrees with the logical value. -/
 def stepReaderLoad (s : State) : State :=
   if s.prot = Prot.RW then
-    { s with staleRead := s.staleRead || (s.backingVal != s.pageVal) }
+    { s with staleRead := s.staleRead || decide (s.backingVal ≠ s.pageVal) }
   else s
 
 -- ── Safety invariant ─────────────────────────────────────────────────────────
@@ -277,14 +277,13 @@ theorem split_breaks_coherent :
     This is the counterexample TLC produces for SmashRestoreRace_split_buggy. -/
 theorem split_violates_nostaleread :
     ¬ NoStaleRead (stepReaderLoad splitWindowState) := by
-  simp [NoStaleRead, stepReaderLoad, splitWindowState, stepFSplitProtect,
-        stepFaultBeginV, stepCompress, init]
+  unfold NoStaleRead; decide
 
 /-- For contrast: the same reader load in the atomic restore's post-state does
     NOT violate NoStaleRead (the whole point of why old models missed the bug). -/
 theorem atomic_no_violation :
     NoStaleRead (stepReaderLoad (stepFAtomic (stepFaultBeginV Variant.atomic (stepCompress init)))) := by
-  simp [NoStaleRead, stepReaderLoad, stepFAtomic, stepFaultBeginV, stepCompress, init]
+  unfold NoStaleRead; decide
 
 /-- And procmem: a reader load right after the window-equivalent point is safe
     because the flip to RW only happens after backing is populated. -/
@@ -292,5 +291,10 @@ theorem procmem_no_violation :
     NoStaleRead (stepReaderLoad
       (stepFProcmemProtect (stepFProcmemWrite
         (stepFaultBeginV Variant.procmem (stepCompress init))))) := by
-  simp [NoStaleRead, stepReaderLoad, stepFProcmemProtect, stepFProcmemWrite,
-        stepFaultBeginV, stepCompress, init]
+  unfold NoStaleRead; decide
+
+#print axioms inv_implies_nostaleread
+#print axioms split_violates_nostaleread
+#print axioms atomic_no_violation
+#print axioms procmem_no_violation
+#print axioms reader_preserves_inv

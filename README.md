@@ -172,6 +172,14 @@ projected, 52.5 % measured) and on memcached (62.5 %, 61.5 %), and 17 points low
 glibc's. Observe mode was 2.0, 1.5 and 0.5 points high on the same three. See
 [agents/estimator.md](agents/estimator.md) for what each does and does not capture.
 
+**Formal models.** `model/` holds upstream's TLA+ models and Lean 4 proofs of the page state machine
+and of races that caused real bugs: a restore against a third thread, `fork()` against a restore in
+flight, the snapshot under deferred reclaim, the fork pause. They are upstream's and describe
+upstream's code. They have not been run on this branch, and they do not cover what differs here (the
+read check's arming, the release that takes no page lock, the kill switch, the thread id as a page
+lock's token, the userfaultfd MOVE path, which this branch does not have). No proof ties the C++ to
+the models, there or here. See [model/README.md](model/README.md).
+
 ## Options worth knowing
 
 Everything below is optional; the defaults are what the results above use.

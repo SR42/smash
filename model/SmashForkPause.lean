@@ -204,3 +204,8 @@ theorem buggy_not_safe : ¬ Safe buggyTrace := by
   intro h; exact h buggy_reachable_violates
 
 end SmashForkPause
+
+#print axioms SmashForkPause.wfp_implies_safe
+#print axioms SmashForkPause.reachable_safe
+#print axioms SmashForkPause.buggy_reachable_violates
+#print axioms SmashForkPause.buggy_not_safe
