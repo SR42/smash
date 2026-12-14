@@ -1144,6 +1144,27 @@ foreach(_tf_lo 0 1)
   set_tests_properties(${_tf_name} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# A thread of smash's must not block SIGSYS (from upstream #163): a seccomp
+# filter that answers a system call with SECCOMP_RET_TRAP has its SIGSYS
+# handler emulate the call, and a trap on a thread that blocks SIGSYS is
+# delivered with the default action, which ends the process (every Firefox
+# content process under the preload: its sandbox brokers openat, and smash's
+# threads open /proc files). The test reads every thread's mask first, then
+# installs such a filter for openat and lets the compressor run. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(seccomp_trap_test seccomp_trap_test.cpp)
+  set_target_properties(seccomp_trap_test PROPERTIES CXX_STANDARD 20)
+  foreach(_st_lo 0 1)
+    set(_st_name test_seccomp_trap)
+    if(_st_lo)
+      set(_st_name test_seccomp_trap_large_only)
+    endif()
+    smash_add_preload_test(${_st_name} seccomp_trap_test
+      ENV "SMASH_LARGE_ONLY=${_st_lo}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      TIMEOUT 60)
+  endforeach()
+endif()
+
 # Restore atomicity (from upstream #156, where it is macOS only; this branch
 # runs it on Linux too): a page restored from its compressed blob must not
 # become accessible before its contents are in place. Preloads

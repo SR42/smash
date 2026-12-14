@@ -29,6 +29,7 @@
 #include "../util/exit_guard.h"
 #include "../util/park.h"
 #include "../util/thread_stack.h"
+#include "../util/thread_signals.h"
 
 #include <algorithm>
 #include <atomic>
@@ -320,21 +321,9 @@ class VmRegion {
 
     static void* decommitThreadEntry(void* arg) {
         enterSmashThread();   // before anything here can allocate
-        // Block asynchronous signals so a process-directed signal (e.g. an
-        // app's shutdown SIGUSR2/SIGTERM) is never absorbed by this smash
-        // background thread instead of reaching a host application thread.
-        // SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL left unblocked (synchronous /
-        // fatal). Mirrors CompressorThread::blockAsyncSignalsOnSelf().
-        {
-            sigset_t set;
-            sigfillset(&set);
-            sigdelset(&set, SIGSEGV);
-            sigdelset(&set, SIGBUS);
-            sigdelset(&set, SIGABRT);
-            sigdelset(&set, SIGFPE);
-            sigdelset(&set, SIGILL);
-            pthread_sigmask(SIG_BLOCK, &set, nullptr);
-        }
+        // Asynchronous signals blocked, synchronous ones (SIGSYS among
+        // them) not: util/thread_signals.h, from upstream #163.
+        blockAsyncSignalsOnSmashThread();
         // Not an application thread: the process-exit guard must not count
         // this one as a reason to keep the process alive (util/exit_guard.h).
         exit_guard::ThreadRegistration exit_reg;
