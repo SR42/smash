@@ -438,6 +438,8 @@ class CompressorThread {
     uint32_t* hold_ = nullptr;
     uint32_t hold_gen_ = 0;             // 0..255, one more in a fork child
     std::atomic<bool> hold_on_{false};
+    void (*test_snapshot_gap_)(void*, size_t) = nullptr;   // setTestSnapshotGap
+    void* test_snapshot_gap_arg_ = nullptr;
     // A reason bit has been set (holdRange): what a free looks at. Not
     // hold_on_, which the first thread to wait on a heap object sets in
     // most programs with threads, and a free has nothing to do for a count.
@@ -5424,11 +5426,28 @@ private:
             // waits for the TLB shootdown ack from that core. Circular wait.
             // Re-check state after re-locking (page may have been freed).
             locks_->unlock(page_idx);
+            if (test_snapshot_gap_) [[unlikely]] test_snapshot_gap_(test_snapshot_gap_arg_, page_idx);
             vm::protectPages(page_addr, kPageSize, true, false);  // PROT_READ
             locks_->lock(page_idx);
             if (states_->get(page_idx) != PageState::COMPRESSING) {
                 // State changed while unlocked — abort
                 vm::protectPages(page_addr, kPageSize, true, true);  // restore PROT_RW
+                locks_->unlock(page_idx);
+                return false;
+            }
+            // A waiter that pinned the page while the lock was down found
+            // it COMPRESSING, and its settle waited for nothing: the lock
+            // was free (pinSettle). The look at the hold after the claim was
+            // before that, so here is another, or a page a thread is blocked
+            // on in the kernel is compressed under it (from upstream #176's
+            // model of its own pins, which found the same gap there; it
+            // moves the mprotect under the lock instead).
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (hold_on_.load(std::memory_order_relaxed) && held(page_idx)) [[unlikely]] {
+                vm::protectPages(page_addr, kPageSize, true, true);  // PROT_RW
+                if (cfg_tick_page_budget_) tick_reserved_.fetch_sub(1, std::memory_order_relaxed);
+                cold_count_[page_idx] = 0;
+                states_->set(page_idx, back);
                 locks_->unlock(page_idx);
                 return false;
             }
@@ -16152,6 +16171,13 @@ public:
             if (__atomic_compare_exchange_n(&hold_[i], &w, nw, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
                 break;
         }
+    }
+    // Test hook: called where the non-deferred compressPage has let the
+    // page's lock go for its snapshot's mprotect (a member, not a static:
+    // the unit tests run more than one compressor in a process).
+    void setTestSnapshotGap(void (*fn)(void*, size_t), void* arg) {
+        test_snapshot_gap_arg_ = arg;
+        test_snapshot_gap_ = fn;
     }
     // Test hook: threads waiting on page i now.
     uint32_t waitPins(size_t i) const {

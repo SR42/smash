@@ -931,6 +931,117 @@ static void testWaitPins() {
     close(g_wp_pipe[1]);
 }
 
+// A pin taken while the non-deferred compressPage has let the page's lock go
+// for its snapshot's mprotect (SMASH_DEFERRED_RECLAIM=0). The pin finds the
+// page COMPRESSING and the lock free, so its settle waits for nothing; the
+// compression must see the hold when it has the lock again and leave the
+// page. Before the re-check the pinned page was compressed and made
+// inaccessible, and stayed so for as long as the pin: what a thread blocked
+// in the kernel on it then meets is EFAULT. (From upstream #176's model of
+// its pins, which found the gap in upstream's compressPage; this branch's
+// had the same one.)
+//
+// Only where the page is writable in the gap, which is soft-dirty tracking
+// with SMASH_READ_CHECK=0 (the registration's setting). A page the read
+// check armed, or one Phase 3 watches, is not: there the pin's own touch
+// faults, the handler finds the lock free and makes the page ACTIVE, and
+// the compression gives up on its changed state, with or without the
+// re-check.
+struct WpGap {
+    CompressorThread* comp;
+    PageStateTable* states;
+    size_t target;        // page index to pin
+    uintptr_t addr;       // an address on it
+    int calls, pinned;
+    // The pinned page as the next page's compression finds it, in the same
+    // phase: later the phase's flush takes a pinned page back (the look
+    // after its mprotect), and the end of the tick shows nothing.
+    int looked, state_then, writable_then;
+};
+static void wpGapPin(void* arg, size_t page_idx) {
+    auto* g = static_cast<WpGap*>(arg);
+    ++g->calls;
+    if (page_idx == g->target && !g->pinned) {
+        size_t idx = 0;
+        if (g->comp->pinWaitPage(g->addr, idx)) g->pinned = 1;
+        return;
+    }
+    if (g->pinned && !g->looked) {
+        g->looked = 1;
+        g->state_then = static_cast<int>(g->states->get(g->target));
+        g->writable_then = wpKernelWrites(reinterpret_cast<void*>(g->addr));
+    }
+}
+static void testWaitPinsSnapshotGap() {
+    VmRegion vm;
+    vm.init(512 * kPageSize);
+    PageStateTable states;
+    states.init(vm.totalPages());
+    PageLockTable locks;
+    locks.init(vm.totalPages());
+    CompressStore store;
+    store.init();
+    CompressEngine engine;
+    engine.init();
+    CompressorThread compressor;
+    compressor.init(&vm, &states, &locks, &store, &engine);
+    compressor.setRestoreGranulePages(1);
+    g_wp_comp = &compressor;
+    struct sigaction sa{}, old{};
+    sa.sa_sigaction = wpSegv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &old);
+    CHECK(pipe(g_wp_pipe) == 0, "snapshot gap: pipe");
+
+    constexpr size_t kN = 32;
+    auto* mem = static_cast<uint8_t*>(vm.allocatePages(kN));
+    CHECK(mem != nullptr, "snapshot gap: alloc failed");
+    const size_t first = vm.pageIndex(reinterpret_cast<uintptr_t>(mem));
+    for (size_t k = 0; k < kN; ++k) states.set(first + k, PageState::ACTIVE);
+    for (size_t k = 0; k < kN; ++k) memset(mem + k * kPageSize, static_cast<int>(0x31 + k), kPageSize);
+
+    WpGap gap{&compressor, &states, first + 6, reinterpret_cast<uintptr_t>(mem + 6 * kPageSize) + 100, 0, 0, 0, 0, 0};
+    compressor.setTestSnapshotGap(wpGapPin, &gap);
+    auto compressedCount = [&] {
+        int n = 0;
+        for (size_t k = 0; k < kN; ++k) n += states.get(first + k) == PageState::COMPRESSED;
+        return n;
+    };
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN) - 1; ++t) compressor.compressTick();
+    CHECK(gap.calls > 0, "snapshot gap: the non-deferred snapshot path never ran (SMASH_DEFERRED_RECLAIM=0 not set?)");
+    CHECK(gap.pinned == 1, "snapshot gap: the page was never pinned in the gap (%d calls)", gap.calls);
+    CHECK(compressor.waitPins(first + 6) == 1, "snapshot gap: pin count %u", compressor.waitPins(first + 6));
+    CHECK(gap.looked == 1, "snapshot gap: no page was compressed after the pinned one in its phase");
+    CHECK(gap.state_then == static_cast<int>(PageState::ACTIVE) && gap.writable_then,
+          "snapshot gap: the page pinned in the gap was compressed all the same (state %d, kernel-writable %d, "
+          "while the next page was compressed)", gap.state_then, gap.writable_then);
+    CHECK(states.get(first + 6) == PageState::ACTIVE,
+          "snapshot gap: the page pinned in the gap left ACTIVE (state %d)", static_cast<int>(states.get(first + 6)));
+    CHECK(wpKernelReads(mem + 6 * kPageSize + 200) && wpKernelWrites(mem + 6 * kPageSize + 200),
+          "snapshot gap: the page pinned in the gap is out of the kernel's reach");
+    CHECK(compressedCount() == static_cast<int>(kN) - 1, "snapshot gap: %d of %zu pages compressed around the pin",
+          compressedCount(), kN - 1);
+    // It stays so for as long as the pin does.
+    for (int t = 0; t < 6; ++t) compressor.compressTick();
+    CHECK(states.get(first + 6) == PageState::ACTIVE && wpKernelWrites(mem + 6 * kPageSize + 200),
+          "snapshot gap: the pinned page was taken by a later tick (state %d)",
+          static_cast<int>(states.get(first + 6)));
+    // The wait is over: the page is any page.
+    compressor.unpinWaitPage(first + 6);
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN); ++t) compressor.compressTick();
+    CHECK(compressedCount() == static_cast<int>(kN), "snapshot gap: the page is not compressed after its unpin");
+    for (size_t k = 0; k < kN; ++k)
+        CHECK(mem[k * kPageSize] == static_cast<uint8_t>(0x31 + k) &&
+              mem[k * kPageSize + kPageSize - 1] == static_cast<uint8_t>(0x31 + k),
+              "snapshot gap: page %zu data mismatch", k);
+
+    compressor.setTestSnapshotGap(nullptr, nullptr);
+    sigaction(SIGSEGV, &old, nullptr);
+    g_wp_comp = nullptr;
+    close(g_wp_pipe[0]);
+    close(g_wp_pipe[1]);
+}
+
 // The cold timeout setting: SMASH_COLD_TIMEOUT_SEC (seconds) wins over
 // SMASH_COLD_TICKS (ticks); text that is not a positive number keeps the
 // default with a warning; a value above kMaxColdTicks is clamped to it with a
@@ -1562,6 +1673,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && strcmp(argv[1], "reclaimrange") == 0) {
         testReclaimRange();
+        fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "waitpins_gap") == 0) {
+        testWaitPinsSnapshotGap();
         fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
         return failures ? 1 : 0;
     }

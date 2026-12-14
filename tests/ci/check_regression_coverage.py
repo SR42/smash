@@ -54,7 +54,7 @@ REQUIRED = [
     ("shared output files (upstream #145)", r"test_log_sinks(_large_only)?", "linux", 2),
     ("futex waits (upstream #146, #148)", r"test_futex_wait.*", "linux", 5),
     ("futex waits, Rust condvar (needs rustc)", r"test_futex_rust.*", "linux", 2),
-    ("wait pins against the compressor", r"test_compression_wait_pins.*", "linux", 2),
+    ("wait pins against the compressor", r"test_compression_wait_pins.*", "linux", 3),
     ("pthread_getattr_np as a thread's first allocation", r"test_thread_getattr(_large_only)?", "linux", 2),
     ("RSS parts scan (upstream #144)", r"test_rss_parts_external", "linux", 1),
     ("tracked external mappings (upstream #141)", r"test_external_patterns(_large_only)?", "linux", 2),

@@ -755,6 +755,41 @@ The page is kept **writable**, not only readable: for a priority-inheritance
 mutex the kernel writes the word, and on a `PROT_READ` page that fails the
 same way.
 
+**Upstream's model of its pins, and what it says about these** (2026-12-14,
+from upstream #176, which model-checked its own pin protocol and found
+three gaps in its code):
+
+- *The non-deferred `compressPage` lets the page's lock go around its
+  snapshot's `mprotect`.* The same here, and the same gap: a pin taken there
+  finds the page COMPRESSING and the lock free, so its settle waits for
+  nothing, and the look at the hold had been made at the claim. With
+  `SMASH_DEFERRED_RECLAIM=0` and `SMASH_READ_CHECK=0` under soft-dirty the
+  pinned page was compressed and stayed inaccessible for as long as the
+  pin. **Fixed**: the compression looks at the hold again when it has the
+  lock back. (With the read check on, or where Phase 3 watches, the page is
+  not writable in that gap: the pin's own touch faults, the handler finds
+  the lock free and makes the page ACTIVE, and the compression gives up on
+  the changed state. So the default was not exposed.) Upstream moves the
+  `mprotect` under the lock instead. `test_compression_wait_pins_gap`.
+- *A page pinned and not touched* (a settle that fails leaves it
+  protected): not here, `pinSettle` ends with a write to the page, and the
+  spawn wrappers touch every page they hold.
+- *A protection made with no page lock held, repaired afterwards.* **Open
+  here.** The batched paths above (`flushPhase3Run`, the reclaim phase's
+  look-ahead, `flushShadowReadable`, the batched `PROT_NONE` of the
+  non-deferred mode) protect a run with one `mprotect` and no page lock,
+  and then take a pinned page back. A pin taken after the path's look at
+  the hold and before its `mprotect` is repaired by that second look, but
+  between the `mprotect` and the repair the pinned page is protected, for
+  the microseconds the repair takes to reach it. A kernel access to the
+  page inside that window (the wait's own entry, or a restart) fails as
+  before the pins. Upstream closes its own by making every such `mprotect`
+  under the page's lock, one page at a time; the batches here are what
+  makes arming and reclaiming cheap (one system call per run). Closing it
+  without the locks needs the pinner to wait for a batch in flight (a
+  published range per worker, looked at by `pinSettle` and by a pin that
+  finds its page ACTIVE while a batch is in flight). Not done.
+
 Differences from upstream: its pin is a separate count taken under the
 page's lock and checked under it. Here it is the hold, and lock-free on the
 common path (the two measured the same). Its wrappers return `EAGAIN` from a

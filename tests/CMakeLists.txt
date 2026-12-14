@@ -156,6 +156,14 @@ set_tests_properties(test_compression_wait_pins PROPERTIES
 add_test(NAME test_compression_wait_pins_protread COMMAND test_compression waitpins)
 set_tests_properties(test_compression_wait_pins_protread PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
+# A pin taken while the non-deferred compressPage has its page's lock down
+# for the snapshot's mprotect: the compression must leave the page
+# (testWaitPinsSnapshotGap; from upstream #176's model of its pins). With the
+# read check off: an armed page is inaccessible in that gap, the pin's touch
+# faults, and the handler takes the page back whatever compressPage does.
+add_test(NAME test_compression_wait_pins_gap COMMAND test_compression waitpins_gap)
+set_tests_properties(test_compression_wait_pins_gap PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_FIXAV=0;SMASH_DEFERRED_RECLAIM=0;SMASH_READ_CHECK=0")
 # The time budget, the thrash rate and the saved profile count every page of a
 # large block, and the profile's rate every worker (testInteriorBucketStats).
 add_test(NAME test_compression_bucket_stats COMMAND test_compression bucketstats)

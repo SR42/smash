@@ -925,6 +925,25 @@ by its test hook on a block with a pinned page in it: `armReadBatch`,
 `flushPhase3Run`, `escalateToDeepMonitoring`, `escalateBatch`, and a pin of
 a page the read check had armed before.
 
+**`test_compression_wait_pins_gap`** (`test_compression waitpins_gap`,
+direct-linked, `SMASH_DEFERRED_RECLAIM=0`, `SMASH_READ_CHECK=0`,
+`SMASH_COLD_TICKS=2`; 2026-12-14, the gap from upstream #176's model of its
+pins). The non-deferred `compressPage` lets the page's lock go for its
+snapshot's `mprotect`; the compressor's test hook
+(`setTestSnapshotGap`, a member) calls the test there, which pins page 6 of
+32. The page must be ACTIVE and writable from the kernel while the next
+page is being compressed (looked at from the same hook: by the end of the
+tick the phase's flush has taken a pinned page back, and nothing shows),
+stay so over six more ticks, and be compressed after its unpin.
+**Verified** by taking the look at the hold after the relock out: "the page
+pinned in the gap is out of the kernel's reach", "32 of 31 pages compressed
+around the pin", "the pinned page was taken by a later tick (state 2)".
+**The settings are the discriminator**: with the read check on, or under
+`SMASH_SOFTDIRTY=0`, the page is inaccessible or read-only in the gap, the
+pin's own touch faults, the handler finds the lock free and makes the page
+ACTIVE, and the compression gives up on the changed state: the same mutant
+passes both (measured), so neither is registered.
+
 ## Futex waits past the pthread functions (2026-12-11, from upstream #148)
 
 The mechanism is in [syscall-compat.md](syscall-compat.md), "Futex waits
@@ -1204,7 +1223,7 @@ set. CI runs it after the suite in the Linux legs of `build-and-test` and
   regression test that starts to skip (its scenario no longer arises, a tool
   is gone) or is no longer registered (`test_futex_rust*` without `rustc`)
   changes a number in a log. The gate names the tests that must not.
-- **The table is this branch's**: 29 rows, 136 tests on x86-64 (138 on arm64
+- **The table is this branch's**: 29 rows, 137 tests on x86-64 (139 on arm64
   with `test_tagged_fault*`), every one a test that runs unprivileged.
   Upstream's names other tests and variants (its counts for
   `test_restore_order_*`, `test_fork_restore_*` and `test_fault_decline_*`
