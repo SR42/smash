@@ -388,7 +388,7 @@ theorem reconcile_safe {s : S} (h : Reachable .reconcile s) : ChildSafe s :=
 theorem waitRestores_safe {s : S} (h : Reachable .waitRestores s) : ChildSafe s :=
   child_safe_of_inv _ s (reachable_inv _ (Or.inr (Or.inl rfl)) h)
 
-/-- The shipped fix (fix/fork-restore-window b1ecca3, util/fork_gate.h): the
+/-- The merged fix (#165, 038f1049, util/fork_gate.h): the
     gate closes before the prepare does anything else, so a gated restore
     starts only while `prep = p0` (`Step.t0`'s `hg`), and the prepare waits
     for in-flight sections before taking the store locks (`storeLock`'s

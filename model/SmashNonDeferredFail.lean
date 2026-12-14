@@ -29,15 +29,15 @@ set_option linter.unusedSectionVars false
 namespace SmashNonDeferredFail
 
 inductive Variant where
-  | writeback | fixed
+  | writeback | fixed | handback
   deriving DecidableEq, Repr
 
 inductive Mode where
-  | idle | ro | exit | copy | populate | unprot
+  | idle | ro | exit | copy | populate | unprot | roIdle
   deriving DecidableEq, Repr
 
 def readable : Mode → Bool
-  | .idle | .ro | .exit | .copy => true
+  | .idle | .ro | .exit | .copy | .roIdle => true
   | .populate | .unprot => false
 
 structure State (σ : Type) where
@@ -87,6 +87,14 @@ inductive Step (v : Variant) : State σ → State σ → Prop
   | fxPopulate (s : State σ) (h : s.mode = .populate) :
       Step v s { s with mode := .unprot, mem := s.snap }
   | fxUnprot (s : State σ) (h : s.mode = .unprot) : Step v s { s with mode := .idle }
+  -- #167 handBackSnapshotPage: protectPages(RW) ok -> idle; fails -> the page
+  -- stays PROT_READ (roIdle); a later store faults and handleFault's ACTIVE
+  -- case makes it writable (roFault). No copy, no remap.
+  | hbProtect (s : State σ) (hv : v = .handback) (h : s.mode = .exit) :
+      Step v s { s with mode := .idle }
+  | hbFail (s : State σ) (hv : v = .handback) (h : s.mode = .exit) :
+      Step v s { s with mode := .roIdle }
+  | roFault (s : State σ) (h : s.mode = .roIdle) : Step v s { s with mode := .idle }
 
 inductive Reachable (v : Variant) : State σ → Prop
   | init : Reachable v init
@@ -100,7 +108,7 @@ structure Inv (v : Variant) (s : State σ) : Prop where
   snap_ok : (s.mode = .ro ∨ s.mode = .exit ∨ s.mode = .populate ∨ s.mode = .unprot) →
               Agree s s.snap
   unprot_ok : s.mode = .unprot → s.mem = s.snap
-  no_copy : v = .fixed → s.mode ≠ .copy
+  no_copy : v ≠ .writeback → s.mode ≠ .copy
 
 theorem agree_alloc (s : State σ) (x : σ) (f : σ → Int) (h : Agree s f) :
     Agree { s with free := upd s.free x false, logical := upd s.logical x none } f := by
@@ -139,9 +147,10 @@ theorem inv_init (v : Variant) : Inv v (init : State σ) :=
   ⟨fun _ x n hf => by simp [init] at hf, fun _ x n hf => by simp [init] at hf,
    fun h => by simp [init] at h, fun _ h => by simp [init] at h⟩
 
-theorem inv_step {s t : State σ} (hi : Inv .fixed s) (hs : Step .fixed s t) : Inv .fixed t := by
+theorem inv_step (v : Variant) (hv : v ≠ .writeback) {s t : State σ} (hi : Inv v s)
+    (hs : Step v s t) : Inv v t := by
   obtain ⟨hm, hsn, hu, hnc⟩ := hi
-  have hnc' := hnc rfl
+  have hnc' := hnc hv
   cases hs with
   | alloc x h =>
     exact ⟨fun r => agree_alloc s x _ (hm r), fun c => agree_alloc s x _ (hsn c), hu,
@@ -166,8 +175,8 @@ theorem inv_step {s t : State σ} (hi : Inv .fixed s) (hs : Step .fixed s t) : I
   | giveUp h =>
     exact ⟨fun _ => hm (by rw [h]; rfl), fun _ => hsn (Or.inl h), fun c => by simp at c,
            fun _ c => by simp at c⟩
-  | wbProtect hv h => cases hv
-  | wbRemap hv h => cases hv
+  | wbProtect hv' h => exact absurd hv' hv
+  | wbRemap hv' h => exact absurd hv' hv
   | wbCopy h => exact absurd h hnc'
   | fxProtect hv h =>
     exact ⟨fun _ => hm (by rw [h]; rfl), fun c => by simp at c, fun c => by simp at c,
@@ -184,16 +193,35 @@ theorem inv_step {s t : State σ} (hi : Inv .fixed s) (hs : Step .fixed s t) : I
     intro y n hf hl
     show s.mem y = n
     rw [hu h]; exact hag y n hf hl
+  | hbProtect hv' h =>
+    exact ⟨fun _ => hm (by rw [h]; rfl), fun c => by simp at c, fun c => by simp at c,
+           fun _ c => by simp at c⟩
+  | hbFail hv' h =>
+    exact ⟨fun _ => hm (by rw [h]; rfl), fun c => by simp at c, fun c => by simp at c,
+           fun _ c => by simp at c⟩
+  | roFault h =>
+    exact ⟨fun _ => hm (by rw [h]; rfl), fun c => by simp at c, fun c => by simp at c,
+           fun _ c => by simp at c⟩
 
 /-- The fixed exit: an accessible page always holds every allocated, written
     slot's last store. -/
-theorem fixed_safe {s : State σ} (h : Reachable .fixed s) :
+theorem safe_of (v : Variant) (hv : v ≠ .writeback) {s : State σ} (h : Reachable v s) :
     readable s.mode = true → Agree s s.mem := by
-  have : Inv .fixed s := by
+  have : Inv v s := by
     induction h with
-    | init => exact inv_init .fixed
-    | step _ hs ih => exact inv_step ih hs
+    | init => exact inv_init v
+    | step _ hs ih => exact inv_step v hv ih hs
   exact this.mem_ok
+
+theorem fixed_safe {s : State σ} (h : Reachable .fixed s) :
+    readable s.mode = true → Agree s s.mem :=
+  safe_of .fixed (by decide) h
+
+/-- The MERGED fix (#167, handBackSnapshotPage): protectPages(RW) only; if it
+    fails the page stays PROT_READ and a store faults and retries. -/
+theorem handback_safe {s : State σ} (h : Reachable .handback s) :
+    readable s.mode = true → Agree s s.mem :=
+  safe_of .handback (by decide) h
 
 /-- Master: alloc, store 1, snapshot, give up, protect RW, the app stores 2
     (no fault), the write-back memcpy restores 1. -/
@@ -219,4 +247,5 @@ theorem writeback_violates :
 end SmashNonDeferredFail
 
 #print axioms SmashNonDeferredFail.fixed_safe
+#print axioms SmashNonDeferredFail.handback_safe
 #print axioms SmashNonDeferredFail.writeback_violates

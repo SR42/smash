@@ -21,7 +21,11 @@
  * Variant:
  *   "writeback" -- the code: protect RW (or destructive remap RW), then
  *                  memcpy the snapshot.                         (BUGGY)
- *   "fixed"     -- the proposed fix: the page was never decommitted on these
+ *   "handback167" -- MERGED fix (#167, 44f55add, handBackSnapshotPage):
+ *                  protectPages(RW) and nothing else; if that mprotect fails
+ *                  the page stays PROT_READ (a store faults and handleFault's
+ *                  ACTIVE case retries). No snapshot copy, no remapPages.
+ *   "fixed"     -- the audit's proposed fix: the page was never decommitted on these
  *                  paths, so a successful protect RW needs NO copy; only
  *                  after a destructive remap, which is kept PROT_NONE, the
  *                  snapshot is populated while inaccessible (the
@@ -94,6 +98,8 @@ CExit == /\ cpc = "Exit"
                /\ acc' = "RW" /\ mem' = Zero /\ cpc' = "Copy"
             \/ /\ Variant = "fixed"                            \* remap kept PROT_NONE
                /\ acc' = "NONE" /\ mem' = Zero /\ cpc' = "Populate"
+            \/ /\ Variant = "handback167"                      \* #167: mprotect(RW) failed:
+               /\ acc' = acc /\ mem' = mem /\ cpc' = "Idle"     \* stays PROT_READ, no copy, no remap
          /\ UNCHANGED <<snap, cs, comps, lostw, CU>>
 \* writeback: memcpy(page, page_buf) over a writable page.
 CCopy == /\ cpc = "Copy"
