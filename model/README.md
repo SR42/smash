@@ -668,3 +668,23 @@ Notes:
 - `SmashLazyResolve_global_buggy.cfg`: NoSpuriousFail violated (8 states).
 - `SmashLazyResolve_perthread_fixed.cfg`: no error (9 states).
 - `SmashLazyResolve.lean`: `reachable_safe` (per-thread guard: no top-level call fails, any interleaving of the two threads) and `buggy_fails` (global guard: a failure is reachable); axioms: propext.
+
+## Turning uffd mode on under running app threads (SmashUffdPublish)
+
+`CompressorThread::uffdInit` registers the arena with smash's userfaultfd, publishes the fd (`vm::g_uffd_fd`), then zero-fills the MISSING pages committed so far: in a registered range a MISSING page fails every kernel-mode access with EFAULT. It runs in libsmash's constructor, and app threads can already be running then (ld.so runs the executable's DT_NEEDED libraries' constructors before an LD_PRELOADed library's; one that starts a thread, as OpenBLAS does, allocates during uffdInit: 50 of 50 runs). Actors: uffdInit (then a tick that registers an external page and zero-fills its holes), a fresh commit (`ensureCommitted`), a drop (`decommitPages` + `uffdZeroFill`), the madvise wrapper on a tracked external page, and the kernel's lazy reclaim of a MADV_FREE'd page. `SB = TRUE` models store buffering (x86-TSO and arm64): a thread's stores to the fd, the bump pointer and a dropped PTE can become visible after its own later loads; a fence, a lock acquire and a lock release drain them. Invariant `NoStrayMissing`: once everything is done, no registered page is MISSING or lazily freed.
+
+| cfg | MadvFix | PubLock | Fences | SB | TLC (`-deadlock`) |
+|---|---|---|---|---|---|
+| `_master_buggy` | no | no | no | yes | NoStrayMissing violated (19-state trace) |
+| `_master_sc_buggy` | no | no | no | no | violated (17-state trace): MADV_FREE before the publication, region registered, page reclaimed |
+| `_madvfix_sc_fixed` | yes | no | no | no | no error (1984 states): master's commit and drop paths are correct when the accesses interleave |
+| `_madvfix_sb_buggy` | yes | no | no | yes | violated (19-state trace): commit or drop misses under store buffering |
+| `_nolock_sb_buggy` | yes | no | yes | yes | violated (20-state trace): fences alone leave the commit's bump store vs its fd load |
+| `_nofence_sb_buggy` | yes | yes | no | yes | violated (20-state trace): the lock alone leaves the drop |
+| `_fixed` | yes | yes | yes | yes | no error (2008 states, depth 21) |
+
+Every row: `bash model/run_all.sh` (TLC 4 workers, cloudnew). Violated runs stop at the first counterexample; the trace is TLC's shortest.
+
+`SmashUffdPublish.lean` (sequential consistency, which the fences and `commit_lock_` provide for these accesses): any index type of pages, each a commit, a drop or an external page, and any interleaving. `reachable_safe`: with the fix, every reachable state in which all actors are done has every registered page mapped. `master_violates`: the master madvise wrapper reaches a final state with a registered page MISSING. Axioms: propext only.
+
+Regression test: `tests/uffd_publish_race_test.cpp` (`test_uffd_publish_race_madvise{,_large_only}`): 16 of 16 pages EFAULT on master, all pass with the fix.
