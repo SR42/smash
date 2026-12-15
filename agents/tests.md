@@ -1225,7 +1225,7 @@ set. CI runs it after the suite in the Linux legs of `build-and-test` and
   regression test that starts to skip (its scenario no longer arises, a tool
   is gone) or is no longer registered (`test_futex_rust*` without `rustc`)
   changes a number in a log. The gate names the tests that must not.
-- **The table is this branch's**: 31 rows, 142 tests on x86-64 (144 on arm64
+- **The table is this branch's**: 32 rows, 143 tests on x86-64 (145 on arm64
   with `test_tagged_fault*`), every one a test that runs unprivileged.
   Upstream's names other tests and variants (its counts for
   `test_restore_order_*`, `test_fork_restore_*` and `test_fault_decline_*`

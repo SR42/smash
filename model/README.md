@@ -631,3 +631,11 @@ Notes:
   in the buggy configuration.
 - TLC error-trace artifacts (`*_TTrace_*.tla/.bin`) are generated on a
   violation and are not source; they can be deleted.
+
+## Lazy resolution of the Linux wrappers (SmashLazyResolve)
+
+`SMASH_LAZY_RESOLVE` resolves a wrapper's real libc function with dlsym on first use; a recursion guard skips resolution when dlsym re-enters a wrapper on the same thread, and the skipped call fails (ENOSYS). The guard was one process-wide flag, so a second thread's first call to a different wrapper failed while the first thread resolved (the nightly's `test_log_sinks`; `tests/lazy_resolve_race_test.cpp`: 92-95 of 200 processes on 0f48463). It is now thread-local.
+
+- `SmashLazyResolve_global_buggy.cfg`: NoSpuriousFail violated (8 states).
+- `SmashLazyResolve_perthread_fixed.cfg`: no error (9 states).
+- `SmashLazyResolve.lean`: `reachable_safe` (per-thread guard: no top-level call fails, any interleaving of the two threads) and `buggy_fails` (global guard: a failure is reachable); axioms: propext.
