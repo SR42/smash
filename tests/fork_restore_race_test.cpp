@@ -157,7 +157,7 @@ const char* resultName(int r) {
     case kZero: return "ZERO_PAGE";
     case kCorrupt: return "CORRUPT";
     case kRestorerFail: return "RESTORER_FAILED";
-    case kNoCompressor: return "SKIP(child compressor never started)";
+    case kNoCompressor: return "NO_COMPRESSOR(child compressor never started)";
     default: return "?";
     }
 }
@@ -205,9 +205,8 @@ const char* resultName(int r) {
             Status ss{};
             if (g_status) g_status(&ss);
             // The request was never even taken: no coordinator runs in this
-            // child (the lazy respawn on thread creation did not happen), so
-            // the drain cannot be exercised here. Not this test's subject;
-            // reported as a skip, loudly.
+            // child (the respawn on thread creation did not happen, #164).
+            // Reported separately so the failure says which half broke.
             if (!ss.disabled) rc = kNoCompressor;
             char l[200];
             int tasks = -1;
@@ -311,7 +310,7 @@ int main(int argc, char** argv) {
     pthread_t tt;
     pthread_create(&tt, nullptr, toucher, nullptr);
 
-    int failures = 0, windows = 0, skips = 0, ran = 0;
+    int failures = 0, windows = 0, ran = 0;
     for (int k = 0; k < nres; ++k) {
         const char* restorer = restorers[k];
 #ifndef __linux__
@@ -391,22 +390,22 @@ int main(int argc, char** argv) {
         for (size_t pg = target - 6; pg <= target + 6; ++pg)
             for (size_t j = 0; j < g_pg; ++j) pbad += pageAt(pg)[j] != pat(pg, j);
         const char* rname = res < 0 ? "HANG" : res >= 100 ? "CRASH" : resultName(res);
-        const bool skip = res == kNoCompressor && pbad == 0 && t_done.load();
         // The stall has to have ended by the fork meeting it or by the
         // gate's drain: one that timed out tested nothing.
         const bool inert = !hold && H->stall_timed_out.load() != 0;
         if (inert) fprintf(stderr, "[%s/%s] the stall timed out: no fork met it\n", scen, restorer);
-        const bool ok = (res == kOk || skip) && pbad == 0 && t_done.load() && !inert;
+        // A child whose compressor never started fails (upstream #181): it
+        // starts at the child's first thread creation since #164.
+        const bool ok = res == kOk && pbad == 0 && t_done.load() && !inert;
         failures += !ok;
-        skips += skip;
-        ran += !skip;
+        ++ran;
         fprintf(stderr, "[%s/%s] child=%s parent_bad_bytes=%zu restorer_in_window_at_fork=%d -> %s\n", scen,
-                restorer, rname, pbad, in_window ? 1 : 0, skip ? "SKIP" : ok ? "PASS" : "FAIL");
+                restorer, rname, pbad, in_window ? 1 : 0, ok ? "PASS" : "FAIL");
     }
     t_cmd.store(-1);
     pthread_join(tt, nullptr);
-    fprintf(stderr, "fork_restore_race_test %s: failures=%d windows_at_fork=%d skipped=%d -> %s\n", scen, failures,
-            windows, skips, failures ? "FAIL" : ran ? "PASS" : "SKIP");
+    fprintf(stderr, "fork_restore_race_test %s: failures=%d windows_at_fork=%d -> %s\n", scen, failures,
+            windows, failures ? "FAIL" : ran ? "PASS" : "SKIP");
     if (failures) return 1;
     return ran ? 0 : 77;
 }
