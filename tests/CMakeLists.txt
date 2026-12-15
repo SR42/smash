@@ -1252,6 +1252,33 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# A thread on its way out frees the cached stacks of earlier threads, and
+# glibc reads each one's DTV there with every signal blocked: a DTV on a page
+# that had gone cold killed the process (from upstream #182, test and all).
+# Full mode: in large-only mode a DTV is the system allocator's anyway and
+# the test would hold nothing. _protread: where Phase 3 watches (no
+# soft-dirty bit), the page is read-only before it is compressed.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(thread_exit_tls_test thread_exit_tls_test.cpp)
+  set_target_properties(thread_exit_tls_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(thread_exit_tls_test PRIVATE Threads::Threads)
+  smash_add_preload_test(test_thread_exit_tls thread_exit_tls_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
+  smash_add_preload_test(test_thread_exit_tls_protread thread_exit_tls_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0" TIMEOUT 180)
+  # _early (this branch's): the cached threads are started by the
+  # constructor of a library the program links, which runs before any
+  # constructor of a preloaded library.
+  add_library(early_threads_lib SHARED helpers/early_threads_lib.cpp)
+  target_link_libraries(early_threads_lib PRIVATE Threads::Threads)
+  add_executable(thread_exit_tls_early_test thread_exit_tls_test.cpp)
+  set_target_properties(thread_exit_tls_early_test PROPERTIES CXX_STANDARD 20)
+  target_compile_definitions(thread_exit_tls_early_test PRIVATE SMASH_TEST_EARLY_THREADS)
+  target_link_libraries(thread_exit_tls_early_test PRIVATE early_threads_lib Threads::Threads)
+  smash_add_preload_test(test_thread_exit_tls_early thread_exit_tls_early_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
+endif()
+
 # The large-file names of wrapped functions (pread64, preadv64, getrlimit64,
 # ...; and prlimit beside prlimit64): one function under two names in
 # glibc, and libsmash defined one, so Python, git and SQLite called past the

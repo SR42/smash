@@ -2440,3 +2440,48 @@ from the amalgamation, without the `USE_PREAD64` the distributions set. `test_sy
 libsmash defines with the versions glibc gives them; a name libsmash does
 not define is not in its sweep.
 
+
+## A thread's exit killed the process: a cold DTV read with every signal blocked (fixed 2026-12-15, from upstream #182)
+
+Upstream's find (clangd dying when it closes files, rust-analyzer and cargo
+when they shut down); on this branch in full mode since there has been a
+compressor.
+
+**Symptom.** The process dies of SIGSEGV in a thread that is on its way
+out, in `_dl_deallocate_tls`, with no handler run.
+
+**Cause.** glibc keeps the stacks of threads that have exited (40 MiB of
+them) and frees the oldest when an exiting thread's stack takes the cache
+over that. It does so with every signal blocked (`start_thread` ->
+`__nptl_deallocate_stack` -> `__nptl_free_stacks` -> `_dl_deallocate_tls`),
+and `_dl_deallocate_tls` reads each stack's DTV, an array ld.so `calloc`ed
+when the thread was created. In full mode that is a small object of smash's
+and nothing touches it while its stack waits in the cache: its page goes
+cold, and the read is a fault whose signal is blocked. The kernel takes the
+default action. `FaultSignalsKept` cannot help: the mask is set inside glibc,
+by a system call no wrapper sees.
+
+**Fix.** What the dynamic linker allocates comes from the system allocator
+(`RtldText` in `smash_heap.h`: ld.so's executable segment, from `AT_BASE`
+and ld.so's own program headers, no allocation and no lock). It rides on
+the route a stdio stream's buffer takes (`systemAllocCaller`,
+`kStdioArena`): the range is looked at where a call site's arena is
+computed and memoized, never on `malloc`'s fast path. Upstream tests the
+range in `malloc`, `calloc` and `memalign` on every call. A few hundred
+bytes a thread. `SMASH_RTLD_SYSTEM_ALLOC=0` leaves the range empty.
+
+**This branch's addition.** The range is found in the heap's constructor
+as well as in libsmash's own at priority 50. A library the program links
+is initialized before a preloaded one, and a thread that its constructor
+starts has its DTV allocated before any constructor of libsmash's has run:
+found in libsmash's constructor alone, as upstream has it, those DTVs
+stayed in the arena and the process died as before
+(`test_thread_exit_tls_early`: 4 of 4 reclaimed, SIGSEGV). The heap's
+constructor runs at the process's first allocation, whoever makes it. In
+large-only mode a DTV was always glibc's.
+
+**Test.** `test_thread_exit_tls`, `test_thread_exit_tls_protread`,
+`test_thread_exit_tls_early` (upstream's `thread_exit_tls_test.cpp`): four threads exit, their DTV pages
+go cold, a detached thread with a 64 MiB stack exits. Before: dead of
+SIGSEGV, 3 of 3, with 4 of 4 DTV pages reclaimed; with the fix 0 of 4 are
+ever reclaimed.

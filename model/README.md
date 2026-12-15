@@ -116,6 +116,19 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   PROT_READ lands on the pinned page, the kernel write fails.
   `_locked_fixed` (#175: mprotect under the lock): no error, 13 states.
   Lean: `reachable_safe`, `buggy_lost`.
+- `SmashBlockedFault` — glibc frees cached thread stacks with every signal
+  blocked (start_thread -> __nptl_deallocate_stack -> __nptl_free_stacks ->
+  _dl_deallocate_tls) and reads each one's DTV, an ld.so allocation; a
+  fault there cannot be handled (the kernel forces the default action).
+  Found with clangd (SIGBUS after closing files: its worker threads exit)
+  and rust-analyzer / cargo at shutdown. Threads `old` (stack cached) and
+  `ex` (its exit frees old's stack, then its own); the compressor reclaims
+  any untouched DTV in smash memory. `_smash_buggy` (DTVs in smash's heap)
+  and `_warm_buggy` (touch only the exiting thread's own DTV before the
+  signals are blocked): Alive violated. `_system_fixed` (ld.so's
+  allocations come from the system allocator): no error.
+  Lean (`SmashBlockedFault.lean`, any number of threads, any set of cached
+  stacks freed): `reachable_safe` (no axioms), `smash_dies`, `warm_dies`.
 - `SmashKernelPin` — a pin held across a blocking syscall racing every path
   that makes a page inaccessible: Phase 3, armReadCheck,
   escalateToDeepMonitoring, compressPage (deferred; non-deferred with

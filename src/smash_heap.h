@@ -33,6 +33,8 @@
 #if defined(__linux__)
 #include <sched.h>   // sched_getcpu (vDSO) for CPU-indexed arena routing
 #include <link.h>    // ElfW, for dladdr1 (StdioBufferCaller); dl_iterate_phdr (image table)
+#include <elf.h>
+#include <sys/auxv.h>   // getauxval(AT_BASE): where ld.so is (RtldText)
 #endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -654,6 +656,66 @@ struct StdioBufferCaller {
 
 extern StdioBufferCaller g_stdio_buffer_caller;
 
+// The code of the dynamic linker (from upstream #182, where it is a check in
+// malloc, calloc and memalign; here it rides on the route above). What ld.so
+// allocates is a thread's DTV, its dynamic TLS blocks and the link maps, and
+// glibc reads a DTV where no fault can be handled: a thread on its way out
+// frees its stack, and the stacks cached for earlier threads once the cache
+// is over its limit, with every signal blocked (start_thread ->
+// __nptl_deallocate_stack -> __nptl_free_stacks -> _dl_deallocate_tls), and
+// _dl_deallocate_tls reads each stack's DTV, which ld.so calloc'd at
+// pthread_create and nothing has touched since. In full mode that DTV was a
+// small object of smash's; its page went cold with the cached stack, and the
+// read was a SIGSEGV that is blocked: the kernel kills the process (clangd
+// when it closes files, rust-analyzer and cargo when they shut down;
+// thread_exit_tls_test: every run). So an allocation whose caller is in
+// ld.so's executable segment comes from the system allocator, like a stdio
+// buffer: a few hundred bytes a thread. The segment is read from ld.so's
+// own program headers, found through the auxiliary vector: no allocation, no
+// lock. SMASH_RTLD_SYSTEM_ALLOC=0 leaves the range empty (the control).
+struct RtldText {
+    uintptr_t lo = 0;
+    uintptr_t len = 0;   // 0 until resolved: nothing matches
+
+    [[gnu::always_inline]] bool contains(uintptr_t ra) const { return ra - lo < len; }
+
+    // Called from the heap's constructor as well as from libsmash's own
+    // (this branch's): a library the program links is initialized before a
+    // preloaded one, and a thread its constructor starts has its DTV
+    // allocated before any constructor of libsmash's has run
+    // (test_thread_exit_tls_early). `len` is stored last.
+    void resolve() {
+#if defined(__linux__)
+        if (len) return;
+        const char* off = std::getenv("SMASH_RTLD_SYSTEM_ALLOC");
+        if (off && off[0] == '0') return;
+        const uintptr_t base = static_cast<uintptr_t>(getauxval(AT_BASE));
+        if (!base) return;   // statically linked, or ld.so run as the program
+        const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(base);
+        if (__builtin_memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) return;
+        const auto* ph = reinterpret_cast<const ElfW(Phdr)*>(base + eh->e_phoff);
+        uintptr_t first = 0, last = 0;
+        for (int i = 0; i < eh->e_phnum; ++i) {
+            if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+            const uintptr_t a = base + ph[i].p_vaddr, b = a + ph[i].p_memsz;
+            if (!first || a < first) first = a;
+            if (b > last) last = b;
+        }
+        if (first < last) {
+            lo = first;
+            len = last - first;
+        }
+#endif
+    }
+};
+
+extern RtldText g_rtld_text;
+
+// A caller whose allocations are the system allocator's: see the two above.
+[[gnu::always_inline]] inline bool systemAllocCaller(uintptr_t ra) {
+    return g_stdio_buffer_caller.contains(ra) || g_rtld_text.contains(ra);
+}
+
 #if defined(__GLIBC__)
 // A function of the dynamic loader's, for its image (SmashHeap::calledFromLibc).
 extern "C" void* __tls_get_addr(void*);
@@ -1086,7 +1148,7 @@ private:
     uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra, uintptr_t sp) {
         [[maybe_unused]] const uint8_t depth_bucket = arenaDepthBucket(sp);
 #ifdef SMASH_ABLATION_NO_CALLSITE_ARENA
-        if (g_stdio_buffer_caller.contains(ra)) [[unlikely]] return kStdioArena;
+        if (systemAllocCaller(ra)) [[unlikely]] return kStdioArena;
         uint8_t base = 0;
 #else
 #if !defined(SMASH_NO_ARENA_MEMO)
@@ -1117,7 +1179,7 @@ private:
 #endif
         // A stdio stream's buffer (StdioBufferCaller): memoized like any
         // arena, so the range is checked once per call site and thread.
-        if (g_stdio_buffer_caller.contains(ra)) [[unlikely]] {
+        if (systemAllocCaller(ra)) [[unlikely]] {
 #if !defined(SMASH_NO_ARENA_MEMO)
             memo.base = kStdioArena;
             memo.key = memo_key;
@@ -1731,6 +1793,9 @@ public:
         // call such as dlsym on glibc < 2.34) comes from the early arena, not
         // from the heap being constructed (see core/early_alloc.h).
         early::Window early_window;
+        // The first allocation of the process may be the dynamic linker's,
+        // for a thread started before libsmash's constructors (RtldText).
+        g_rtld_text.resolve();
         // Debug timing
         static const bool time_init = [] {
             const char* v = std::getenv("SMASH_TIME_INIT");
@@ -2197,7 +2262,7 @@ public:
         // A stdio stream's buffer above the small sizes: a file system whose
         // block size is larger. Under SMASH_LARGE_ONLY too, where it would
         // otherwise land in the arena.
-        if (g_stdio_buffer_caller.contains(ra_for_arena)) [[unlikely]] {
+        if (systemAllocCaller(ra_for_arena)) [[unlikely]] {
             if (!g_system_alloc.malloc) g_system_alloc.resolve();
             if (g_system_alloc.malloc) return g_system_alloc.malloc(size);
         }
@@ -2477,8 +2542,10 @@ public:
 
         // A smash thread's memory comes from the system allocator, as in
         // mallocSlow. It did not here: an aligned block of any size came
-        // from the slab or from LargeAlloc, in large-only mode too.
-        if (g_smash_thread) [[unlikely]] {
+        // from the slab or from LargeAlloc, in large-only mode too. And so
+        // does the dynamic linker's (RtldText): an aligned TLS block, where
+        // glibc still asks for one with memalign.
+        if (g_smash_thread || g_rtld_text.contains(appCallerRA())) [[unlikely]] {
             if (!g_system_alloc.posix_memalign) g_system_alloc.resolve();
             void* ptr = nullptr;
             if (g_system_alloc.posix_memalign && g_system_alloc.posix_memalign(&ptr, alignment, size) == 0)

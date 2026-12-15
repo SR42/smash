@@ -49,6 +49,7 @@ REQUIRED = [
     ("Firefox's replace-malloc hook", r"test_moz_replace_.*", "linux", 3),
     ("two threads' first calls to two wrapped functions (upstream #179)", r"test_lazy_resolve_race", "linux", 1),
     ("smash-estimate: thread stacks counted in the projection (upstream #180)", r"test_smash_estimate_stack", "linux", 1),
+    ("a thread's exit reads a cold DTV with every signal blocked (upstream #182)", r"test_thread_exit_tls.*", "linux", 3),
     ("fault address with a tag (upstream #158)", r"test_tagged_fault(_large_only)?", "linux-aarch64", 2),
     ("fault signals never blocked", r"test_fault_signal_mask_.*", "linux", 7),
     ("page lock word and parking (upstream #153)", r"test_page_lock_(word|park)", "linux", 2),

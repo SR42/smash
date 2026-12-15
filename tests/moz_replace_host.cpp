@@ -15,7 +15,8 @@
 //     (jemalloc_* in the real table) are untouched;
 //   * every pointer the host handed out comes back to the host, and no smash
 //     pointer ever reaches the host's free (tag check aborts);
-//   * full mode: the test's allocations are served by smash (host serves none);
+//   * full mode: the test's allocations are served by smash (host serves none
+//     of them; the dynamic linker's own go to the host);
 //     large-only: sizes <= 16 KiB go to the host, and so does the band from
 //     there to the compressible size (1 MiB), which large-only leaves with
 //     the system allocator on this branch; from 1 MiB on they are smash's;
@@ -270,7 +271,13 @@ int main() {
               "large-only: sizes under the compressible one should go to the host");
         CHECK(large_host == 0, "large-only: large sizes should go to smash");
     } else {
-        CHECK(host_allocs.load() == a0, "full mode: host served %ld allocations", host_allocs.load() - a0);
+        // The test's own allocations only: what the dynamic linker allocates
+        // (a DTV, a TLS block, at a lazy binding inside this loop) is the
+        // system allocator's by design, and that is the host here (RtldText,
+        // from upstream #182).
+        CHECK(small_host == 0 && band_host == 0 && large_host == 0,
+              "full mode: host served %ld of the test's allocations", small_host + band_host + large_host);
+        (void)a0;
     }
 
     // realloc across the 16 KiB threshold, both directions, preserving data.
