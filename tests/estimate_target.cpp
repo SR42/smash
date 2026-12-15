@@ -13,13 +13,32 @@
 //              estimate started (regression guard for the growth bias)
 // argv[1] == "thp": MADV_HUGEPAGE on every region, so they are backed by
 // transparent huge pages (2 MiB folios) unless THP is disabled.
+// argv[1] == "stack": also start a thread with a 64 MiB stack that fills
+// 48 MiB of it with compressible data and then sleeps: idle, compressible
+// memory smash never manages (it must not count toward the projection).
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+static void* coldStack(void*) {
+    static constexpr size_t kBytes = 48u << 20;
+    char buf[kBytes];
+    for (size_t i = 0; i < kBytes; ++i) buf[i] = static_cast<char>((i % 64) < 8 ? (i >> 12) : (i % 64));
+    asm volatile("" : : "r"(buf) : "memory");
+    for (;;) sleep(1);  // blocked in a syscall: its stack pointer is in /proc/pid/task/*/syscall
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "stack") == 0) {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 64u << 20);
+        pthread_t t;
+        if (pthread_create(&t, &a, coldStack, nullptr) != 0) { perror("pthread_create"); return 1; }
+    }
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const size_t MiB = 1 << 20;
     const size_t sizes[5] = {64 * MiB, 16 * MiB, 16 * MiB, 16 * MiB, 16 * MiB};

@@ -21,10 +21,22 @@ static double num(const std::string& js, const char* key) {
     return atof(js.c_str() + p + k.size());
 }
 
+// `key` within the JSON object of class `cls` in "classes" (-1 if absent).
+static double classNum(const std::string& js, const char* cls, const char* key) {
+    size_t p = js.find(std::string("{\"class\": \"") + cls + "\"");
+    if (p == std::string::npos) return -1;
+    return num(js.substr(p, js.find('}', p) - p), key);
+}
+
 int main(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: estimate_test <smash-estimate> <target> [method] [thp]\n"); return 2; }
-    const std::string method = argc > 3 ? argv[3] : "";
+    if (argc < 3) { fprintf(stderr, "usage: estimate_test <smash-estimate> <target> [method|default] [thp|stack]\n"); return 2; }
+    std::string method = argc > 3 ? argv[3] : "";
+    if (method == "default") method.clear();
     const bool thp = argc > 4 && strcmp(argv[4], "thp") == 0;
+    // "stack": the target also holds 48 MiB of idle, compressible thread
+    // stack. It counts as idle, and the stack class reports its saving, but
+    // smash never manages stacks: the projection must exclude it.
+    const bool stack = argc > 4 && strcmp(argv[4], "stack") == 0;
     std::string prefix;
     if (method == "idle") {
         if (access("/sys/kernel/mm/page_idle/bitmap", F_OK) != 0) {
@@ -53,6 +65,7 @@ int main(int argc, char** argv) {
     if (!method.empty()) cmd += " --method " + method;
     cmd += std::string(" -- ") + argv[2];
     if (thp) cmd += " thp";
+    if (stack) cmd += " stack";
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) { perror("popen"); return 1; }
     std::string js;
@@ -75,7 +88,17 @@ int main(int argc, char** argv) {
            idle / MiB, saving / MiB, ci / MiB, net / MiB, meta / MiB, runtime / MiB, layout / MiB);
     // Idle: cold_comp + cold_rand = 80 MiB; the two hot 16 MiB regions are
     // out, and so is the 10 MiB/s growth of cold_comp's VMA during the window.
-    if (idle < 72 * MiB || idle > 92 * MiB) { fprintf(stderr, "FAIL: idle %.1f MiB not in [72, 92]\n", idle / MiB); return 1; }
+    const double extra_idle = stack ? 48 * MiB : 0;
+    if (idle < 72 * MiB + extra_idle || idle > 92 * MiB + extra_idle) {
+        fprintf(stderr, "FAIL: idle %.1f MiB not in [%.0f, %.0f]\n", idle / MiB, 72 + extra_idle / MiB,
+                92 + extra_idle / MiB);
+        return 1;
+    }
+    if (stack) {
+        const double ss = classNum(js, "stack", "projected_saving_bytes");
+        printf("stack class saving %.1f MiB\n", ss / MiB);
+        if (ss < 36 * MiB) { fprintf(stderr, "FAIL: stack class saving %.1f MiB < 36 (stack not seen?)\n", ss / MiB); return 1; }
+    }
     // Savings: the 64 MiB compressible region; random pages fail the ratio gate.
     if (saving < 54 * MiB || saving > 72 * MiB) { fprintf(stderr, "FAIL: saving %.1f MiB not in [54, 72]\n", saving / MiB); return 1; }
     // The projection charges smash's own footprint (metadata for ~137 MiB of
