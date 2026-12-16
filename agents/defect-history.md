@@ -2485,3 +2485,29 @@ large-only mode a DTV was always glibc's.
 go cold, a detached thread with a 64 MiB stack exits. Before: dead of
 SIGSEGV, 3 of 3, with 4 of 4 DTV pages reclaimed; with the fix 0 of 4 are
 ever reclaimed.
+
+## A stdio call that blocked past the cold floor lost its data (fixed 2026-12-15, from upstream #183/#185/#187)
+
+**Symptom.** `getline`, `fscanf` or any reader without a wrapper returns
+nothing with `EFAULT` ("Bad address") on a stream whose buffer the program
+set with `setvbuf`; `fread` of the stream buffer's size or more into a heap
+buffer does the same; `fputs` or `fwrite` of that size from the heap into a
+pipe that is read late writes its first 4 KiB and fails. Each only when
+the call sat in the kernel past the cold floor. In a program that links a
+library whose constructor used stdio, the same for streams with glibc's
+own buffer, in full mode.
+
+**Cause.** glibc's own `read()` and `write()` on memory smash had made
+inaccessible while the call was blocked. A stream's buffer that glibc
+allocates was moved to the system allocator on 2026-10-15; a buffer of the
+program's, and the caller's memory on the direct path, were not thought of
+as something a blocked call holds. The call site of glibc's allocation was
+found in libsmash's constructor, after the constructors of the libraries
+the program links.
+
+**Fix and tests.** [syscall-compat.md](syscall-compat.md), "A stdio call
+blocked on the program's memory"; `test_stdio_blocked_read*`.
+
+**Why nothing caught it.** Every stdio test read from a file or from a
+child that wrote at once: no call was still in the kernel when its page's
+floor came.

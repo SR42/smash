@@ -332,6 +332,7 @@ inline constexpr uint8_t kWipeOnFork = 2;  // MADV_WIPEONFORK, until MADV_KEEPON
 inline constexpr uint8_t kDontFork = 4;    // MADV_DONTFORK, until MADV_DOFORK
 inline constexpr uint8_t kGuard = 8;       // MADV_GUARD_INSTALL, until MADV_GUARD_REMOVE
 inline constexpr uint8_t kUffd = 16;       // UFFDIO_REGISTER, until UFFDIO_UNREGISTER
+inline constexpr uint8_t kStdio = 32;      // a stream's buffer (setvbuf), until the stream lets it go
 // The word a page's hold is kept in: the reasons above in its low byte,
 // then how many threads are blocked on a pthread or semaphore object on
 // the page (pinWaitPage), and in the top byte the fork generation that
@@ -454,9 +455,18 @@ class CompressorThread {
         const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
         return w != 0 && ((w & hold::kReasons) != 0 || waitPinnedWord(w));
     }
-    bool waitPinned(size_t i) const {
+    // Must page i stay writable, not only uncompressed? The kernel writes
+    // to it through the program's mapping with nothing of smash's in
+    // between: a blocked thread's futex word (a waiter's pin), or a
+    // stream's buffer that glibc's own read() fills (hold::kStdio). A page
+    // held for another reason may be watched PROT_READ: a store by the
+    // program is a fault the handler answers. What Phase 3 and the
+    // snapshot's protection look at; before kStdio it was the waiters
+    // alone, and a held setvbuf buffer under the PROT_READ watch still
+    // failed a blocked getline with EFAULT (test_stdio_blocked_read_protread).
+    bool keptWritable(size_t i) const {
         const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
-        return w != 0 && waitPinnedWord(w);
+        return w != 0 && ((w & hold::kStdio) != 0 || waitPinnedWord(w));
     }
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
@@ -4404,7 +4414,7 @@ private:
             // (pinWaitPage; the kernel may have to write its futex word).
             if (hold_on_.load(std::memory_order_relaxed)) {
                 for (size_t q = seg; q < k; ++q) {
-                    if (!waitPinned(pg[q])) continue;
+                    if (!keptWritable(pg[q])) continue;
                     locks_->lock(pg[q]);
                     if (states_->get(pg[q]) == PageState::ACTIVE)
                         if (void* aq = vm_->pageAddress(pg[q])) (void)makeResidentPageWritable(pg[q], aq);
@@ -4722,7 +4732,7 @@ private:
                 // writable and left it so (pinWaitPage).
                 if (pins) {
                     for (size_t k = a; k < b; ++k) {
-                        if (!waitPinned(k)) continue;
+                        if (!keptWritable(k)) continue;
                         locks_->lock(k);
                         if (void* pa = vm_->pageAddress(k); pa && makeResidentPageWritable(k, pa) &&
                             states_->get(k) == PageState::ACTIVE_MONITORING)
@@ -4746,7 +4756,7 @@ private:
         for (size_t k = run_start; k < run_end; ++k) {
             locks_->lock(k);
             bool ok = states_->get(k) == PageState::ACTIVE_MONITORING;
-            if (ok && pins && waitPinned(k)) {
+            if (ok && pins && keptWritable(k)) {
                 // A thread waits on the page: it stays writable, the kernel
                 // may write a futex word (a PI lock) as well as read it.
                 states_->set(k, PageState::ACTIVE);
@@ -7748,7 +7758,7 @@ private:
                     // between is made writable again (pinWaitPage).
                     if (n > 1 && hold_on_.load(std::memory_order_relaxed)) {
                         for (size_t q = i + 1; q < i + n; ++q) {
-                            if (!waitPinned(q)) continue;
+                            if (!keptWritable(q)) continue;
                             locks_->lock(q);
                             if (states_->get(q) == PageState::ACTIVE)
                                 if (void* aq = vm_->pageAddress(q)) (void)makeResidentPageWritable(q, aq);

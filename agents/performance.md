@@ -1145,6 +1145,13 @@ cause. The mechanism (which pair of functions collides, and in what) was not
 looked for, and nothing pins the layout.
 
 
+
+**`ThreadCache::refill` too (2026-12-16).** The merge step that added the
+stdio holds touched no allocator function, and larson read 141 → 137.5 M
+ops/s (11 interleaved runs; 133-136 in two rounds of 7 and 9): the relink
+had moved `refill` from the start of a cache line to offset 32. Declared
+`aligned(64)`: 139.9.
+
 ## A read-only flag beside a written counter, and threadtest's two speeds (2026-12-09)
 
 With the placement policies compiled in (`-DSMASH_PLACEMENT_EXPERIMENTS`) and

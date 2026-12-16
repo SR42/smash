@@ -176,6 +176,26 @@
     getc;
     fwrite;
     fflush;
+    # What glibc hands the kernel from the caller's memory, held for the
+    # call; a buffer the program gives a stream, held for the stream's life
+    # (CallPins, StreamHolds; from upstream #185). The _IO_ names are the
+    # same functions' second names in glibc.
+    fread_unlocked;
+    fwrite_unlocked;
+    fputs;
+    _IO_fputs;
+    fputs_unlocked;
+    puts;
+    _IO_puts;
+    setvbuf;
+    _IO_setvbuf;
+    setbuffer;
+    _IO_setbuffer;
+    setbuf;
+    fclose;
+    _IO_fclose;
+    pclose;
+    fcloseall;
 
     # Smash syscall wrappers for kernel buffer access
     read;
@@ -496,6 +516,7 @@ GLIBC_2.5 {
 GLIBC_2.7 {
   global:
     __fread_chk_27;
+    __fread_unlocked_chk_27;
     __open_2_27;
     __open64_2_27;
     __openat_2_27;

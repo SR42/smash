@@ -200,6 +200,226 @@ static inline void warmGlibcFileBuffer(FILE* stream, smash::VmRegion* vm) {
 //     with a hole in the output.
 //   - fgets returns NULL whether or not it consumed part of a line; see its
 //     wrapper for how it keeps the retry to a call that consumed nothing.
+
+extern "C" {   // (defined inside the block of wrappers, further down)
+static inline void holdArenaRange(smash::VmRegion* vm, const void* addr, size_t len, int bits, bool set);
+static inline void guardRange(smash::VmRegion* vm, void* addr, size_t len, int bits);
+}
+
+// ── What a call holds for its length ─────────────────────────────────
+// Every page of the ranges added stays out of the compressor's reach until
+// the object goes: a wait pin on each (CompressorThread::pinWaitPage), as a
+// blocked thread's futex word has. For memory the kernel, or a child that
+// cannot take a fault, reads or writes while this thread is inside one call:
+// posix_spawn's arguments (SpawnPins, further down), and the caller's buffer
+// of a stream read or write that glibc hands to the kernel as it is.
+namespace {
+class CallPins {
+public:
+    CallPins() = default;
+    CallPins(const CallPins&) = delete;
+    CallPins& operator=(const CallPins&) = delete;
+    // (Inline down to the test: an fread that holds nothing paid 2.6 ns
+    // for the call.)
+    [[gnu::always_inline]] ~CallPins() {
+        if (nruns_) [[unlikely]] unpinAll();
+    }
+    // Every page of [p, p+len) that is smash's: held, and accessible now.
+    void add(const void* p, size_t len, bool written = false) {
+        if (!p || !len || !smash::waitpin::onSmashMemory(p, len)) return;
+        const smash::WaitPinFn pin = smash::g_smash_wait_pin.load(std::memory_order_acquire);
+        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
+        const auto lo = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t hi = lo + len - 1;
+        for (uintptr_t a = lo;;) {
+            size_t idx = 0;
+            if (pin && unpin && pin(a, &idx) && !note(idx)) unpin(idx);
+            // In user mode, once: a page that is ACTIVE can still have a
+            // protection on it from before the hold (pinWaitPage), and where
+            // the holds are switched off (SMASH_WAIT_PIN=0) or the table
+            // below is full, this is all there is.
+            if (written) smash::vm::touchByteWritable(a);
+            else (void)*reinterpret_cast<const volatile char*>(a);
+            const uintptr_t next = (a | (smash::kPageSize - 1)) + 1;
+            if (next > hi || next < a) break;
+            a = next;
+        }
+    }
+    void str(const char* s) {
+        if (s && smash::waitpin::onSmashMemory(s, 1)) add(s, strlen(s) + 1);
+    }
+    void strv(char* const* v) {
+        if (!v) return;
+        size_t n = 0;
+        while (v[n]) ++n;
+        add(v, (n + 1) * sizeof(char*));
+        for (size_t i = 0; i < n; ++i) str(v[i]);
+    }
+
+private:
+    [[gnu::noinline]] void unpinAll() {
+        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
+        if (!unpin) return;
+        for (int r = 0; r < nruns_; ++r)
+            for (size_t k = 0; k < run_[r].n; ++k) unpin(run_[r].first + k);
+    }
+    // Runs of consecutive page indices: a list of any length is one run.
+    bool note(size_t idx) {
+        if (nruns_ && run_[nruns_ - 1].first + run_[nruns_ - 1].n == idx) {
+            ++run_[nruns_ - 1].n;
+            return true;
+        }
+        if (nruns_ > 0 && idx >= run_[nruns_ - 1].first && idx < run_[nruns_ - 1].first + run_[nruns_ - 1].n) {
+            // The page the run ends on, again (two strings on one page):
+            // one hold is enough, and it is the run's.
+            return false;
+        }
+        if (nruns_ == kRuns) return false;
+        run_[nruns_++] = {idx, 1};
+        return true;
+    }
+    static constexpr int kRuns = 64;
+    struct Run { size_t first, n; };
+    Run run_[kRuns];
+    int nruns_ = 0;
+};
+}  // namespace
+
+// ── A stream's buffer that is the program's ──────────────────────────
+// glibc moves a stream's data with read() and write() calls of its own,
+// which no wrapper sees, from every stdio function there is. The buffer it
+// allocates itself is the system allocator's (StdioBufferCaller). One the
+// program gives it with setvbuf, setbuffer or setbuf is the program's
+// memory, and so is the one byte inside the FILE that an unbuffered stream
+// reads into (in full mode a FILE is a small object of smash's). A call
+// that blocks in the kernel, a getline on a pipe with nothing in it, sits
+// there past the cold floor; the page is made inaccessible under it, and
+// when the data comes the kernel's copy fails: EFAULT, the stream's error
+// flag, a line lost. Measured on a 1 MiB setvbuf buffer: getline failed in
+// both modes; fgets and fgetc got by on their wrappers' retry, which a
+// terminal's read, having consumed its line, would not survive.
+//
+// So the buffer is held from the call that makes it the stream's until the
+// call that ends that (fclose, pclose, fcloseall, freopen, the next
+// setvbuf), as a range under a rule of the kernel's is held
+// (CompressorThread::holdRange, hold::kStdio; from upstream #185, which pins
+// with its syscall guard). A hold and not a count of waiters, so a fork
+// child, which has the stream too, has the hold too.
+//
+// The hold is a bit per page and two streams' buffers can share a page (two
+// small ones in a slab span, two halves of one block), so the streams are
+// kept in a table and a release leaves alone the pages another stream's
+// buffer is on. Its lock is in the fork lock set. The table is taken out of
+// only by this file's wrappers: a stream closed some other way (exit, a
+// FILE* that popen made and nobody pcloses) keeps its entry until the
+// address is a stream's again, and its hold until the buffer is freed.
+// More than kMax streams at once with buffers of the program's: the rest
+// are held until their buffer is freed.
+namespace {
+constexpr int kIoUnbuffered = 0x0002;   // libio's _IO_UNBUFFERED
+
+class StreamHolds {
+public:
+    static constexpr int kMax = 128;
+    static bool any() { return n_.load(std::memory_order_relaxed) != 0; }
+
+    // f's buffer as it is now, if it is on memory of smash's: held, and
+    // every page of it accessible. Called after the call that set it.
+    static void attach(FILE* f) {
+        smash::VmRegion* const vm = smash::g_smash_vm_region;
+        if (!vm || !f) return;
+        char* base = f->_IO_buf_base;
+        char* end = f->_IO_buf_end;
+        // (None yet: glibc allocates one at the first use. An unbuffered
+        // stream's is there from its setvbuf on, the byte inside the FILE.)
+        if (!base || end <= base) return;
+        const size_t n = static_cast<size_t>(end - base);
+        if (!bufferInHeap(base, n, vm)) return;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        smash::g_stream_hold_lock.lock();
+        for (Entry& e : tab_) {
+            if (e.used) continue;
+            e = {f, lo, lo + n, true};
+            n_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        smash::g_stream_hold_lock.unlock();
+        // The entry first, the bits after: a release that runs between the
+        // two either sees the entry and leaves a shared page alone, or has
+        // cleared the page's bit before it is set here.
+        guardRange(vm, base, n, smash::hold::kStdio);
+        smash::vm::touchRangeWritable(base, n);   // (a state is not proof of a protection)
+    }
+    // Before the call that ends f's use of its buffer: the entry is no
+    // longer f's (the address can be another stream's by the time the call
+    // has returned) and still counts for the pages it covers. -1: none.
+    static int detach(FILE* f) {
+        if (!any()) return -1;
+        int slot = -1;
+        smash::g_stream_hold_lock.lock();
+        for (int i = 0; i < kMax; ++i)
+            if (tab_[i].used && tab_[i].owner == f) { tab_[i].owner = nullptr; slot = i; break; }
+        smash::g_stream_hold_lock.unlock();
+        return slot;
+    }
+    static int detachAll(int* out) {
+        if (!any()) return 0;
+        int n = 0;
+        smash::g_stream_hold_lock.lock();
+        for (int i = 0; i < kMax; ++i)
+            if (tab_[i].used && tab_[i].owner) { tab_[i].owner = nullptr; out[n++] = i; }
+        smash::g_stream_hold_lock.unlock();
+        return n;
+    }
+    // The call failed and the stream still has its buffer.
+    static void reattach(int slot, FILE* f) {
+        if (slot < 0) return;
+        smash::g_stream_hold_lock.lock();
+        tab_[slot].owner = f;
+        smash::g_stream_hold_lock.unlock();
+    }
+    // After that call: the hold ends on every page no other entry covers.
+    static void release(int slot) {
+        if (slot < 0) return;
+        smash::VmRegion* const vm = smash::g_smash_vm_region;
+        const uintptr_t pm = smash::kPageSize - 1;
+        smash::g_stream_hold_lock.lock();
+        uintptr_t lo = tab_[slot].lo & ~pm, hi = (tab_[slot].hi + pm) & ~pm;
+        tab_[slot] = {};
+        n_.fetch_sub(1, std::memory_order_relaxed);
+        // Twice: a cut on one side can uncover an overlap on the other.
+        for (int pass = 0; pass < 2; ++pass)
+            for (const Entry& e : tab_) {
+                if (!e.used || lo >= hi) continue;
+                const uintptr_t a = e.lo & ~pm, b = (e.hi + pm) & ~pm;
+                if (b <= lo || a >= hi) continue;
+                if (a <= lo) lo = b;      // covers the front
+                else hi = a;              // covers the back, or lies inside: keep what follows it held
+            }
+        // Under the lock: only bits are cleared (unholdRange), nothing is
+        // restored, and an attach cannot put its entry in between.
+        if (vm && lo < hi) holdArenaRange(vm, reinterpret_cast<void*>(lo), hi - lo, smash::hold::kStdio, false);
+        smash::g_stream_hold_lock.unlock();
+    }
+
+private:
+    struct Entry { FILE* owner; uintptr_t lo, hi; bool used; };
+    static inline Entry tab_[kMax] = {};
+    static inline std::atomic<int> n_{0};
+};
+
+// Does glibc hand an n-byte transfer on f to the kernel straight from or
+// into the caller's memory? Its xsgetn and xsputn pass the buffer by for
+// whole blocks once n is the buffer's size or more, and always for an
+// unbuffered stream. A stream with no buffer yet: taken to be direct.
+inline bool directIo(FILE* f, size_t n) {
+    if (!f) return false;
+    if (f->_flags & kIoUnbuffered) return true;
+    const size_t bs = f->_IO_buf_base ? static_cast<size_t>(f->_IO_buf_end - f->_IO_buf_base) : 0;
+    return bs < 128 || n >= bs;
+}
+}  // namespace
+
 template <typename Op, typename NoProgress>
 static inline auto retryStdioOnEfault(FILE* stream, Op op, NoProgress no_progress)
     -> decltype(op()) {
@@ -280,6 +500,7 @@ static ssize_t (*g_real_readlinkat_chk)(int, const char*, char*, size_t, size_t)
 static int (*g_real_getgroups_chk)(int, gid_t*, size_t) = nullptr;
 static char* (*g_real_fgets_chk)(char*, size_t, int, FILE*) = nullptr;
 static size_t (*g_real_fread_chk)(void*, size_t, size_t, size_t, FILE*) = nullptr;
+static size_t (*g_real_fread_unlocked_chk)(void*, size_t, size_t, size_t, FILE*) = nullptr;
 // libc's close, close_range, dup2 and dup3, for the wrappers that keep the
 // program off smash's descriptors (further down). Resolved once, with the
 // fortified aliases: a program's first close() is often in a fork child,
@@ -331,6 +552,8 @@ static void smash_resolve_fortified_syscalls() {
     g_real_getgroups_chk = reinterpret_cast<decltype(g_real_getgroups_chk)>(resolveFortified(libc, "__getgroups_chk", self_base));
     g_real_fgets_chk = reinterpret_cast<decltype(g_real_fgets_chk)>(resolveFortified(libc, "__fgets_chk", self_base));
     g_real_fread_chk = reinterpret_cast<decltype(g_real_fread_chk)>(resolveFortified(libc, "__fread_chk", self_base));
+    g_real_fread_unlocked_chk = reinterpret_cast<decltype(g_real_fread_unlocked_chk)>(
+        resolveFortified(libc, "__fread_unlocked_chk", self_base));
     g_real_close = reinterpret_cast<decltype(g_real_close)>(resolveFortified(libc, "close", self_base));
     g_real_close_range = reinterpret_cast<decltype(g_real_close_range)>(resolveFortified(libc, "close_range", self_base));
     g_real_dup2 = reinterpret_cast<decltype(g_real_dup2)>(resolveFortified(libc, "dup2", self_base));
@@ -2736,6 +2959,24 @@ SMASH_VISIBLE char* getcwd(char* buf, size_t size) {
 // glibc FILE struct: _IO_buf_base .. _IO_buf_end is the reserve area.
 
 
+[[gnu::noinline]] static size_t freadHeld(size_t (*real)(void*, size_t, size_t, FILE*), void* ptr, size_t total,
+                                          FILE* stream) {
+    CallPins direct;
+    direct.add(ptr, total, /*written=*/true);
+    return retryStdioOnEfault(stream,
+        [&] { return real(ptr, 1, total, stream); },
+        [](size_t r) { return r == 0; });
+}
+[[gnu::noinline]] static size_t fwriteHeld(size_t (*real)(const void*, size_t, size_t, FILE*), const void* ptr,
+                                           size_t total, FILE* stream) {
+    CallPins direct;
+    direct.add(ptr, total);
+    if (stream->_IO_write_ptr > stream->_IO_write_base) return real(ptr, 1, total, stream);
+    return retryStdioOnEfault(stream,
+        [&] { return real(ptr, 1, total, stream); },
+        [](size_t r) { return r == 0; });
+}
+
 SMASH_VISIBLE size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     using fn_t = size_t(*)(void*, size_t, size_t, FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fread);
@@ -2743,14 +2984,24 @@ SMASH_VISIBLE size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     auto* vm = smash::g_smash_vm_region;
     size_t total = size * nmemb;
     bool pin_buf = total && bufferInHeap(ptr, total, vm);
-    if (pin_buf) smash::vm::warmPages(ptr, total, vm);
+    // A read of the stream buffer's size or more goes straight into the
+    // caller's memory, and can block there (see directIo, CallPins): held
+    // for the call, out of line, so that a read that holds nothing does not
+    // carry the pins' frame (it cost 2 ns of a 24 ns fread).
+    const bool held = pin_buf && directIo(stream, total) && !g_syscall_wrap_disabled;
+    if (pin_buf && !held) smash::vm::warmPages(ptr, total, vm);
     warmGlibcFileBuffer(stream, vm);
     if (total == 0) return real_fread(ptr, size, nmemb, stream);
     // In bytes, so a partly read item counts as progress (see
     // retryStdioOnEfault); glibc's own result is bytes_read / size.
-    size_t bytes = retryStdioOnEfault(stream,
-        [&] { return real_fread(ptr, 1, total, stream); },
-        [](size_t r) { return r == 0; });
+    size_t bytes;
+    if (held) [[unlikely]] {
+        bytes = freadHeld(real_fread, ptr, total, stream);
+    } else {
+        bytes = retryStdioOnEfault(stream,
+            [&] { return real_fread(ptr, 1, total, stream); },
+            [](size_t r) { return r == 0; });
+    }
     if (__builtin_expect(bytes == total, 1)) return nmemb;   // no divide; see fwrite
     return bytes / size;
 }
@@ -2862,8 +3113,14 @@ SMASH_VISIBLE size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* st
     if (!real_fwrite) return 0;
     auto* vm = smash::g_smash_vm_region;
     size_t total = size * nmemb;
-    if (total && bufferInHeap(ptr, total, vm))
-        smash::vm::warmPages(const_cast<void*>(ptr), total, vm);
+    // Output of the stream buffer's size or more, and any output of an
+    // unbuffered stream, is written straight from the caller's memory:
+    // held for the call (fwriteHeld; out of line, as in fread).
+    bool held = false;
+    if (total && bufferInHeap(ptr, total, vm)) {
+        held = directIo(stream, total) && !g_syscall_wrap_disabled;
+        if (!held) smash::vm::warmPages(const_cast<void*>(ptr), total, vm);
+    }
     warmGlibcFileBuffer(stream, vm);
     if (total == 0 || !stream) return real_fwrite(ptr, size, nmemb, stream);
     // In bytes: a partly written item is progress and must not be written
@@ -2878,7 +3135,9 @@ SMASH_VISIBLE size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* st
     // have told it either; the lock only decides whether THIS caller hears of
     // the loss.
     size_t bytes;
-    if (stream->_IO_write_ptr > stream->_IO_write_base) {
+    if (held) [[unlikely]] {
+        bytes = fwriteHeld(real_fwrite, ptr, total, stream);
+    } else if (stream->_IO_write_ptr > stream->_IO_write_base) {
         bytes = real_fwrite(ptr, 1, total, stream);
     } else {
         bytes = retryStdioOnEfault(stream,
@@ -2899,6 +3158,165 @@ SMASH_VISIBLE int fflush(FILE* stream) {
     auto* vm = smash::g_smash_vm_region;
     warmGlibcFileBuffer(stream, vm);
     int ret = real_fflush(stream);
+    return ret;
+}
+
+// ── The stream functions with no retry of their own ──────────────────
+// What glibc hands the kernel from the caller's memory (directIo) is held
+// for the call; nothing else is done here. The names are from upstream #185.
+SMASH_VISIBLE size_t fread_unlocked(void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    using fn_t = size_t(*)(void*, size_t, size_t, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fread_unlocked);
+    if (!real_fread_unlocked) return 0;
+    CallPins direct;
+    size_t total = 0;
+    if (!g_syscall_wrap_disabled && !__builtin_mul_overflow(size, nmemb, &total) && total &&
+        bufferInHeap(ptr, total, smash::g_smash_vm_region) && directIo(stream, total))
+        direct.add(ptr, total, /*written=*/true);
+    return real_fread_unlocked(ptr, size, nmemb, stream);
+}
+// (As __fread_chk: a call that cannot overflow is the plain call.)
+SMASH_VISIBLE size_t __fread_unlocked_chk(void* ptr, size_t buflen, size_t size, size_t n, FILE* stream) {
+    if (!g_real_fread_unlocked_chk) return fread_unlocked(ptr, size, n, stream);
+    size_t bytes = 0;
+    if (g_syscall_wrap_disabled || __builtin_mul_overflow(size, n, &bytes) || bytes > buflen)
+        return g_real_fread_unlocked_chk(ptr, buflen, size, n, stream);
+    return fread_unlocked(ptr, size, n, stream);
+}
+SMASH_VISIBLE size_t __fread_unlocked_chk_27(void* ptr, size_t buflen, size_t size, size_t n, FILE* stream) {
+    return __fread_unlocked_chk(ptr, buflen, size, n, stream);
+}
+__asm__(".symver __fread_unlocked_chk_27,__fread_unlocked_chk@GLIBC_2.7");
+
+SMASH_VISIBLE size_t fwrite_unlocked(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    using fn_t = size_t(*)(const void*, size_t, size_t, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fwrite_unlocked);
+    if (!real_fwrite_unlocked) return 0;
+    CallPins direct;
+    size_t total = 0;
+    if (!g_syscall_wrap_disabled && !__builtin_mul_overflow(size, nmemb, &total) && total &&
+        bufferInHeap(ptr, total, smash::g_smash_vm_region) && directIo(stream, total))
+        direct.add(ptr, total);
+    return real_fwrite_unlocked(ptr, size, nmemb, stream);
+}
+
+// A string: its length is looked for only when it is on memory of smash's.
+// That second strlen and the hop through here are the price: fputs of a
+// 63-byte string, 15.2 ns before; 16.6 where the string is not smash's and
+// 20.0 where it is (full mode). Making the call as the fwrite it is inside
+// glibc, to measure the string once, came to the same 20.0.
+static inline bool onSmashString(const char* s) {
+    return !g_syscall_wrap_disabled && s && smash::waitpin::onSmashMemory(s, 1);
+}
+SMASH_VISIBLE int fputs(const char* s, FILE* stream) {
+    using fn_t = int(*)(const char*, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fputs);
+    if (!real_fputs) return EOF;
+    if (!onSmashString(s) || !stream) [[likely]] return real_fputs(s, stream);
+    const size_t n = strlen(s);
+    CallPins direct;
+    if (n && directIo(stream, n)) direct.add(s, n);
+    return real_fputs(s, stream);
+}
+SMASH_VISIBLE int _IO_fputs(const char* s, FILE* stream) { return fputs(s, stream); }
+SMASH_VISIBLE int fputs_unlocked(const char* s, FILE* stream) {
+    using fn_t = int(*)(const char*, FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fputs_unlocked);
+    if (!real_fputs_unlocked) return EOF;
+    if (!onSmashString(s) || !stream) [[likely]] return real_fputs_unlocked(s, stream);
+    const size_t n = strlen(s);
+    CallPins direct;
+    if (n && directIo(stream, n)) direct.add(s, n);
+    return real_fputs_unlocked(s, stream);
+}
+SMASH_VISIBLE int puts(const char* s) {
+    using fn_t = int(*)(const char*);
+    SMASH_LAZY_RESOLVE(fn_t, puts);
+    if (!real_puts) return EOF;
+    if (!onSmashString(s)) [[likely]] return real_puts(s);
+    // (puts adds its newline under the stream's lock: it stays puts.)
+    const size_t n = strlen(s);
+    CallPins direct;
+    if (n && directIo(stdout, n)) direct.add(s, n);
+    return real_puts(s);
+}
+SMASH_VISIBLE int _IO_puts(const char* s) { return puts(s); }
+
+// ── A buffer the program gives a stream, and the stream's end ────────
+// See StreamHolds. The old buffer's hold ends after the call (setvbuf and
+// the closes flush from it), the new one's begins after it too: a stream
+// is not used before its setvbuf has returned.
+SMASH_VISIBLE int setvbuf(FILE* stream, char* buf, int mode, size_t size) {
+    using fn_t = int(*)(FILE*, char*, int, size_t);
+    SMASH_LAZY_RESOLVE(fn_t, setvbuf);
+    if (!real_setvbuf) { errno = ENOSYS; return -1; }
+    if (g_syscall_wrap_disabled || !stream) return real_setvbuf(stream, buf, mode, size);
+    const int old = StreamHolds::detach(stream);
+    const int ret = real_setvbuf(stream, buf, mode, size);
+    const int saved = errno;
+    if (ret != 0) {
+        StreamHolds::reattach(old, stream);
+    } else {
+        StreamHolds::attach(stream);   // first: it can be the buffer it was
+        StreamHolds::release(old);
+    }
+    errno = saved;
+    return ret;
+}
+SMASH_VISIBLE int _IO_setvbuf(FILE* stream, char* buf, int mode, size_t size) {
+    return setvbuf(stream, buf, mode, size);
+}
+SMASH_VISIBLE void setbuffer(FILE* stream, char* buf, size_t size) {
+    using fn_t = void(*)(FILE*, char*, size_t);
+    SMASH_LAZY_RESOLVE(fn_t, setbuffer);
+    if (!real_setbuffer) return;
+    if (g_syscall_wrap_disabled || !stream) return real_setbuffer(stream, buf, size);
+    const int old = StreamHolds::detach(stream);
+    real_setbuffer(stream, buf, size);
+    const int saved = errno;
+    StreamHolds::attach(stream);
+    StreamHolds::release(old);
+    errno = saved;
+}
+SMASH_VISIBLE void _IO_setbuffer(FILE* stream, char* buf, size_t size) { setbuffer(stream, buf, size); }
+// (glibc's setbuf calls its setbuffer from inside: a wrapper of its own.)
+SMASH_VISIBLE void setbuf(FILE* stream, char* buf) { setbuffer(stream, buf, BUFSIZ); }
+
+SMASH_VISIBLE int fclose(FILE* stream) {
+    using fn_t = int(*)(FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, fclose);
+    if (!real_fclose) { errno = ENOSYS; return EOF; }
+    if (__builtin_expect(!StreamHolds::any(), 1)) return real_fclose(stream);
+    const int slot = StreamHolds::detach(stream);
+    const int ret = real_fclose(stream);
+    const int saved = errno;
+    StreamHolds::release(slot);
+    errno = saved;
+    return ret;
+}
+SMASH_VISIBLE int _IO_fclose(FILE* stream) { return fclose(stream); }
+SMASH_VISIBLE int pclose(FILE* stream) {
+    using fn_t = int(*)(FILE*);
+    SMASH_LAZY_RESOLVE(fn_t, pclose);
+    if (!real_pclose) { errno = ENOSYS; return -1; }
+    if (__builtin_expect(!StreamHolds::any(), 1)) return real_pclose(stream);
+    const int slot = StreamHolds::detach(stream);
+    const int ret = real_pclose(stream);
+    const int saved = errno;
+    StreamHolds::release(slot);
+    errno = saved;
+    return ret;
+}
+SMASH_VISIBLE int fcloseall(void) {
+    using fn_t = int(*)(void);
+    SMASH_LAZY_RESOLVE(fn_t, fcloseall);
+    if (!real_fcloseall) return EOF;
+    int slots[StreamHolds::kMax];
+    const int n = StreamHolds::detachAll(slots);
+    const int ret = real_fcloseall();
+    const int saved = errno;
+    for (int i = 0; i < n; ++i) StreamHolds::release(slots[i]);
+    errno = saved;
     return ret;
 }
 
@@ -3739,71 +4157,7 @@ SMASH_VISIBLE int execveat(int dirfd, const char* pathname, char* const argv[], 
 // length of the call, as a blocked thread's futex word is (wait_pin.h): the
 // child runs only while this thread is inside the call.
 namespace {
-class SpawnPins {
-public:
-    SpawnPins() = default;
-    SpawnPins(const SpawnPins&) = delete;
-    SpawnPins& operator=(const SpawnPins&) = delete;
-    ~SpawnPins() {
-        if (!nruns_) return;
-        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
-        if (!unpin) return;
-        for (int r = 0; r < nruns_; ++r)
-            for (size_t k = 0; k < run_[r].n; ++k) unpin(run_[r].first + k);
-    }
-    // Every page of [p, p+len) that is smash's: held, and accessible now.
-    void add(const void* p, size_t len, bool written = false) {
-        if (!p || !len || !smash::waitpin::onSmashMemory(p, len)) return;
-        const smash::WaitPinFn pin = smash::g_smash_wait_pin.load(std::memory_order_acquire);
-        const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
-        const auto lo = reinterpret_cast<uintptr_t>(p);
-        const uintptr_t hi = lo + len - 1;
-        for (uintptr_t a = lo;;) {
-            size_t idx = 0;
-            if (pin && unpin && pin(a, &idx) && !note(idx)) unpin(idx);
-            // In user mode, once: a page that is ACTIVE can still have a
-            // protection on it from before the hold (pinWaitPage), and where
-            // the holds are switched off (SMASH_WAIT_PIN=0) or the table
-            // below is full, this is all there is.
-            if (written) smash::vm::touchByteWritable(a);
-            else (void)*reinterpret_cast<const volatile char*>(a);
-            const uintptr_t next = (a | (smash::kPageSize - 1)) + 1;
-            if (next > hi || next < a) break;
-            a = next;
-        }
-    }
-    void str(const char* s) {
-        if (s && smash::waitpin::onSmashMemory(s, 1)) add(s, strlen(s) + 1);
-    }
-    void strv(char* const* v) {
-        if (!v) return;
-        size_t n = 0;
-        while (v[n]) ++n;
-        add(v, (n + 1) * sizeof(char*));
-        for (size_t i = 0; i < n; ++i) str(v[i]);
-    }
-
-private:
-    // Runs of consecutive page indices: a list of any length is one run.
-    bool note(size_t idx) {
-        if (nruns_ && run_[nruns_ - 1].first + run_[nruns_ - 1].n == idx) {
-            ++run_[nruns_ - 1].n;
-            return true;
-        }
-        if (nruns_ > 0 && idx >= run_[nruns_ - 1].first && idx < run_[nruns_ - 1].first + run_[nruns_ - 1].n) {
-            // The page the run ends on, again (two strings on one page):
-            // one hold is enough, and it is the run's.
-            return false;
-        }
-        if (nruns_ == kRuns) return false;
-        run_[nruns_++] = {idx, 1};
-        return true;
-    }
-    static constexpr int kRuns = 64;
-    struct Run { size_t first, n; };
-    Run run_[kRuns];
-    int nruns_ = 0;
-};
+using SpawnPins = CallPins;   // (above, with the stream wrappers that hold it too)
 
 // What glibc's child reads of a posix_spawn_file_actions_t (spawn_int.h;
 // the same since 2.29, and before it for the tags below 3): the object,
@@ -4384,7 +4738,16 @@ SMASH_PATH_PTR(DIR*, opendir, (const char* path), (path), path)
         SMASH_LAZY_RESOLVE(fn_t, name); \
         if (!real_##name) { errno = ENOSYS; return nullptr; } \
         if (!g_syscall_wrap_disabled) smash::vm::warmString(path, smash::g_smash_vm_region); \
-        return real_##name(path, mode, f); \
+        /* The stream lets go of a buffer the program gave it (StreamHolds). */ \
+        const int slot = StreamHolds::detach(f); \
+        FILE* const r = real_##name(path, mode, f); \
+        if (slot >= 0) { \
+            const int saved = errno; \
+            if (r) StreamHolds::attach(r); \
+            StreamHolds::release(slot); \
+            errno = saved; \
+        } \
+        return r; \
     }
 SMASH_FREOPEN(freopen)
 SMASH_FREOPEN(freopen64)

@@ -103,6 +103,9 @@ extern std::atomic<ArenaSettleFn> g_smash_arena_settle;
 // `bits` ends: CompressorThread::holdRange / unholdRange, bits hold::k*.
 using ArenaHoldFn = void (*)(uintptr_t lo, uintptr_t hi, int bits, int set);
 extern std::atomic<ArenaHoldFn> g_smash_arena_hold;
+// The lock of the table of streams whose buffer is held (StreamHolds,
+// linux_syscall_wrappers.cpp), here for the fork lock set.
+inline Spinlock g_stream_hold_lock;
 // The page under addr stays out of the compressor's reach while a thread
 // is blocked on a pthread or semaphore object on it (src/wait_pin.h;
 // CompressorThread::pinWaitPage / unpinWaitPage). Null with SMASH_WAIT_PIN=0.
@@ -639,8 +642,15 @@ struct StdioBufferCaller {
 
     [[gnu::always_inline]] bool contains(uintptr_t ra) const { return ra - lo < len; }
 
+    // From the heap's constructor as well as libsmash's own (this branch's;
+    // the same hole upstream #187 closed for its probe): a library the
+    // program links is initialized before a preloaded one, and when its
+    // constructor read a file through stdio the buffer's call site got an
+    // arena, memoized, and the main thread's later stream buffers of that
+    // size came from it (test_stdio_blocked_read_early).
     void resolve() {
 #if defined(__GLIBC__)
+        if (len) return;
         void* f = dlsym(RTLD_NEXT, "_IO_file_doallocate");
         Dl_info info{};
         void* extra = nullptr;   // RTLD_DL_SYMENT: a const ElfW(Sym)*
@@ -1695,6 +1705,7 @@ public:
         // thread's ThreadState (macOS TSD slot).
         page_map_.forkLocks(set);
         set.add(image_table_lock_);
+        set.add(g_stream_hold_lock);
 #if defined(SMASH_USE_TSD)
         set.add(threadStateFreeLock());
 #endif
@@ -1794,8 +1805,10 @@ public:
         // from the heap being constructed (see core/early_alloc.h).
         early::Window early_window;
         // The first allocation of the process may be the dynamic linker's,
-        // for a thread started before libsmash's constructors (RtldText).
+        // for a thread started before libsmash's constructors (RtldText),
+        // or a stream's buffer (StdioBufferCaller).
         g_rtld_text.resolve();
+        g_stdio_buffer_caller.resolve();
         // Debug timing
         static const bool time_init = [] {
             const char* v = std::getenv("SMASH_TIME_INIT");

@@ -233,6 +233,11 @@ public:
     }
 
     // Refill this cache for (arena, sc) by batch-allocating from the slab.
+    // On a cache line, like the lean entries and for their reason: a relink
+    // that changed nothing here moved it from the start of a line to the
+    // middle of one, and larson read 140 -> 133-136 M ops/s
+    // (agents/performance.md, "The lean entries' alignment").
+    __attribute__((aligned(64)))
     void* refill(uint8_t sc, uint8_t arena, Slab* slab);
 
     // Legacy refill (for callers that pass the slab directly)

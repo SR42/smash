@@ -1279,6 +1279,35 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
 endif()
 
+# A stdio call that blocks in glibc's own read() or write() past the cold
+# timeout, on memory of the program's: a setvbuf buffer, the caller's buffer
+# of a large fread or fwrite (from upstream #183/#185; the cases marked in
+# the file are this branch's). 28 cases of about 7 s each. _protread: the
+# PROT_READ watch in place of soft-dirty, a few cases.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
+  set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
+  smash_add_preload_test(test_stdio_blocked_read stdio_blocked_read_test
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 900)
+  smash_add_preload_test(test_stdio_blocked_read_large_only stdio_blocked_read_test
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 900)
+  smash_add_preload_test(test_stdio_blocked_read_protread stdio_blocked_read_test
+    ARGS "fread_direct,getline,getline_unbuf,getline_shared,fwrite_direct,setvbuf_release"
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_SOFTDIRTY=0" TIMEOUT 600)
+  # _early (this branch's): a library the program links has read a file
+  # through stdio before any constructor of a preloaded library ran. The
+  # cases on a buffer glibc allocates.
+  add_library(early_stdio_lib SHARED helpers/early_stdio_lib.cpp)
+  add_executable(stdio_blocked_read_early_test stdio_blocked_read_test.cpp)
+  set_target_properties(stdio_blocked_read_early_test PROPERTIES CXX_STANDARD 20)
+  target_compile_definitions(stdio_blocked_read_early_test PRIVATE SMASH_TEST_EARLY_STDIO)
+  target_link_libraries(stdio_blocked_read_early_test PRIVATE early_stdio_lib Threads::Threads)
+  smash_add_preload_test(test_stdio_blocked_read_early stdio_blocked_read_early_test
+    ARGS "fgets_first,fscanf,getline_libc,getc_unlocked"
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 600)
+endif()
+
 # The large-file names of wrapped functions (pread64, preadv64, getrlimit64,
 # ...; and prlimit beside prlimit64): one function under two names in
 # glibc, and libsmash defined one, so Python, git and SQLite called past the

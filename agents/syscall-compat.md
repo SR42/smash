@@ -1257,6 +1257,120 @@ buffer of its own.
 
 Test: `test_lfs_names[_large_only]`.
 
+## A stdio call blocked on the program's memory (fixed 2026-12-15, from upstream #183/#185/#187)
+
+glibc moves a stream's data with `read()` and `write()` calls of its own,
+from every stdio function, and no wrapper sees them. A call that blocks
+there (a `getline` on a pipe with nothing in it, a server waiting on stdin
+for its next request, an `fwrite` into a pipe nobody reads) sits in the
+kernel for as long as it takes, and the kernel copies when the data or the
+room comes. A page that was made inaccessible in between fails the copy:
+`EFAULT`, the stream's error flag, a line or a block lost. Warming before
+the call does nothing for it, and the retry of this branch's `fgets`,
+`fgetc`, `fread` and `fwrite` wrappers answers only the calls that have
+one and only where the failed call consumed nothing (a pipe; not a
+terminal, which has taken the line out of its queue by then).
+
+Upstream met it as clangd's "Transport error: Bad address" after ten quiet
+seconds: `fgets(stdin)`, the buffer glibc had allocated. **That case does
+not arise here**: a buffer glibc allocates has been the system allocator's
+since 2026-10-15 (`StdioBufferCaller`). What was left, measured with
+upstream's test at its final form and this branch's additions, each call
+blocked for the cold floor and 2.5 s more:
+
+| what the kernel copies to or from | before (full / large-only) |
+|---|---|
+| a buffer glibc allocated (10 cases) | pass / pass |
+| a 1 MiB `setvbuf` buffer: `getline` | `EFAULT` / `EFAULT` |
+| the same: `fgets`, `fgetc` | pass (the wrapper's retry) |
+| the byte inside the `FILE` of an unbuffered stream (`setvbuf(f, NULL, _IONBF, 0)`): `getline` | `EFAULT` / pass (the `FILE` is glibc's) |
+| the caller's 1 MiB buffer: `fread`, `fread_unlocked` | `EFAULT` / `EFAULT` |
+| the caller's 12 KiB string or block: `fputs`, `fwrite`, the `_unlocked` forms | `EFAULT`, 4096 of 12288 bytes written / the same |
+| a buffer glibc allocated, **in a program that links a library whose constructor used stdio** | `EFAULT` / pass |
+
+What holds each now:
+
+- **A buffer the program gives a stream** (`setvbuf`, `setbuffer`,
+  `setbuf`; the unbuffered stream's byte in the `FILE` is the same case:
+  after the call it is `_IO_buf_base`) is held from that call until the
+  call that ends it: `fclose`, `pclose`, `fcloseall`, `freopen`, the next
+  `setvbuf` (`StreamHolds` in `linux_syscall_wrappers.cpp`,
+  `hold::kStdio`). Upstream pins with its syscall guard; here it is a
+  reason bit of `CompressorThread::holdRange`, so a fork child, which has
+  the stream, has the hold (`getline_fork`; a wait pin's count is the
+  parent's alone).
+  - A hold bit is not a count and two streams' buffers can share a page
+    (two small ones in a slab span, two parts of one block). The streams
+    are in a table (128; its lock is in the fork lock set) and a release
+    leaves alone what another entry covers (`getline_shared`,
+    `release_shared`).
+  - **A page held for a stream stays writable** (`keptWritable`): the
+    kernel writes into it through the program's own mapping. The other
+    reasons only keep a page uncompressed, and Phase 3's `PROT_READ` watch
+    took such a page like any other: with the hold alone the `setvbuf`
+    cases still failed under `SMASH_SOFTDIRTY=0`
+    (`test_stdio_blocked_read_protread`).
+  - The old buffer's hold ends after the call (`setvbuf` and the closes
+    flush from it), and the entry is detached before it: by the time the
+    call has returned, the `FILE*` can be another stream's.
+- **The caller's memory, where glibc hands it to the kernel as it is**
+  (`directIo`: a transfer of the stream buffer's size or more, anything on
+  an unbuffered stream) is held for the call with wait pins, a run of them
+  (`CallPins`, the class `posix_spawn` uses): `fread`, `fread_unlocked`,
+  `__fread_unlocked_chk`, `fwrite`, `fwrite_unlocked`, `fputs`,
+  `fputs_unlocked`, `puts`. A string's length is looked for only when it is
+  on memory of smash's.
+- **The call site of glibc's buffer allocation is found in the heap's
+  constructor**, not only in libsmash's own at priority 50 (the same for
+  ld.so's code, `RtldText`). A library the program links is initialized
+  first, and a stream its constructor read through gave the call site an
+  arena, memoized, before the range was known: the main thread's later
+  buffers of that size class came from the arena (upstream met the same
+  through its probe, #187). `test_stdio_blocked_read_early`.
+
+**Upstream's test said its direct-write case passed with no pin
+"(unexplained)"**: its main thread took `strlen()` of the source string
+after the cool-down, which brought the pages back before the pipe was
+drained. With the expected length taken first, the case fails without the
+hold (both `fputs` and `fwrite`).
+
+Not taken from upstream: the `FILE` itself from the system allocator
+(here the kernel touches a `FILE` only where the stream is unbuffered,
+which the hold covers), the start-up probe that finds glibc's allocation
+sites by making streams (this branch reads `_IO_file_doallocate`'s range
+from the symbol table), and #187's fallback for a probe that found nothing
+(some sixty wrappers that pin the stream's buffer per call).
+
+**Not covered.**
+- A libc whose `_IO_file_doallocate` cannot be found (not glibc, or the
+  symbol gone): stream buffers are smash's and only the four wrappers'
+  retry stands. Nothing reports it.
+- A stream closed without one of the wrappers (`exit`, a `popen` stream
+  never `pclose`d, glibc's own `_IO_` calls from inside): its entry stays
+  until the address is a stream's again, its hold until the buffer is
+  freed.
+- More than 128 streams at once with a buffer of the program's: the rest
+  are held until the buffer is freed.
+- glibc before 2.37 passes a long `%s` argument of `fprintf` down the
+  direct path; later versions copy through their own buffer. Wide streams.
+- `fcloseall`, `pclose`, `puts` and `__fread_unlocked_chk` have no case in
+  the test (the code is `fclose`'s, `fputs`'s and `fread_unlocked`'s).
+- The `_IO_fputs`, `_IO_puts`, `_IO_setvbuf`, `_IO_setbuffer`,
+  `_IO_fclose` names glibc gives the same functions are exported; the
+  `_IO_` names of the older wrappers (`_IO_fread`, `_IO_fgets`,
+  `_IO_fwrite`, `_IO_fflush`, `_IO_getc`) are not.
+
+Cost, measured against the tree before (9 interleaved runs, a stream on
+`/dev/null` or `/dev/zero`): `fputs` of a 63-byte string 15.2 → 16.9 ns
+where the string is not smash's (the hop through the wrapper and the
+address test) and 20.4 ns where it is (its length is taken a second time;
+making the call as the `fwrite` it is inside glibc came to the same);
+`fread` of 64 bytes 24.0 → 25.1 ns; `fwrite` of 64 bytes, a 64 KiB `fread`
+or `fwrite` on heap memory (the pins in place of the touch that was
+there) and `fopen` + `fclose` unchanged. The held `fread` and `fwrite`
+are out of line (`freadHeld`, `fwriteHeld`): with the pins' frame in the
+wrapper, every `fread` paid 2 ns more.
+
 ## Upstream's syscall guard, and what is not covered here (2026-12-14)
 
 Upstream #176 replaced its hand-written handling with a guard that pins,
