@@ -70,6 +70,7 @@ REQUIRED = [
     ("paths and out-parameters on compressed pages", r"test_path_efault.*|test_syscall_side_effect", "linux", 3),
     ("frame dropped while PROT_NONE was refused", r"test_vma_reclaim_cap", "linux", 1),
     ("direct block grown in place", r"test_realloc_direct", "linux", 1),
+    ("where a thread cache keeps a stack, at every arena count", r"test_thread_cache_geometry_.*", "linux", 6),
     ("soak", r"test_soak.*", "linux", 4),
     ("fork under threads (upstream #132, #138)", r"test_fork_stress.*", "linux", 4),
 ]

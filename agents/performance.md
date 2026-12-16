@@ -57,7 +57,10 @@ cold-arena feedback) the budget would give depth 2; the floor keeps 4, at
 144 KB per thread. On 4 CPUs or fewer (4 arenas) the budget would give depth
 64; the cap keeps 16.
 
-**The runtime layout itself costs 1–5%.** Against the compile-time 16 x 16, at
+**The runtime layout itself costs 1–5%** (as measured in November, on a pair
+of 11 ns; on the 7 ns pair of December the same loads were 18-30 %, and the
+layout no longer has them: "The thread cache's fixed geometry" below).
+Against the compile-time 16 x 16, at
 16 arenas, where the split is the same (`L16` and `RT` in `$S/lanes/speed3.tsv`
 and `speed4.tsv`, two campaigns of 11 interleaved runs each on a quiet machine,
 paired medians):
@@ -1936,3 +1939,111 @@ time, full mode): glibc 216 176 and 214 456 iterations; the 32 MiB cap
 threads do to a fixed 32 MiB (upstream's case) cannot be measured on this
 host; the cap stays fixed until it has been.
 
+## The thread cache's fixed geometry (2026-12-16)
+
+The comparison with upstream master (2350f09) had the branch behind on the
+plain pair: malloc(64)+free 7.1 ns against 6.2, and linux-scalability, which
+is that pair on four threads, 830 M ops/s against 1090. Both libraries take
+the lean entries, and the instructions differ in one thing. Upstream's cache
+is 16 lanes of 16 and the compiler knows it. The branch's cache was laid out
+by the arena count, so `xxmalloc` and `xxfree` loaded four values from the
+cache's header on every call: the stacks' base, the depth's shift, the lane
+mask and the depth. In November that measured 1-5 % (above), on a pair of
+11 ns; with the double-free switch and the out-of-line call gone the pair is
+7 ns and the same loads are a fifth of it.
+
+**Which of the four.** Scratch builds of e4501a5 with a subset of them
+compiled in as constants (16 arenas, where the constants are what the
+runtime values are; medians of 5-7 interleaved runs; `hb small_pair` and
+`bench_alloc_speed --threads 4 --iterations 20000000 --bench scalability`):
+
+| constants | malloc(64)+free, ns | linux-scalability, M ops/s |
+|---|---|---|
+| none (e4501a5) | 7.25 | 849 |
+| shift | 7.21 | 839 |
+| base | 7.04 | 913 |
+| mask | 6.64 | 893 |
+| mask, depth | 6.67 | 827 |
+| shift, base | 6.79 | 1015 |
+| mask, base | 6.37 | 1056 |
+| mask, shift, base | 6.08 | 1174 |
+| all four | 5.97 | 1226 |
+| upstream master | 6.35 | 1077 |
+
+No single load is the cost, and the gains do not add. A slot's address is on
+the path from one call to the next (free stores the pointer into the slot
+that the next malloc loads), and it was made of three loaded values; the
+November attempt took one of them away (the base) and measured nothing.
+
+**What the layout is now.** The count area is as long as `kMaxCacheLanes`
+lanes need (16 KiB, of which a process touches 128 bytes a lane), so the
+stacks start at a fixed offset; every stack has room for 16 pointers
+whatever depth is in use; and the arena is the lane, with no mask (an arena
+that reaches a thread cache has slabs, so its number is below
+`getTotalArenas()`, which is the lane count; a build with `SMASH_CACHE_LANES`
+still masks). The depth is still loaded: it only feeds a branch. Same build
+recipe for all three libraries, medians of 5-7 interleaved runs:
+
+| 16 arenas (this host) | e4501a5 | fixed geometry | upstream master |
+|---|---|---|---|
+| malloc(64)+free, ns | 7.26 | 5.93 | 6.36 |
+| linux-scalability, 4 threads, M ops/s | 828 | 1244 | 1088 |
+| threadtest, 4 threads | 144 | 146 | 128 |
+| larson, 4 pairs | 141 | 144 | 141 |
+| 100k small objects, random free order, ns | 37.8 | 37.2 | 33.5 |
+
+**What it costs.** Address space: 16 KiB of counts and 8 KiB a lane, so 144
+KiB a thread at 16 arenas (130 before), 528 at 64 (136) and 1040 at 128
+(272), from the bootstrap arena (15 GiB at most). Memory: nothing at 16
+arenas or fewer, where a stack was 16 pointers already. Where the depth is 8
+or 4 a stack uses a half or a quarter of its 128 bytes, and the stacks a
+thread uses are spread over up to four times the pages.
+
+**Emulating a host of 128 CPUs.** A preload that answers
+`sysconf(_SC_NPROCESSORS_ONLN)` with 128, so that the library takes the
+shape it has there: 64 arenas, lanes of depth 4. The threads still run on
+this host's 8 CPUs: this measures the layout, not 128 threads running at
+once. Memory, with 128 threads that each allocate and free four blocks of S
+sizes (16 B to 8 KiB) from N call sites and then wait (RSS per thread, KiB;
+most of it is the blocks the caches hold, not the caches):
+
+| call sites x sizes | e4501a5 | fixed geometry | depth 16 | upstream master |
+|---|---|---|---|---|
+| 8 x 8 | 169 | 244 | 325 | 202 |
+| 32 x 21 | 3211 | 3594 | 4285 | 2126 |
+| 64 x 21 | 5181 | 5569 | 6678 | 2428 |
+
+So 75 to 390 KiB more a thread, the upper end being every lane in use (64
+lanes, 6 KiB more each). Speed (medians of 5):
+
+| emulated 128 CPUs | e4501a5 | fixed geometry | depth 16 | upstream master |
+|---|---|---|---|---|
+| malloc(64)+free, ns | 7.26 | 5.88 | 5.88 | 6.32 |
+| 100k small objects, random free order, ns | 65.3 | 61.4 | 37.0 | 33.7 |
+| linux-scalability, 4 threads | 842 | 1239 | 1243 | 1094 |
+| linux-scalability, 8 threads | 1619 | 2263 | 2278 | 1955 |
+| threadtest, 4 threads | 89 | 91 | 143 | 127 |
+| threadtest, 8 threads | 110 | 133 | 169 | 146 |
+| larson, 4 pairs | 63.5 | 64.8 | 142 | 139 |
+| larson, 8 pairs | 109 | 119 | 263 | 258 |
+
+The pair gains what it gains at 16 arenas. Everything that goes deeper than
+four objects is where it was, at half of upstream's speed: that is the
+depth, as the table at the top of this file has it, and upstream gets its
+speed there from lanes that four arenas share (`test_thread_cache_lanes_64`
+fails on its library).
+
+**Depth 16 at every arena count: measured, not taken.** With room for 16
+pointers in every stack, the depth at 64 arenas is one constant
+(`-DSMASH_THREAD_CACHE_MAX=1024`; the "depth 16" columns). It is upstream's
+speed or better with the lanes apart, `test_thread_cache_lanes_64` passes,
+and so does `test_cooling_close` at 64 arenas (128 of 38208 churn
+allocations on cooling pages, 122 at depth 4). What it costs is the budget:
+up to 1024 pointers a class held by a thread instead of 256, which is the
+"depth 16" column of the memory table, a third more than the fixed geometry
+alone where a thread uses many call sites. The budget stays 256 until
+someone decides that trade for hosts above 16 CPUs.
+
+**The alternative without the memory**: the stacks packed as before, the
+base at a fixed offset and no mask ("mask, base" above) reaches upstream's
+speed and does not pass it.

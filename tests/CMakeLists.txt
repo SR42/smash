@@ -3836,6 +3836,27 @@ foreach(_arenas 64 128 4)
                       "SMASH_COLD_ARENA_FEEDBACK=0" "SMASH_NO_COMPRESSOR=1")
 endforeach()
 
+# Thread-cache geometry: where a stack of the cache is does not depend on the
+# arena count (the stacks start at one offset and each has room for 16
+# pointers), so the lean malloc and free load the depth from the cache's
+# header and nothing else. Direct-linked; one run per arena count, with the
+# lanes and the depth the count must give (the last with cold-arena feedback:
+# 64 hot arenas and 64 cold).
+add_executable(test_thread_cache_geometry test_thread_cache_geometry.cpp ${printf_SOURCE_DIR}/printf.cpp)
+target_include_directories(test_thread_cache_geometry PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_thread_cache_geometry PRIVATE alloc8::headers)
+foreach(_geo "4;4;16" "16;16;16" "32;32;8" "64;64;4" "128;128;4")
+  list(GET _geo 0 _arenas)
+  list(GET _geo 1 _lanes)
+  list(GET _geo 2 _depth)
+  add_test(NAME test_thread_cache_geometry_${_arenas} COMMAND ${CMAKE_COMMAND} -E env
+    "SMASH_NUM_ARENAS=${_arenas}" "SMASH_COLD_ARENA_FEEDBACK=0"
+    $<TARGET_FILE:test_thread_cache_geometry> ${_lanes} ${_depth})
+endforeach()
+add_test(NAME test_thread_cache_geometry_feedback COMMAND ${CMAKE_COMMAND} -E env
+  "SMASH_NUM_ARENAS=64" "SMASH_COLD_ARENA_FEEDBACK=1"
+  $<TARGET_FILE:test_thread_cache_geometry> 128 4)
+
 # Over-aligned footprint: SmashHeap::memalign() sends every alignment > 16 B to
 # LargeAlloc, which rounds up to a whole page — so an `alignas(64)` 64-byte
 # object costs a full kernel page (64x on 4 KiB pages, 256x on macOS arm64's

@@ -63,10 +63,28 @@ class alignas(64) ThreadCache {
     // random replace 11.7 against 9.3 (agents/performance.md).
     //
     // Layout of one allocation (layout(), the same for every cache of the
-    // process): this 64-byte header, then lanes * kLaneStride 2-byte
-    // counts (compact, touched on every malloc and free, so they stay in L1;
-    // interleaving them with the pointers cost a miss on the count and on
-    // the slot), then lanes * kLaneStride stacks of depth pointers.
+    // process): this 64-byte header, then the 2-byte counts (compact, touched
+    // on every malloc and free, so they stay in L1; interleaving them with
+    // the pointers cost a miss on the count and on the slot), then
+    // lanes * kLaneStride stacks of pointers.
+    //
+    // Where a stack is does not depend on the arena count: the count area is
+    // as long as kMaxCacheLanes lanes need, so the pointers start at a fixed
+    // offset (kPtrsOffset), and every stack has room for kMaxLaneDepth
+    // pointers whatever depth is in use (kStackSlotsShift). What the arena
+    // count decides is how many lanes exist and how deep a stack may fill
+    // (depth_), which is one load on a malloc or free. The lean entries used
+    // to load four values from this header on every call (the pointer base,
+    // the depth's shift, the lane mask, the depth), and the two that the
+    // stack's address was made of cost the most: malloc(64)+free 7.3 -> 5.9
+    // ns and linux-scalability at 4 threads 830 -> 1240 M ops/s with them and
+    // the mask gone, on a host with 16 arenas, where the stacks are where
+    // they were (agents/performance.md, "The thread cache's fixed geometry").
+    // The price is address space, and memory where the depth is under 16: a
+    // stack is 128 bytes of which a host with 64 arenas uses 32, so the
+    // stacks a thread uses are spread over up to four times the pages
+    // (what is never touched is never resident: the cache comes from fresh
+    // bootstrap memory and only the counts of the lanes in use are cleared).
     //
     // A lane has kLaneStride stacks, the class count rounded up to a power
     // of two, so a stack's index is a shift and an add. With the 52 classes
@@ -87,6 +105,11 @@ class alignas(64) ThreadCache {
     static_assert(kNumClasses <= static_cast<int>(kLaneStride), "a lane has a stack per size class");
     static constexpr uint32_t kMinLaneDepthShift = 2;   // depth >= 4
     static constexpr uint32_t kMaxLaneDepthShift = 4;   // depth <= 16
+    static constexpr uint32_t kStackSlotsShift = kMaxLaneDepthShift;   // a stack's room, in pointers
+    static constexpr size_t kHeaderBytes = 64;
+    static constexpr size_t kCountsBytes =
+        (static_cast<size_t>(kMaxCacheLanes) * kLaneStride * sizeof(uint16_t) + 63) & ~size_t{63};
+    static constexpr size_t kPtrsOffset = kHeaderBytes + kCountsBytes;
     static_assert((kMaxCacheLanes & (kMaxCacheLanes - 1)) == 0, "SMASH_CACHE_LANES must be a power of 2");
     static_assert(kThreadCacheMaxPerClass >= (1 << kMinLaneDepthShift),
                   "drain buffers are sized kThreadCacheMaxPerClass and must hold a lane");
@@ -109,41 +132,47 @@ public:
         uint32_t shift = kMinLaneDepthShift;
         while (shift < kMaxLaneDepthShift &&
                (size_t{2} << shift) * lanes <= static_cast<size_t>(kThreadCacheMaxPerClass)) ++shift;
-        const size_t slots = static_cast<size_t>(lanes) * kLaneStride;
-        const size_t ptrs_offset = sizeof(ThreadCache) + ((slots * sizeof(uint16_t) + 63) & ~size_t{63});
-        return Layout{lanes, shift, ptrs_offset, ptrs_offset + (slots << shift) * sizeof(void*)};
+        const size_t stacks = static_cast<size_t>(lanes) * kLaneStride;
+        return Layout{lanes, shift, kPtrsOffset, kPtrsOffset + (stacks << kStackSlotsShift) * sizeof(void*)};
     }
 
     ThreadCache* pool_next;
 
 private:
-    void** ptrs_;           // stack i is ptrs_[i << depth_shift_ ...]
+    uint32_t depth_;        // how many pointers a stack may hold (4, 8 or 16)
     uint32_t lane_mask_;    // lanes - 1
-    uint32_t depth_;
-    uint32_t depth_shift_;
     uint32_t num_stacks_;   // lanes * kLaneStride
 
-    // The counts follow the header (see Layout).
+    // The counts follow the header, the stacks follow the count area (see
+    // Layout); both at offsets the compiler knows.
     uint16_t* counts() { return reinterpret_cast<uint16_t*>(this + 1); }
     const uint16_t* counts() const { return reinterpret_cast<const uint16_t*>(this + 1); }
+    void** ptrs() { return reinterpret_cast<void**>(reinterpret_cast<char*>(this) + kPtrsOffset); }
 
     struct Lane {
         void** ptrs;
         uint16_t& count;
     };
-    Lane lane(uint32_t i) { return Lane{ptrs_ + (static_cast<size_t>(i) << depth_shift_), counts()[i]}; }
+    Lane lane(uint32_t i) { return Lane{ptrs() + (static_cast<size_t>(i) << kStackSlotsShift), counts()[i]}; }
     uint16_t laneCount(uint32_t i) const { return counts()[i]; }
 
+    // The stack of (arena, class). There is a lane for every arena, and an
+    // arena that reaches a thread cache is one whose slabs exist (its number
+    // is below getTotalArenas(): a slab's own, a span's, the routing memo's),
+    // so the arena is the lane and nothing is masked. Only a build that caps
+    // the lanes (SMASH_CACHE_LANES) folds arenas onto them.
     uint32_t idx(uint8_t arena, uint8_t sc) const {
+#ifdef SMASH_CACHE_LANES
         return ((arena & lane_mask_) << kLaneStrideShift) + sc;
+#else
+        return (static_cast<uint32_t>(arena) << kLaneStrideShift) + sc;
+#endif
     }
 
 public:
     explicit ThreadCache(const Layout& l) {
         pool_next = nullptr;
-        ptrs_ = reinterpret_cast<void**>(reinterpret_cast<char*>(this) + l.ptrs_offset);
         lane_mask_ = l.lanes - 1;
-        depth_shift_ = l.depth_shift;
         depth_ = 1u << l.depth_shift;
         num_stacks_ = l.lanes * kLaneStride;
         __builtin_memset(counts(), 0, num_stacks_ * sizeof(uint16_t));
@@ -265,7 +294,7 @@ public:
     uint32_t lanes() const { return lane_mask_ + 1; }
     uint32_t laneDepth() const { return depth_; }
 };
-static_assert(sizeof(ThreadCache) == 64, "the counts start one cache line in");
+static_assert(sizeof(ThreadCache) == 64, "the counts start one cache line in (kHeaderBytes)");
 
 // Pool of thread caches for reuse across threads
 class ThreadCachePool {
