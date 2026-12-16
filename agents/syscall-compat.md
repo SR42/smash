@@ -1394,6 +1394,21 @@ names:
   (upstream's `sysguard_test`: `raw_execve`, `raw_recvmsg_control`,
   `raw_nested` fail here; the other five cases pass). `syscall()` is
   libsmash's and looks at futex calls and the descriptor calls only.
+- **An `ioctl` whose argument points at more memory** (found 2026-12-16
+  with the `sock_ioctl` case of upstream #190's test: `SIOCETHTOOL` with
+  its `ifr_data` on a compressed page, `EFAULT`; `SIOCGIFCONF` into a
+  compressed `ifc_buf` the same). The wrapper warms and retries on the
+  argument alone. **The two shapes a socket's ioctls have are held now**
+  (`socketIoctl`): `ifconf`'s buffer, whose length the argument gives, and
+  an `ifreq`'s `ifr_data` for `SIOCETHTOOL`, `SIOC[GS]HWTSTAMP`, the two
+  bonding queries and `SIOCDEVPRIVATE`..+15, whose length only the driver
+  knows: 256 bytes before the call (every fixed ethtool structure), 64 KiB
+  after an `EFAULT`, a guess both times, and a guessed range stops at the
+  first page past its start that cannot be held (it may be freed: a write
+  there is upstream #189's defect). `test_ioctl_nested_*`. **Still not
+  covered**: the wireless extensions (0x8Bxx), `SIOCWANDEV`, and every
+  other driver's ioctls with pointers inside: `SG_IO`, `USBDEVFS_*`,
+  `I2C_RDWR`, `SPI_IOC_MESSAGE`, DRM, V4L2, KVM. None probed here.
 - **72 of the 103 libc functions** have no wrapper here; 11 of them are the
   names of the section above, fixed. The rest, by what they hand the
   kernel:

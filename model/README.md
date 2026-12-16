@@ -739,3 +739,40 @@ What the fix leaves: with settle failures (VMA cap), a page that is COMPRESSED w
 Not modeled: a caller page that is ACTIVE but inaccessible (a recycled uffd page never touched since); the touch decision for it is ACTIVE = settled both before and after this fix.
 
 Regression test: `tests/guard_empty_touch_test.cpp` (`test_guard_empty_touch{,_large_only,_classic}`): master makes 16384 of 16384 freed pages resident (+64 MiB RSS) in all three; the fix none.
+
+## Which syscall variants apply to an fd (SmashFdClass)
+
+syzkaller describes `write()` 31 ways; 28 are device-specific (ALSA sequencer, RDMA uverbs, uhid, vhost-net) and read pointers out of the data being written. The guard merged them all and applied them to every fd, so an ordinary `write()` whose data held a pointer-shaped word pinned and restored the range that word named (clangd: 1.4M pages per run). Now each variant applies only to fds whose fstat file type (and, for a socket, SO_DOMAIN) its fd kind can have (tools/sysguard/gen_table.py derives the kind's signature from its constructors). The guard classifies the fd at the call, lazily: only when a conditional variant would pin a smash page nothing else pinned.
+
+Actors: one fd number bound to a file, a device or nothing; the app rebinds it through smash's wrappers (seen) or through calls smash does not interpose (glibc's `__close` / `__open` inside fclose / fopen: unseen); one write() through the guard (start, decide, the kernel's fd lookup and access). Invariants: `NoUnderPin` (the kernel never acts on a device without the device variant), `NoGarbagePin` (a plain file never gets it).
+
+| cfg | Mode | another thread rebinds during the call | TLC (local, 4 workers, deadlock checking on) |
+|---|---|---|---|
+| `_merged_buggy` | master: every variant on every fd | no | NoGarbagePin violated (4-state trace) |
+| `_cache_buggy` | per-fd cache, invalidated by seen close / open | no | NoUnderPin violated (8 states: write to a file caches "file", unseen rebinding to a device, write) |
+| `_percall_fixed` | fstat at every call (the fix) | no | no error (12 distinct states) |
+| `_percall_race_buggy` | fstat at every call | yes | NoUnderPin violated (5 states: rebinding between the guard's fstat and the kernel's fd lookup) |
+
+The last row is the one way left to under-pin: the program closes and reopens, or dup2s onto, the number another of its threads is writing to at that moment, so that write lands on an object the writer did not name. That is why there is no per-fd cache: glibc's own close and open are not interposed, so no cache invalidation can be complete.
+
+`SmashFdClass.lean`: `percall_safe` (every reachable state of the fix, no rebinding during a call: never under-pins, never applies the device variant to a file; an inductive invariant checked over all 216 states by `decide`), and the three counterexamples `merged_garbage`, `cache_underpin`, `percall_race_underpin` as explicit traces. Axioms: propext only.
+
+## How the guard touches a page whose settle failed (SmashGuardTouch)
+
+Closes the window SmashGuardEmpty left (`_settlefail_fixed`): a pinned page whose settle failed (VMA cap) is checked unsettled, then freed and decommitted, then write-touched, and the zero page becomes a private frame the allocator believes released. The guard now reads the page first (src/sysguard/sysguard.cpp, `Guard::pinPage`): an inaccessible page (PROT_NONE or uffd MISSING) faults and smash's handler restores it (COMPRESSED: plain RW, ACTIVE) or declines it (EMPTY); a decommitted page reads the zero page and gets no frame. It then checks again and write-touches only a page that is still unsettled, which is a PROT_READ page (MONITOR: ACTIVE_MONITORING or COMPRESSED_SHADOW) whose settle failed: a read does not fault on it.
+
+The model extends SmashGuardEmpty with the PROT_READ state and separate read / write accessibility; `settled` is ACTIVE or EMPTY (#189); the kernel WRITES the caller's page b.
+
+| cfg | Mode | PROT_READ pages | TLC (local, 4 workers, deadlock checking on) |
+|---|---|---|---|
+| `_checkwrite_buggy` | #189: check, write | no | NoHiddenFrame violated (8 states: settle fails on compressed f, check, free, decommit, write) |
+| `_readfirst_fixed` | read, check, write | no | no error (954 distinct states) for KernelSafe and NoHiddenFrame |
+| `_readfirst_monitor_fixed` | read, check, write | yes | no error (3558 distinct states) for KernelSafe and HiddenOnlyAfterReadOnlySettleFail |
+| `_readfirst_monitor_residual_buggy` | read, check, write | yes | NoHiddenFrame violated (10 states): what is left |
+| `_readonly_buggy` | read only | yes | KernelSafe violated (10 states): a PROT_READ buffer page whose settle failed needs the write |
+
+What is left: a frame on a released page only after a settle that failed on a PROT_READ page that is then freed and decommitted between the second check and the write. Closing that too would need the guard to make the page writable under its page lock (a settle retry with the fault handler's VMA-cap fallbacks), not a user-mode write.
+
+`SmashGuardTouch.lean`: one page with the guard's whole protocol and any interleaving of allocation, owner writes (faulting back), free, decommit and compression while unpinned. `reachable_safe` (readfirst: no reachable state has a hidden frame; an inductive invariant checked over all 432 states by `decide`) and `checkwrite_hidden_frame` (#189's order reaches one). Axioms: propext only. No PROT_READ state in the Lean model (the TLA+ `_readfirst_monitor_*` cfgs cover it).
+
+Not tested by a regression test: the window needs a settle to fail (vm.max_map_count reached) on a page freed and decommitted within it, which no test can arrange deterministically.

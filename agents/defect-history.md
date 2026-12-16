@@ -2535,3 +2535,21 @@ mean 5.25 -> 4.95 ms against the tree before the merge step.
 within about 10 ms") and it was taken as a cost of 10 ms at most once per
 process; for a short process that is twice its life. The spawn benchmark
 reports a mean, in which one slow start in 30 was 5 %.
+
+## A socket ioctl with a pointer inside its argument failed on compressed memory (fixed 2026-12-16)
+
+**Symptom.** `ioctl(s, SIOCGIFCONF, &ifc)` with `ifc_buf` in the heap, or
+`ioctl(s, SIOCETHTOOL, &ifr)` with the command structure there, returns -1
+with "Bad address" when that memory has been compressed. Both modes.
+
+**Cause.** The `ioctl` wrapper warms its argument and retries after an
+`EFAULT` on the argument alone; what a pointer inside names it never saw.
+
+**Fix and test.** `socketIoctl`; `test_ioctl_nested_*`
+([syscall-compat.md](syscall-compat.md), "Upstream's syscall guard, and
+what is not covered here", which also lists the drivers still exposed).
+
+**Why nothing caught it.** The audit of 2026-10 probed one buffer per
+system call, the argument itself. Found by running the coverage case of
+upstream #190's test (its guard reads every such pointer from syzkaller's
+descriptions) against this branch's library.

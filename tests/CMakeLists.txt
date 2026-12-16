@@ -1252,6 +1252,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# A socket ioctl whose argument points at memory that has been compressed
+# (SIOCGIFCONF's ifc_buf, SIOCETHTOOL's ifr_data): the kernel copies there,
+# and the wrapper warmed and retried on the argument alone. Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(ioctl_nested_test ioctl_nested_test.cpp)
+  set_target_properties(ioctl_nested_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(ioctl_nested_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_in_case ifconf ethtool ethtool_split ethtool_heap)
+    foreach(_in_lo 0 1)
+      set(_in_name test_ioctl_nested_${_in_case})
+      if(_in_lo)
+        set(_in_name test_ioctl_nested_${_in_case}_large_only)
+      endif()
+      smash_add_preload_test(${_in_name} ioctl_nested_test
+        ARGS ${_in_case}
+        ENV "SMASH_LARGE_ONLY=${_in_lo}" "SMASH_COLD_TIMEOUT_SEC=1"
+        TIMEOUT 120)
+    endforeach()
+  endforeach()
+endif()
+
 # A thread on its way out frees the cached stacks of earlier threads, and
 # glibc reads each one's DTV there with every signal blocked: a DTV on a page
 # that had gone cold killed the process (from upstream #182, test and all).

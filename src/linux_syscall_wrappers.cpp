@@ -38,6 +38,8 @@
 #include <sys/ioctl.h>
 #include <linux/types.h>
 #include <linux/userfaultfd.h>
+#include <linux/sockios.h>
+#include <net/if.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/statvfs.h>
@@ -225,15 +227,23 @@ public:
         if (nruns_) [[unlikely]] unpinAll();
     }
     // Every page of [p, p+len) that is smash's: held, and accessible now.
-    void add(const void* p, size_t len, bool written = false) {
-        if (!p || !len || !smash::waitpin::onSmashMemory(p, len)) return;
+    // `guessed`: the length is a guess at an object whose size the caller
+    // does not know (an ioctl's nested structure). A page past the first
+    // whose hold is refused is then left alone, and the walk ends: it may be
+    // a freed page, and a write to a freed page that has been dropped gives
+    // it a frame the allocator knows nothing of (the defect of upstream
+    // #189).
+    void add(const void* p, size_t len, bool written = false, bool guessed = false) {
+        if (!p || !len || !smash::waitpin::onSmashMemory(p, guessed ? 1 : len)) return;
         const smash::WaitPinFn pin = smash::g_smash_wait_pin.load(std::memory_order_acquire);
         const smash::WaitUnpinFn unpin = smash::g_smash_wait_unpin.load(std::memory_order_acquire);
         const auto lo = reinterpret_cast<uintptr_t>(p);
         const uintptr_t hi = lo + len - 1;
         for (uintptr_t a = lo;;) {
             size_t idx = 0;
-            if (pin && unpin && pin(a, &idx) && !note(idx)) unpin(idx);
+            const bool got = pin && unpin && pin(a, &idx);
+            if (got && !note(idx)) unpin(idx);
+            if (guessed && !got && a != lo) break;
             // In user mode, once: a page that is ACTIVE can still have a
             // protection on it from before the hold (pinWaitPage), and where
             // the holds are switched off (SMASH_WAIT_PIN=0) or the table
@@ -1875,6 +1885,53 @@ static int appUffdRange(smash::VmRegion* vm, int (*real)(int, unsigned long, voi
 // TIOCGWINSZ, ...) encode nothing, so fall back to the single page the
 // argument points into — enough for every fixed-size legacy struct, and the
 // walk stops at the commit watermark either way.
+// A socket's ioctls (SIOC*, 0x89xx) that carry a pointer inside their
+// argument: the kernel copies to or from what it points at, and the warming
+// and the retry below see the argument alone. With that memory compressed,
+// SIOCGIFCONF (the list goes into ifc_buf) and SIOCETHTOOL (the command
+// structure is at ifr_data) failed with EFAULT: the sock_ioctl case of
+// upstream #190's test, whose guard knows every such pointer from
+// syzkaller's descriptions. Here the two shapes a socket has are held for
+// the call: ifconf's buffer, whose length the argument gives, and an
+// ifreq's ifr_data, whose length only the driver knows: 256 bytes (every
+// fixed ethtool structure), and after an EFAULT 64 KiB, a guess both times
+// (CallPins::add). Not covered: the wireless extensions (0x8Bxx, an
+// iw_point in a union that also holds plain values), SIOCWANDEV, and every
+// other driver's ioctls with pointers inside (SG_IO, USBDEVFS, I2C_RDWR,
+// DRM, V4L2, ...).
+static inline bool ifrDataIsPointer(unsigned long request) {
+    return request == SIOCETHTOOL || request == SIOCSHWTSTAMP || request == SIOCGHWTSTAMP ||
+           request == SIOCBONDSLAVEINFOQUERY || request == SIOCBONDINFOQUERY ||
+           (request >= SIOCDEVPRIVATE && request <= SIOCDEVPRIVATE + 15);
+}
+[[gnu::noinline]] static int socketIoctl(int (*real)(int, unsigned long, void*), int fd, unsigned long request,
+                                         void* arg, smash::VmRegion* vm) {
+    const bool conf = request == SIOCGIFCONF;
+    if (!conf && !ifrDataIsPointer(request)) {
+        smash::vm::walkUnsizedForFault(arg, 1, vm);
+        return smash::vm::retryWithDecompress(
+            [&] { return real(fd, request, arg); },
+            [&] { smash::vm::walkUnsizedForFault(arg, 1, vm); });
+    }
+    CallPins nested;
+    auto hold = [&](size_t guess) {
+        smash::vm::walkUnsizedForFault(arg, 1, vm);   // the ifconf or ifreq itself
+        if (conf) {
+            struct ifconf c;
+            memcpy(&c, arg, sizeof c);
+            if (c.ifc_buf && c.ifc_len > 0) nested.add(c.ifc_buf, static_cast<size_t>(c.ifc_len), /*written=*/true);
+        } else {
+            struct ifreq r;
+            memcpy(&r, arg, sizeof r);
+            if (r.ifr_data) nested.add(r.ifr_data, guess, /*written=*/true, /*guessed=*/true);
+        }
+    };
+    hold(256);
+    return smash::vm::retryWithDecompress(
+        [&] { return real(fd, request, arg); },
+        [&] { hold(64u << 10); });
+}
+
 SMASH_VISIBLE int ioctl(int fd, unsigned long request, ...) __THROW {
     using fn_t = int(*)(int, unsigned long, void*);
     SMASH_LAZY_RESOLVE(fn_t, ioctl);
@@ -1891,6 +1948,8 @@ SMASH_VISIBLE int ioctl(int fd, unsigned long request, ...) __THROW {
     // handler. smash's own ioctls are raw system calls and never come here.
     if ((request == UFFDIO_REGISTER || request == UFFDIO_UNREGISTER) && arg && vm)
         return appUffdRange(vm, real_ioctl, fd, request, arg);
+    if ((request & ~0xfful) == 0x8900 && arg && vm) [[unlikely]]   // SIOC*
+        return socketIoctl(real_ioctl, fd, request, arg, vm);
     // Made writable before the call, not only after an EFAULT: a driver that
     // acts and then copies its result out (DRM's create ioctls,
     // USBDEVFS_REAPURB, ...) has done the work when the copy faults, and the
