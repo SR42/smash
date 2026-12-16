@@ -169,6 +169,12 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   Since then the FILE and its buffer are system memory (`fromStdioAllocSite`),
   so this protocol now covers the caller's buffer that glibc hands the kernel
   directly (`CallerPin`: fread / fwrite / fputs / puts).
+  macOS (#186): `_pinsys_fixed` (Mode "pinsys", Rounds = 3): nothing at the
+  stdio entry point; the syscall guard's wrapper of read$NOCANCEL /
+  write$NOCANCEL, which libsystem_c's `__sread` / `__swrite` call, pins the
+  buffer before the kernel call: no error. macOS master was `_warm_buggy`
+  (its stdio wrappers and the per-tick warm of the std streams only touched
+  the buffer). Lean: `reachable_safe_sys` (propext only).
 - `SmashStdioBufPin` — the pin on an application buffer given to setvbuf /
   setbuf / setbuffer, released by the fclose / freopen wrapper, racing the
   compressor and a new stream that reuses the FILE address and pins its own
