@@ -58,6 +58,7 @@ smash_add_test(test_spill_store test_spill_store.cpp)
 
 # CompressStore free lists: O(1) allocation under churn, blob integrity
 smash_add_test(test_store_freelist test_store_freelist.cpp)
+smash_add_test(test_retention test_retention.cpp)
 
 # Integration test includes smash_heap.cpp for thread cache methods (needs LZ4 + zstd)
 add_executable(test_integration
@@ -659,6 +660,34 @@ foreach(_tc_mode 0 1)
       "SMASH_STATS_SIGNAL=1"
       $<TARGET_FILE:thrash_classify_test>)
   set_tests_properties(${_tc_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
+# SMASH_RETENTION=breakeven: a page's thrash window is its bucket's
+# break-even gap, stamped at compression (src/compress/retention.h).
+add_executable(retention_breakeven_test retention_breakeven_test.cpp)
+set_target_properties(retention_breakeven_test PROPERTIES CXX_STANDARD 20)
+foreach(_rb_mode 0 1)
+  if(_rb_mode)
+    set(_rb_name test_retention_breakeven_large_only)
+  else()
+    set(_rb_name test_retention_breakeven)
+  endif()
+  if(APPLE)
+    set(_rb_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  else()
+    set(_rb_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  endif()
+  add_test(NAME ${_rb_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_rb_pre}
+      "SMASH_LARGE_ONLY=${_rb_mode}"
+      "SMASH_DEFER_PHASES_MS=0"
+      "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_RETENTION=breakeven"
+      "SMASH_RETENTION_PRICE=0.0001"
+      "SMASH_RETENTION_WMAX_SEC=20"
+      "SMASH_STATS_SIGNAL=1"
+      $<TARGET_FILE:retention_breakeven_test>)
+  set_tests_properties(${_rb_name} PROPERTIES TIMEOUT 150)
 endforeach()
 
 # A compressed page accessed through a top-byte-tagged pointer (arm64 TBI)

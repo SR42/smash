@@ -77,6 +77,8 @@ REQUIRED = [
      r"test_stdio_blocked_read_mac(_large_only)?", "macos", 2),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
+    ("SMASH_RETENTION=breakeven: per-page break-even thrash window", r"test_retention_breakeven(_large_only)?",
+     "all", 2),
     ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),
     ("#145 log sinks", r"test_log_sinks(_large_only)?", "all", 2),
     ("#146/#148 futex waits", r"test_futex_wait(_large_only)?", "all", 2),

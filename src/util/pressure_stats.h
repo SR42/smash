@@ -34,6 +34,8 @@
 #include <cstdint>
 #include <ctime>
 
+#include "retention_trace.h"
+
 namespace smash::pstats {
 
 // Per-page entry stamp: (ms since g_base_ns) + 1; 0 = not compressed. Null
@@ -98,6 +100,10 @@ inline void recordExit(Exit kind, uint32_t stamp) {
 // Called by the fault / discard paths BEFORE they move the page out of the
 // compressed state, so the generic transition hook below sees stamp 0.
 inline void onExit(size_t page_idx, Exit kind) {
+#ifdef SMASH_RETENTION_TRACE
+    // The fault path records refaults itself (with the read/write bit).
+    if (kind != kRefaultRead && kind != kRefaultWrite) rtrace::onExit(page_idx, kind, 0);
+#endif
     if (!g_stamp) return;
     uint32_t s = g_stamp[page_idx];
     if (!s) return;

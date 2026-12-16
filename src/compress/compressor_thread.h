@@ -15,6 +15,7 @@
 #include "spill_store.h"
 #include "compress_engine.h"
 #include "compression_roi.h"
+#include "retention.h"            // SMASH_RETENTION=breakeven thrash window
 #include "../vm/vm_region.h"
 #include "../vm/page_state.h"
 #include "../vm/platform_mem.h"
@@ -1566,9 +1567,112 @@ private:
     std::atomic<uint64_t> refaults_thrash_{0};   // refaults classified thrash
     std::atomic<uint64_t> refaults_benign_{0};   // refaults past the window
 
+    // SMASH_RETENTION=breakeven (src/compress/retention.h): each page carries
+    // the break-even window of its bucket, stamped when it is compressed, in
+    // place of the shared thrash_window_. 0 = not stamped (use the shared one).
+    retention::Config be_cfg_{};
+    Relaxed<uint8_t>* be_win_ = nullptr;          // per page, ticks
+    Relaxed<uint8_t>* be_bucket_win_ = nullptr;   // per (arena, bucket), ticks
+    // Per-bucket sums since the last recompute (compressions, bytes saved,
+    // codec microseconds), halved at each recompute so they follow the
+    // bucket's recent pages. Slot kBucketTableLen collects pages with no
+    // (arena, bucket): no span in the page map (e.g. large allocations kept
+    // outside it).
+    std::atomic<uint32_t>* be_n_ = nullptr;
+    std::atomic<uint32_t>* be_saved_kb_ = nullptr;
+    std::atomic<uint32_t>* be_codec_us_ = nullptr;
+    uint64_t be_fault_ns_last_ = 0, be_faults_last_ = 0;
+    double be_fault_us_ = 0;                       // EMA of fault service time
+    std::atomic<uint32_t> be_win_mean_x16_{0};     // compression-weighted mean window
+    // Break-even window of all buckets pooled: the stamp of a page whose
+    // bucket has no window yet (a new allocation site). 0 until measured.
+    std::atomic<uint32_t> be_global_win_{0};
+    std::atomic<uint32_t> be_buckets_{0};          // buckets with a window
+    std::atomic<uint64_t> be_updates_{0};          // window changes, all buckets
+    std::atomic<uint64_t> be_stamped_{0};          // compressions given a window
+
+    // A shared window of 0 (SMASH_THRASH_WINDOW_TICKS=0 or the legacy
+    // back-off: every refault is thrash) overrides the stamps.
+    uint32_t pageThrashWindow(size_t page_idx) const {
+        const uint32_t shared = thrash_window_.load(std::memory_order_relaxed);
+        if (be_win_ && shared) {
+            const uint32_t w = be_win_[page_idx];
+            if (w) return w;
+        }
+        return shared;
+    }
     bool thrashRefault(size_t page_idx) const {
-        const uint32_t w = thrash_window_.load(std::memory_order_relaxed);
+        const uint32_t w = pageThrashWindow(page_idx);
         return w == 0 || !comp_age_ || comp_age_[page_idx] < w;
+    }
+    // Compression path: stamp the page with its bucket's current window.
+    // bidx: statsIndex, kBeNoBucket, or SIZE_MAX for a zero page (no blob:
+    // nothing to measure; it takes the pooled window).
+    void stampBreakEvenWindow(size_t page_idx, size_t bidx, size_t saved, uint32_t codec_us) {
+        if (!be_win_) return;
+        uint8_t w = static_cast<uint8_t>(be_global_win_.load(std::memory_order_relaxed));
+        if (bidx < kBeSlots) {
+            w = be_bucket_win_[bidx];
+            if (!w) w = static_cast<uint8_t>(be_global_win_.load(std::memory_order_relaxed));
+            be_n_[bidx].fetch_add(1, std::memory_order_relaxed);
+            be_saved_kb_[bidx].fetch_add(static_cast<uint32_t>((saved + 512) >> 10),
+                                         std::memory_order_relaxed);
+            be_codec_us_[bidx].fetch_add(codec_us, std::memory_order_relaxed);
+        }
+        be_win_[page_idx] = w;
+        if (w) be_stamped_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Coordinator, every kBucketThrashHalfLifeTicks: recompute each bucket's
+    // break-even window from what its recent compressions saved and cost.
+    void recomputeBreakEvenWindows(uint32_t base_w) {
+        const uint64_t fns = rstats::g.fault_ns_sum.load(std::memory_order_relaxed);
+        const uint64_t fn = rstats::g.decomp_faults.load(std::memory_order_relaxed);
+        if (fn > be_faults_last_ + 64) {
+            const double us = static_cast<double>(fns - be_fault_ns_last_) / 1000.0 /
+                              static_cast<double>(fn - be_faults_last_);
+            be_fault_us_ = be_fault_us_ > 0 ? (3 * be_fault_us_ + us) / 4 : us;
+            be_fault_ns_last_ = fns;
+            be_faults_last_ = fn;
+        }
+        const double fault_us = be_fault_us_ > 0 ? be_fault_us_ : be_cfg_.fault_us_default;
+        const uint32_t wmin = be_cfg_.wmin_ticks ? be_cfg_.wmin_ticks : (base_w ? base_w : 1);
+        const uint32_t wmax = be_cfg_.wmax_ticks < wmin ? wmin : be_cfg_.wmax_ticks;
+        const double tick_sec = kCompressIntervalMs / 1000.0;
+        uint64_t wsum = 0, nsum = 0, kbsum = 0, cusum = 0;
+        uint32_t nb = 0;
+        for (size_t b = 0; b < kBeSlots; ++b) {
+            const uint32_t n = be_n_[b].load(std::memory_order_relaxed);
+            if (n == 0) continue;
+            const uint32_t kb = be_saved_kb_[b].load(std::memory_order_relaxed);
+            const uint32_t cu = be_codec_us_[b].load(std::memory_order_relaxed);
+            const double saved = static_cast<double>(kb) * 1024.0 / n;
+            const double cost = static_cast<double>(cu) / n + be_cfg_.fixed_us + fault_us;
+            uint32_t w = retention::breakEvenTicks(cost, saved, be_cfg_.price, tick_sec,
+                                                   wmin, wmax);
+            if (w > 255) w = 255;
+            if (be_bucket_win_[b] != w) {
+                be_bucket_win_[b] = static_cast<uint8_t>(w);
+                be_updates_.fetch_add(1, std::memory_order_relaxed);
+            }
+            wsum += static_cast<uint64_t>(w) * n;
+            nsum += n;
+            kbsum += kb;
+            cusum += cu;
+            ++nb;
+            be_n_[b].store(n / 2, std::memory_order_relaxed);
+            be_saved_kb_[b].store(kb / 2, std::memory_order_relaxed);
+            be_codec_us_[b].store(cu / 2, std::memory_order_relaxed);
+        }
+        if (nsum) {
+            be_win_mean_x16_.store(static_cast<uint32_t>(wsum * 16 / nsum),
+                                   std::memory_order_relaxed);
+            const double saved = static_cast<double>(kbsum) * 1024.0 / static_cast<double>(nsum);
+            const double cost = static_cast<double>(cusum) / static_cast<double>(nsum) +
+                                be_cfg_.fixed_us + fault_us;
+            uint32_t g = retention::breakEvenTicks(cost, saved, be_cfg_.price, tick_sec, wmin, wmax);
+            be_global_win_.store(g > 255 ? 255 : g, std::memory_order_relaxed);
+        }
+        be_buckets_.store(nb, std::memory_order_relaxed);
     }
     // Bucket bias under the rate rule: enough recent thrash refaults AND
     // they are a large enough share of the bucket's recent refaults.
@@ -1594,6 +1698,8 @@ private:
             w = f ? f : 1;
         }
         thrash_window_.store(w, std::memory_order_relaxed);
+        if (be_win_ && w && (tick_counter_ % kBucketThrashHalfLifeTicks) == 0)
+            recomputeBreakEvenWindows(w);
         if (!bucket_refault_win_ || (tick_counter_ % kBucketThrashHalfLifeTicks) != 0) return;
         for (size_t b = 0; b < kBucketTableLen; ++b) {
             uint32_t c = bucket_refault_win_[b].load(std::memory_order_relaxed);
@@ -1603,6 +1709,10 @@ private:
         }
     }
     static constexpr size_t kBucketTableLen = kNumArenas * kTotalBucketsPerArena;
+    // SMASH_RETENTION=breakeven accumulator slots: the buckets plus one for
+    // pages with no (arena, bucket).
+    static constexpr size_t kBeNoBucket = kBucketTableLen;
+    static constexpr size_t kBeSlots = kBucketTableLen + 1;
     // Per-bucket values the coordinator's budget recompute publishes for all
     // workers: the bucket's efficiency (bytes saved per µs ×256, persisted as
     // a warm-start hint) and the budget decision (SizeClassStats::BudgetHint)
@@ -2950,6 +3060,9 @@ private:
                 const uint8_t pfm = pf_mark_ ? static_cast<uint8_t>(pf_mark_[i]) : 0;
                 if (pfm == kPfMarkFresh) pf_mark_[i] = kPfMarkArmed;  // skip the restore's own write
                 if (accessed) {
+#ifdef SMASH_RETENTION_TRACE
+                    rtrace::onAccess(i, static_cast<uint8_t>(cold_count_[i]));
+#endif
                     // Refault probation lasts the restore window: a write
                     // here is usually the burst that faulted the page in,
                     // and resetting to 0 would let its own frees refill
@@ -3035,7 +3148,7 @@ private:
     // and comes back a fixed time later, and a fixed survival threshold
     // decayed it right back into the thrash.
     inline void decayCompressedRecompressCount(size_t i) {
-        const uint32_t w = thrash_window_.load(std::memory_order_relaxed);
+        const uint32_t w = pageThrashWindow(i);
         if (ROIConfig::instance().thrash_backoff_legacy || !comp_age_) {
             decayRecompressCount(i);
             return;
@@ -4250,6 +4363,19 @@ private:
             compressed_[page_idx].set(stored, comp_size, alloc_size, algo);
         }
         rstats::noteCompressed(kPageSize, zero_page ? 0 : alloc_size);
+        if (be_win_) {
+            const bool bucketed = have_span && sc < kTotalBucketsPerArena && stats_idx < kBucketTableLen;
+            stampBreakEvenWindow(page_idx, zero_page ? SIZE_MAX : bucketed ? stats_idx : kBeNoBucket,
+                                 comp_size < kPageSize ? kPageSize - comp_size : 0,
+                                 static_cast<uint32_t>(comp_elapsed_us));
+        }
+#ifdef SMASH_RETENTION_TRACE
+        rtrace::onCompress(page_idx, static_cast<uint8_t>(cold_count_[page_idx]),
+                           have_span && sc < kTotalBucketsPerArena
+                               ? static_cast<uint16_t>(arena_id * 128 + sc) : uint16_t{0xffff},
+                           static_cast<uint32_t>(zero_page ? 0 : alloc_size),
+                           worker.page_buf, kPageSize, static_cast<uint32_t>(comp_elapsed_us));
+#endif
         if (pf_mark_ && pf_mark_[page_idx]) {  // prefetched, never seen accessed
             pf_mark_[page_idx] = 0;
             rstats::g.pf_wasted.fetch_add(1, std::memory_order_relaxed);
@@ -7936,6 +8062,9 @@ private:
     // ── Tick ──────────────────────────────────────────────────────────────
 
     __attribute__((cold)) void tick() {
+#ifdef SMASH_RETENTION_TRACE
+        rtrace::dump(false);
+#endif
         ++tick_counter_;
         resident_pages_last_ = p1_resident_acc_.exchange(0, std::memory_order_relaxed);
         if (pre_tick_fn_) pre_tick_fn_(pre_tick_ctx_);
@@ -8723,6 +8852,9 @@ public:
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
         mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
         recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
+#ifdef SMASH_RETENTION_TRACE
+        rtrace::init(max_pages);
+#endif
         compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_compress_fail_count");
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
@@ -8770,6 +8902,14 @@ public:
         bucket_refault_win_    = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
         bucket_thrash_win_  = bootstrapArray<std::atomic<uint32_t>>(kBucketTableLen, "bucket_thrash");
         comp_age_           = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_comp_age");
+        be_cfg_ = retention::Config::fromEnv();
+        if (be_cfg_.on) {
+            be_win_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_be_win");
+            be_bucket_win_ = bootstrapArray<Relaxed<uint8_t>>(kBeSlots, "bucket_be");
+            be_n_ = bootstrapArray<std::atomic<uint32_t>>(kBeSlots, "bucket_be");
+            be_saved_kb_ = bootstrapArray<std::atomic<uint32_t>>(kBeSlots, "bucket_be");
+            be_codec_us_ = bootstrapArray<std::atomic<uint32_t>>(kBeSlots, "bucket_be");
+        }
         bucket_pub_ = bootstrapArray<BucketPub>(kBucketTableLen, "bucket_pub");
 
         // Chunk bitmap
@@ -9478,7 +9618,7 @@ public:
         uint64_t tier_success = self->tier_upgrade_success_.load(
             std::memory_order_relaxed);
         size_t spilled = self->spilled_count_.load(std::memory_order_relaxed);
-        char buf[760];
+        char buf[800];
         int n = smash::safe_snprintf(buf, sizeof(buf),
             "[smash stats] [%s] pid=%d committed=%zu  active=%zu  monitor=%zu"
             "  compressing=%zu  compressed=%zu  shadow=%zu  empty=%zu"
@@ -9486,7 +9626,7 @@ public:
             "  reheat=%llu  cold_floor=%u  slo_x256=%u  fault_rate=%llu"
             "  fault_p99_us=%llu  faults=%llu  decomp_fail=%llu  disabled=%d"
             "  inert=%d  trips=%llu  refault_thrash=%llu/%llu"
-            "  cg=%d/%lld/%llu/%llu/%llu/%llu\n",
+            "  cg=%d/%lld/%llu/%llu/%llu/%llu  retention_w=%u/%llu\n",
             ts, (int)getpid(), total, active, monitor, compressing, compressed,
             shadow, empty,
             (unsigned long long)tier_success,
@@ -9516,7 +9656,10 @@ public:
             (unsigned long long)self->cg_pressure_ticks_.load(std::memory_order_relaxed),
             (unsigned long long)self->cg_skipped_nonresident_.load(std::memory_order_relaxed),
             (unsigned long long)self->cg_warm_pages_.load(std::memory_order_relaxed),
-            (unsigned long long)self->cg_swapin_pages_.load(std::memory_order_relaxed));
+            (unsigned long long)self->cg_swapin_pages_.load(std::memory_order_relaxed),
+            // SMASH_RETENTION=breakeven: mean break-even window, ticks (0 = off).
+            self->be_win_mean_x16_.load(std::memory_order_relaxed) / 16,
+            (unsigned long long)self->be_stamped_.load(std::memory_order_relaxed));
         // Cast to void to silence -Wunused-result on glibc (write is
         // marked __wur there). We're inside a signal handler — there's
         // no useful recovery if write() short-returns.
@@ -11017,6 +11160,24 @@ public:
         put("smash_prefetch_speculative_total %llu\n", (unsigned long long)ld(g.pf_speculative));
         metric("smash_compressor_cpu_seconds_total", "counter", "CPU time of the compressor threads.");
         put("smash_compressor_cpu_seconds_total %.6f\n", rstats::compressorCpuNs() / 1e9);
+        if (be_win_) {
+            metric("smash_retention_window_seconds", "gauge",
+                   "SMASH_RETENTION=breakeven: compression-weighted mean break-even thrash window.");
+            put("smash_retention_window_seconds %.3f\n",
+                be_win_mean_x16_.load(std::memory_order_relaxed) / 16.0 * kCompressIntervalMs / 1000.0);
+            metric("smash_retention_buckets", "gauge", "Buckets with a break-even window.");
+            put("smash_retention_buckets %u\n", be_buckets_.load(std::memory_order_relaxed));
+            metric("smash_retention_window_updates_total", "counter",
+                   "Bucket break-even window changes (convergence: flat once settled).");
+            put("smash_retention_window_updates_total %llu\n",
+                (unsigned long long)be_updates_.load(std::memory_order_relaxed));
+            metric("smash_retention_stamped_total", "counter",
+                   "Compressions that took a break-even window (the rest use the shared one).");
+            put("smash_retention_stamped_total %llu\n",
+                (unsigned long long)be_stamped_.load(std::memory_order_relaxed));
+            metric("smash_retention_price", "gauge", "lambda, CPU-seconds per GiB-second (SMASH_RETENTION_PRICE).");
+            put("smash_retention_price %.4f\n", be_cfg_.price);
+        }
 
         metric("smash_fault_service_seconds", "histogram",
                "Time to service a fault on a compressed page (lock wait, decompress, restore, prefetch).");
@@ -11195,6 +11356,9 @@ public:
     }
 
     void stop() {
+#ifdef SMASH_RETENTION_TRACE
+        rtrace::dump(true);
+#endif
         pressureDump();
         if (observe_ && !obs_final_done_.exchange(true, std::memory_order_acq_rel))
             observeReport(true);
@@ -11831,6 +11995,11 @@ public:
             testStall(kWhereFault, kPointReleased, reinterpret_cast<uintptr_t>(page_addr));
 #endif
 
+#ifdef SMASH_RETENTION_TRACE
+            rtrace::onExit(page_idx, vm::faultWasWrite() == 0 ? pstats::kRefaultRead
+                                                              : pstats::kRefaultWrite,
+                           comp_age_ ? static_cast<uint32_t>(comp_age_[page_idx]) : 0u);
+#endif
             if (pst_t0) [[unlikely]] {
                 pstats::onExit(page_idx, vm::faultWasWrite() == 0
                                              ? pstats::kRefaultRead
@@ -12290,6 +12459,9 @@ public:
             // that locked RMW plus the owner/unlock stores was ~half of
             // threadtest's time and its cost swung 2x with ASLR layout.
             if (states_->transition(i, PageState::ACTIVE, PageState::EMPTY)) {
+#ifdef SMASH_RETENTION_TRACE
+                rtrace::onFreeResident(i);
+#endif
                 if (pstats::g_stamp) [[unlikely]] states_->set(i, PageState::EMPTY);
                 if (obs_stage_) obsClear(i, 1);
                 if (deferred_pending_ && deferred_pending_[i].load(std::memory_order_relaxed))
@@ -12317,6 +12489,12 @@ public:
                 releaseBlob(i);
                 compressed_[i] = {};
             }
+#ifdef SMASH_RETENTION_TRACE
+            if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW)
+                rtrace::onExit(i, pstats::kFreed, 0);
+            else
+                rtrace::onFreeResident(i);
+#endif
             if (shadow_tick_) shadow_tick_[i] = 0;
             if (obs_stage_) obsClear(i, 1);
             states_->set(i, PageState::EMPTY);

@@ -302,6 +302,14 @@ if(SMASH_DEBUG_STATS)
   add_compile_definitions(SMASH_DEBUG_STATS=1)
 endif()
 
+# Per-page lifecycle trace for the offline retention-policy simulator
+# (src/util/retention_trace.h, tools/retention_sim/). Measurement only; the
+# trace is written only when SMASH_RETENTION_TRACE_OUT is also set.
+option(SMASH_RETENTION_TRACE "Per-page compress/refault/write trace (measurement build)" OFF)
+if(SMASH_RETENTION_TRACE)
+  add_compile_definitions(SMASH_RETENTION_TRACE=1)
+endif()
+
 option(SMASH_FINE_1K_CLASSES "16 size classes per doubling in 1-2 KiB" OFF)
 if(SMASH_FINE_1K_CLASSES)
   add_compile_definitions(SMASH_FINE_1K_CLASSES=1)

@@ -42,6 +42,7 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_MIN_COMPRESS_RATIO=F` | 0.75 | Keep a compressed page only if it shrinks to less than `F` of its size. |
 | `SMASH_PREFETCH=adaptive\|fixed\|off` | adaptive | What a fault on a compressed page also decompresses. `adaptive`: nothing, unless recent faults form a sequential stream; then pages ahead of the stream (2, 4, then up to `SMASH_PREFETCH_MAX`). `fixed`: `kPrefetchWindow` pages on each side of every fault (the policy before adaptive). `off`: none. |
 | `SMASH_PREFETCH_MAX=N` | 8 | Largest adaptive prefetch window, in pages (1–64). |
+| `SMASH_RETENTION=breakeven` | off | Size each page's thrash window from a price instead of the cold floor: a refault sooner than the page's break-even time (when the memory it saved has paid for its compress and refault CPU) counts against it. `SMASH_RETENTION_PRICE` (default 0.5) is how many CPU-seconds one GiB held uncompressed for one second is worth; lower trades memory for CPU. See [ADAPTIVE_RETENTION.md](ADAPTIVE_RETENTION.md). |
 | `SMASH_RECOMPRESS_BACKOFF=0` | on | Disable the back-off for page groups that keep getting decompressed and recompressed (ablation switch). |
 
 ## Tracking and reclaim
