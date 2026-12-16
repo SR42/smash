@@ -218,8 +218,15 @@ int main() {
     expectPass("at-cap", runChild(childAtCap, 60));
     expectPass("stall", runChild(childStall, 60));
 
-    const int st = runChild(childNoRecovery, 8 + 4);
-    if (st == -1) fail("no-recovery child spun instead of aborting");
+    // 60 s is against a hang only, like the two above. It was 12: alone the
+    // child needs 7.4 of them (3.2 s to fill a million mappings, 2 s of
+    // capStall, 2 s for the kernel to take the million mappings down), and
+    // six of these at once, or a loaded suite, took it past 12 with the
+    // FATAL line printed (a UBSan suite at -j4, 2026-12-16). A child that
+    // spins is told from one that aborts by how it ends: the holder lets go
+    // after 10 s, the touch completes and the child exits.
+    const int st = runChild(childNoRecovery, 60);
+    if (st == -1) fail("no-recovery child hung");
     else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) std::printf("  no recovery: the child aborted with the FATAL message\n");
     else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) fail("no-recovery case not exercised");
     else fail("no-recovery child ended some other way");
