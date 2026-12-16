@@ -107,6 +107,25 @@ inline void parkFor(std::atomic<uint32_t>& word, uint32_t expected, uint64_t tim
 #endif
 }
 
+// The same with the limit in nanoseconds (never 0: at least one), for a
+// sleep that has to end at a time: the coordinator's between ticks.
+inline void parkForNs(std::atomic<uint32_t>& word, uint32_t expected, uint64_t timeout_ns) {
+    if (timeout_ns == 0) timeout_ns = 1;
+#if defined(__linux__)
+    struct timespec ts;
+    ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000ull);
+    ts.tv_nsec = static_cast<long>(timeout_ns % 1000000000ull);
+    futexRaw(&word, FUTEX_WAIT_PRIVATE, expected, &ts);
+#elif defined(__APPLE__)
+    const uint64_t us = timeout_ns / 1000 + 1;
+    (void)__ulock_wait(kUlCompareAndWait | kUlfNoErrno, &word, expected,
+                       us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us));
+#else
+    (void)timeout_ns;
+    park(word, expected);
+#endif
+}
+
 // Wakes up to `count` threads parked on `word`.
 inline void unpark(std::atomic<uint32_t>& word, int count) {
 #if defined(__linux__)

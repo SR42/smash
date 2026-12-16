@@ -292,7 +292,7 @@ target_link_libraries(compressor_shutdown_test PRIVATE alloc8::headers lz4_stati
 if(APPLE)
   target_compile_options(compressor_shutdown_test PRIVATE -ftls-model=initial-exec)
 endif()
-foreach(_mode exit-race no-helpers double-stop restart no-coordinator)
+foreach(_mode exit-race no-helpers double-stop restart no-coordinator prompt-stop)
   string(REPLACE "-" "_" _name ${_mode})
   add_test(NAME test_compressor_shutdown_${_name} COMMAND compressor_shutdown_test ${_mode})
   set_tests_properties(test_compressor_shutdown_${_name} PROPERTIES

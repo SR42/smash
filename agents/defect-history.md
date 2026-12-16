@@ -2511,3 +2511,27 @@ blocked on the program's memory"; `test_stdio_blocked_read*`.
 **Why nothing caught it.** Every stdio test read from a file or from a
 child that wrote at once: no call was still in the kernel when its page's
 floor came.
+
+## A process that exited while the coordinator slept waited up to 10 ms (fixed 2026-12-16)
+
+**Symptom.** A preloaded process that starts and exits takes 5 ms, or 15.
+On the tree before the stdio holds 8 of 300 starts took the 15; after that
+merge step, which changed nothing in the compressor, 64 of 300, and the
+spawn benchmark read 5.0 -> 6.5 ms per process.
+
+**Cause.** The coordinator slept between ticks in 10 ms steps of `usleep`
+and looked at `running_` after each. `stop()` clears `running_` and joins:
+when the thread was already in a step, the join waited for the step's end.
+Whether an exit that follows the start at once finds the thread in its
+sleep is a race of microseconds, and a relink moved it. What in that build
+moved it was not found (the system calls of the two are the same).
+
+**Fix.** The step is a futex wait on `coord_wake_` (`parkForNs`), which
+`stop()` changes and wakes; the word is read before `running_`.
+`test_compressor_shutdown_prompt_stop`. 0 of 600 starts over 10 ms; the
+mean 5.25 -> 4.95 ms against the tree before the merge step.
+
+**Why nothing caught it.** The comment said so ("a shutdown is answered
+within about 10 ms") and it was taken as a cost of 10 ms at most once per
+process; for a short process that is twice its life. The spawn benchmark
+reports a mean, in which one slow start in 30 was 5 %.

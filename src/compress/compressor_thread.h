@@ -2083,6 +2083,8 @@ class CompressorThread {
     // 1 while start() is between its first line and its last: stop() on
     // another thread waits on this word (see stop()).
     std::atomic<uint32_t> starting_{0};
+    // What the coordinator sleeps on between ticks; stop() changes it.
+    std::atomic<uint32_t> coord_wake_{0};
     // Latched by start() and never cleared (a fork child keeps it): until it
     // is set no compressor thread exists, so no per-page array but the state
     // bytes has ever been written, and releaseCompressedPages can skip its
@@ -2420,6 +2422,7 @@ public:
     std::atomic<bool> test_fail_coord_create_{false};  // nor a coordinator
     std::atomic<bool> test_hold_stop_{false};
     std::atomic<uint32_t> test_stop_waiting_{0};   // stop() calls at the hold
+    std::atomic<uint32_t> test_coord_sleeps_{0};   // steps of the coordinator's sleep begun
     std::atomic<uint32_t> test_stop_joins_{0};     // stop() calls that went on to join
     std::atomic<uint64_t> test_dispatch_waits_{0}; // dispatches that woke a helper
     std::atomic<uint64_t> test_ticks_{0};          // ticks completed
@@ -11431,8 +11434,15 @@ private:
         exit_guard::ThreadRegistration exit_reg;  // not an application thread
         auto* self = static_cast<CompressorThread*>(arg);
         while (self->running_.load(std::memory_order_relaxed)) {
-            // Sleep in 10 ms steps, checking running_ after each: a shutdown
-            // is answered within about 10 ms. The interval
+            // Sleep in 10 ms steps on a word that stop() changes
+            // (coord_wake_), so a shutdown is answered at once: as a plain
+            // usleep the step was what a process that exited while the
+            // coordinator slept waited for, up to 10 ms of every such exit
+            // (a process that starts and exits: 5.0 ms, or 15 when its exit
+            // came a few microseconds after the thread got to its sleep;
+            // test_compressor_shutdown_prompt_stop). The word is read before
+            // running_ is: a stop() between the two has changed it, and the
+            // wait returns. The interval
             // (kCompressIntervalMs, 1 second) ends at a time on the monotonic
             // clock, not after a count of sleeps (from upstream #126): a
             // sleep that runs late then costs its own lateness once, where a
@@ -11444,11 +11454,16 @@ private:
             const int interval_ms = self->test_tick_ms_ > 0 ? self->test_tick_ms_ : kCompressIntervalMs;
             const uint64_t deadline_ns = monoNs() + static_cast<uint64_t>(interval_ms) * 1000000ull;
             bool early = false;
-            while (self->running_.load(std::memory_order_relaxed)) {
+            for (;;) {
+                const uint32_t seen = self->coord_wake_.load(std::memory_order_acquire);
+                if (!self->running_.load(std::memory_order_acquire)) break;
                 const uint64_t now = monoNs();
                 if (now >= deadline_ns) break;
                 const uint64_t left = deadline_ns - now;
-                usleep(static_cast<useconds_t>((left < kSleepNs ? left : kSleepNs) / 1000 + 1));
+#ifdef SMASH_TEST_HOOKS
+                self->test_coord_sleeps_.fetch_add(1, std::memory_order_relaxed);
+#endif
+                parkForNs(self->coord_wake_, seen, (left < kSleepNs ? left : kSleepNs) + 1000);
                 self->maybeSubTickWarm();   // SMASH_CGROUP_WARM_MS
                 // A kill-switch request, or a drain with pages left: now,
                 // not at the next interval.
@@ -15371,6 +15386,9 @@ public:
         // caller returns from its entry function immediately afterwards.
         const pthread_t me = pthread_self();
         trace_msg("joining coord_thread...");
+        // End the coordinator's sleep (see coordEntry).
+        coord_wake_.fetch_add(1, std::memory_order_seq_cst);
+        unpark(coord_wake_, 1);
         if (!pthread_equal(coord_thread_, me))
             pthread_join(coord_thread_, nullptr);
         trace_msg("coord_thread joined");

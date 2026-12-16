@@ -23,6 +23,10 @@
 //   restart      stop() and then start() on the same compressor. The new
 //                helpers must not find the old exit flag set: they would
 //                leave at once, and the first dispatch would wait for them.
+//   prompt-stop  (this branch's) stop() while the coordinator is in a step
+//                of its sleep between ticks (test_coord_sleeps_ says it has
+//                begun one). The step ends; as a plain usleep stop() waited
+//                it out, up to 10 ms of every such exit.
 //
 //   no-coordinator  start() cannot create the coordinator. It must end and
 //                join the helpers and node threads it made (the process has
@@ -39,6 +43,7 @@
 #include "core/page_map.h"
 #include "smash/config.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -110,7 +115,7 @@ void* stopper(void* arg) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s exit-race|no-helpers|double-stop|restart|no-coordinator\n",
+        fprintf(stderr, "usage: %s exit-race|no-helpers|double-stop|restart|no-coordinator|prompt-stop\n",
                 argv[0]);
         return 2;
     }
@@ -120,11 +125,12 @@ int main(int argc, char** argv) {
     const bool double_stop = strcmp(g_mode, "double-stop") == 0;
     const bool restart = strcmp(g_mode, "restart") == 0;
     const bool no_coord = strcmp(g_mode, "no-coordinator") == 0;
-    if (!exit_race && !no_helpers && !double_stop && !restart && !no_coord) {
+    const bool prompt_stop = strcmp(g_mode, "prompt-stop") == 0;
+    if (!exit_race && !no_helpers && !double_stop && !restart && !no_coord && !prompt_stop) {
         fprintf(stderr, "unknown mode %s\n", g_mode);
         return 2;
     }
-    if (kCompressorWorkers < 2 && !double_stop) {
+    if (kCompressorWorkers < 2 && !double_stop && !prompt_stop) {
         fprintf(stderr, "SKIP: kCompressorWorkers=%d, a dispatch never wakes a helper\n",
                 kCompressorWorkers);
         return 77;
@@ -166,6 +172,43 @@ int main(int argc, char** argv) {
     if (no_helpers) ct.test_fail_helper_create_.store(true);
     if (no_coord) ct.test_fail_coord_create_.store(true);
     const int threads_before = settledThreadCount(2);   // main and the watchdog
+    if (prompt_stop) {
+        // stop() while the coordinator is in a step of its sleep between
+        // ticks: the step ends, stop() does not wait it out. 21 rounds; in
+        // each the coordinator has begun a step half a millisecond before,
+        // so a stop() that waits for the step's end takes about 9.5 ms.
+        constexpr int kRounds = 21;
+        constexpr double kLimitMs = 4.0;
+        double ms[kRounds];
+        for (int r = 0; r < kRounds; ++r) {
+            g_stage.store("start() of a round");
+            const unsigned before = ct.test_coord_sleeps_.load();
+            ct.start();
+            g_stage.store("waiting for the coordinator's sleep");
+            if (!waitFor([&] { return ct.test_coord_sleeps_.load() != before; }, 20)) {
+                fprintf(stderr, "FAIL [%s]: the coordinator did not get to its sleep in 20 s\n", g_mode);
+                return 1;
+            }
+            usleep(500);
+            g_stage.store("stop() of a round");
+            timespec a, b;
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            ct.stop();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            ms[r] = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6;
+        }
+        std::sort(ms, ms + kRounds);
+        g_done.store(true);
+        pthread_join(wd, nullptr);
+        fprintf(stderr, "compressor_shutdown_test [%s]: stop() took %.2f ms (median of %d; %.2f to %.2f)\n",
+                g_mode, ms[kRounds / 2], kRounds, ms[0], ms[kRounds - 1]);
+        if (ms[kRounds / 2] >= kLimitMs) {
+            fprintf(stderr, "FAIL [%s]: stop() waits for the coordinator's sleep (limit %.1f ms)\n",
+                    g_mode, kLimitMs);
+            return 1;
+        }
+        return 0;
+    }
     g_stage.store("start()");
     ct.start();
 
