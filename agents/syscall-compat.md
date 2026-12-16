@@ -1344,7 +1344,10 @@ from the symbol table), and #187's fallback for a probe that found nothing
 **Not covered.**
 - A libc whose `_IO_file_doallocate` cannot be found (not glibc, or the
   symbol gone): stream buffers are smash's and only the four wrappers'
-  retry stands. Nothing reports it.
+  retry stands. `SMASH_BANNER=1` prints `stdio_site=0` then, and `smash
+  doctor` warns (upstream #187 answers it with a per-call pin of the
+  stream's buffer in some sixty wrappers, about 35 ns a call; not taken:
+  on glibc the symbol is there, and no other libc has been run here).
 - A stream closed without one of the wrappers (`exit`, a `popen` stream
   never `pclose`d, glibc's own `_IO_` calls from inside): its entry stays
   until the address is a stream's again, its hold until the buffer is

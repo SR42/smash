@@ -82,8 +82,15 @@ static void smash_print_banner() {
 #else
         "platform=linux"
 #endif
-        "\n",
-        ts, (int)getpid(), (int)getppid());
+        // Whether the two call-site ranges that route allocations to the
+        // system allocator were found (StdioBufferCaller, RtldText). With
+        // stdio_site=0 a stream's buffer is smash's, and a stdio call that
+        // blocks past the cold floor can fail with EFAULT; `smash doctor`
+        // says so. (Upstream #187 answers a probe that found nothing with
+        // a per-call pin in some sixty wrappers; here it is reported.)
+        " stdio_site=%d rtld=%d\n",
+        ts, (int)getpid(), (int)getppid(),
+        smash::g_stdio_buffer_caller.len != 0, smash::g_rtld_text.len != 0);
     if (n > 0) (void)!write(2, buf, (size_t)n);
 }
 #pragma GCC diagnostic pop

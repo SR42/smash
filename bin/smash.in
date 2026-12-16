@@ -190,6 +190,11 @@ cmd_doctor() {
     out=$(probe)
     if printf '%s\n' "$out" | grep -q '\[smash\].* loaded pid='; then
         ok "library loads into a test program"
+        case "$out" in
+        *stdio_site=0*)
+            wrn "glibc's stream-buffer allocation was not found in this libc: stdio buffers are"
+            wrn "compressible here, and a stdio call that blocks past the cold timeout can fail (EFAULT)." ;;
+        esac
     elif [ "$os" = darwin ]; then
         wrn "could not probe-load the library here (needs codesign; macOS < 26 kills the re-signed probe)."
         wrn "check your own program instead: SMASH_BANNER=1 smash run -- ./yourapp"
