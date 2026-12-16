@@ -50,6 +50,7 @@ extern "C" void _putchar(char c) {
 smash::SystemAllocFns smash::g_system_alloc;
 smash::StdioBufferCaller smash::g_stdio_buffer_caller;
 smash::RtldText smash::g_rtld_text;
+smash::SystemAllocHull smash::g_system_alloc_hull;
 
 // Early init: resolve system malloc/free before alloc8 interposition.
 // Needed for compress-only mode and large-only mode (small alloc passthrough).
@@ -60,6 +61,7 @@ static void smash_resolve_system_alloc() {
     smash::g_system_alloc.resolve();
     smash::g_stdio_buffer_caller.resolve();
     smash::g_rtld_text.resolve();
+    smash::g_system_alloc_hull.compute();
 }
 
 // SMASH_BANNER=1: print a one-line banner at library-load time so it's

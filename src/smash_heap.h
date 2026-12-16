@@ -721,8 +721,42 @@ struct RtldText {
 
 extern RtldText g_rtld_text;
 
+// The stretch of addresses from the lower of the two ranges above to the end
+// of the higher one. A caller outside it is in neither, and that is one
+// compare where the two ranges are two, on a second cache line: with both
+// asked at every large allocation, 320 KiB churn went from 33.3 to 34.3 ns
+// (step 76 of the merge; found at its end). Empty until computed: nothing
+// is inside, as for the ranges themselves. `len` is stored last.
+struct SystemAllocHull {
+    uintptr_t lo = 0;
+    uintptr_t len = 0;
+    [[gnu::always_inline]] bool contains(uintptr_t ra) const { return ra - lo < len; }
+    // After either range has been resolved (both resolve() calls are
+    // followed by this one).
+    void compute() {
+        uintptr_t first = ~uintptr_t{0}, last = 0;
+        auto take = [&](uintptr_t l, uintptr_t n) {
+            if (!n) return;
+            if (l < first) first = l;
+            if (l + n > last) last = l + n;
+        };
+        take(g_stdio_buffer_caller.lo, g_stdio_buffer_caller.len);
+        take(g_rtld_text.lo, g_rtld_text.len);
+        if (last <= first) return;
+        // The second call finds what the first stored and writes nothing:
+        // other threads may be allocating by then (a library the program
+        // links can start threads before libsmash's constructor).
+        if (lo == first && len == last - first) return;
+        __atomic_store_n(&len, uintptr_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&lo, first, __ATOMIC_RELAXED);
+        __atomic_store_n(&len, last - first, __ATOMIC_RELEASE);
+    }
+};
+extern SystemAllocHull g_system_alloc_hull;
+
 // A caller whose allocations are the system allocator's: see the two above.
 [[gnu::always_inline]] inline bool systemAllocCaller(uintptr_t ra) {
+    if (!g_system_alloc_hull.contains(ra)) [[likely]] return false;
     return g_stdio_buffer_caller.contains(ra) || g_rtld_text.contains(ra);
 }
 
@@ -1809,6 +1843,7 @@ public:
         // or a stream's buffer (StdioBufferCaller).
         g_rtld_text.resolve();
         g_stdio_buffer_caller.resolve();
+        g_system_alloc_hull.compute();
         // Debug timing
         static const bool time_init = [] {
             const char* v = std::getenv("SMASH_TIME_INIT");

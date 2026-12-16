@@ -1152,6 +1152,16 @@ ops/s (11 interleaved runs; 133-136 in two rounds of 7 and 9): the relink
 had moved `refill` from the start of a cache line to offset 32. Declared
 `aligned(64)`: 139.9.
 
+**A second range compare on the large path (2026-12-16).** The merge step
+that sends the dynamic linker's allocations to the system allocator asked
+two ranges where there was one, at every allocation above the small sizes:
+64 KiB churn 33.2 → 33.7 ns and 320 KiB churn 33.3 → 34.3 ns (11
+interleaved runs). The step's own gate read it as noise (34.0 / 34.2); the
+end-of-merge comparison against the tip before the merge did not, and four
+libraries between them put it on that step. One bounding range in front
+(`g_system_alloc_hull`): 33.3 and 33.6. For a call site in a library that is
+mapped between libc and ld.so it is three compares where there were two.
+
 ## A read-only flag beside a written counter, and threadtest's two speeds (2026-12-09)
 
 With the placement policies compiled in (`-DSMASH_PLACEMENT_EXPERIMENTS`) and
