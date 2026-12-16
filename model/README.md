@@ -761,18 +761,46 @@ The last row is the one way left to under-pin: the program closes and reopens, o
 
 Closes the window SmashGuardEmpty left (`_settlefail_fixed`): a pinned page whose settle failed (VMA cap) is checked unsettled, then freed and decommitted, then write-touched, and the zero page becomes a private frame the allocator believes released. The guard now reads the page first (src/sysguard/sysguard.cpp, `Guard::pinPage`): an inaccessible page (PROT_NONE or uffd MISSING) faults and smash's handler restores it (COMPRESSED: plain RW, ACTIVE) or declines it (EMPTY); a decommitted page reads the zero page and gets no frame. It then checks again and write-touches only a page that is still unsettled, which is a PROT_READ page (MONITOR: ACTIVE_MONITORING or COMPRESSED_SHADOW) whose settle failed: a read does not fault on it.
 
-The model extends SmashGuardEmpty with the PROT_READ state and separate read / write accessibility; `settled` is ACTIVE or EMPTY (#189); the kernel WRITES the caller's page b.
+**The residual window, closed.** After the second check, the guard no longer writes a page that is still unsettled. `Hooks::resettle` (`CompressorThread::resettlePinnedPage`) decides and settles in one step under the page lock: it leaves a page that is EMPTY by then (freed meanwhile) alone, and settles any other (mprotect RW / restore); nothing is written. The free path's release hook takes the same lock for every non-ACTIVE page, so the page is either freed or not for the whole step. A settle that fails again is retried with a yield, as the fault handler retried the old write (it re-faulted until mprotect succeeded).
+
+**What the window cost** (before the fix; from the code):
+- One private, zero-filled 4 KiB frame per occurrence, on a page that is EMPTY and believed decommitted. It counts in RSS (`data_empty`) until the allocator hands the page out again; the compressor skips EMPTY pages.
+- Only where decommit leaves the page writable or zero-paged:
+  - VmRegion's decommit (`commitPages`, i.e. PROT_RW, then `MADV_DONTNEED`);
+  - a slab span in uffd mode (`MADV_DONTNEED`, then the MISSING fault is zero-paged).
+  A slab span in classic mode keeps PROT_READ: the write faults, the handler declines the EMPTY page, and nothing changes.
+- Nothing worse:
+  - **No EFAULT.** The page is free, so no correct syscall makes the kernel access it; the caller's own buffer cannot be freed during the call.
+  - **No lost store.** The touch is an atomic OR of 0. A page handed to another thread meanwhile keeps every store.
+  - **No stale data.** The frame is a copy of the zero page, and that page reads zero after decommit anyway.
+  - **No stale state.** The page stays EMPTY; the handler declines EMPTY.
+- It needs three things together: a settle that failed (`vm.max_map_count`) on a PROT_READ page, that page lying in an over-approximated range, and a free plus decommit between the guard's second check and its write (adjacent steps in `Guard::pinPage`).
+
+The model extends SmashGuardEmpty with the PROT_READ state, separate read / write accessibility, and both decommit paths (VmRegion: PROT_RW and `MADV_DONTNEED`; a slab span: `MADV_DONTNEED` only). `settled` is ACTIVE or EMPTY (#189); the kernel WRITES the caller's page b.
 
 | cfg | Mode | PROT_READ pages | TLC (local, 4 workers, deadlock checking on) |
 |---|---|---|---|
 | `_checkwrite_buggy` | #189: check, write | no | NoHiddenFrame violated (8 states: settle fails on compressed f, check, free, decommit, write) |
-| `_readfirst_fixed` | read, check, write | no | no error (954 distinct states) for KernelSafe and NoHiddenFrame |
-| `_readfirst_monitor_fixed` | read, check, write | yes | no error (3558 distinct states) for KernelSafe and HiddenOnlyAfterReadOnlySettleFail |
-| `_readfirst_monitor_residual_buggy` | read, check, write | yes | NoHiddenFrame violated (10 states): what is left |
-| `_readonly_buggy` | read only | yes | KernelSafe violated (10 states): a PROT_READ buffer page whose settle failed needs the write |
+| `_readfirst_fixed` | #190: read, check, write | no | no error (1084 distinct states) for KernelSafe and NoHiddenFrame |
+| `_readfirst_monitor_fixed` | #190 | yes | no error (4044 distinct states) for KernelSafe and HiddenOnlyAfterReadOnlySettleFail |
+| `_readfirst_monitor_residual_buggy` | #190 | yes | NoHiddenFrame violated (10 states: settle fails on PROT_READ f, read, check, free, decommit, write) |
+| `_resettle_fixed` | the fix: read, check, settle under the lock | yes | no error (3996 distinct states) for KernelSafe and NoHiddenFrame |
+| `_readonly_buggy` | read only | yes | KernelSafe violated (10 states): a PROT_READ buffer page whose settle failed must be made writable |
 
-What is left: a frame on a released page only after a settle that failed on a PROT_READ page that is then freed and decommitted between the second check and the write. Closing that too would need the guard to make the page writable under its page lock (a settle retry with the fault handler's VMA-cap fallbacks), not a user-mode write.
+`SmashGuardTouch.lean` models one page: the guard's whole protocol in each mode, plus any interleaving of allocation, owner writes (faulting back), free, both decommits, and compression or a PROT_READ arm while the page is unpinned.
+- `resettle_safe`: the fix, with PROT_READ pages and settle failures, never leaves a hidden frame. The inductive invariant is checked over all 1408 states by case split and `decide`.
+- `readfirst_safe`: #190 without PROT_READ pages, the same.
+- `readfirst_monitor_hidden_frame`: #190 with PROT_READ pages reaches a hidden frame (explicit trace).
+- `checkwrite_hidden_frame`: #189's order reaches one.
+- Axioms: `propext` only. Checked with `~/.elan/bin/lean`, Lean 4.36.
 
-`SmashGuardTouch.lean`: one page with the guard's whole protocol and any interleaving of allocation, owner writes (faulting back), free, decommit and compression while unpinned. `reachable_safe` (readfirst: no reachable state has a hidden frame; an inductive invariant checked over all 432 states by `decide`) and `checkwrite_hidden_frame` (#189's order reaches one). Axioms: propext only. No PROT_READ state in the Lean model (the TLA+ `_readfirst_monitor_*` cfgs cover it).
+Regression test: `tests/guard_settle_retry_test.cpp`, `test_guard_settle_retry_{window,own_buffer}{,_large_only,_classic}`. The window is made deterministic with libsmash_testhooks:
+- `smash_test_arm_readonly` arms the page PROT_READ;
+- `smash_test_fail_resident(1)` fails the guard's settle;
+- the `guard_window_cb` hook in the `settled` hook frees the 64 MiB block right after the guard's second check and waits until the page is decommitted.
 
-Not tested by a regression test: the window needs a settle to fail (vm.max_map_count reached) on a page freed and decommitted within it, which no test can arrange deterministically.
+| test | master (a371dab5) + the test hooks only | the fix |
+|---|---|---|
+| `window` (full, large-only, classic) | FAIL: private frame 1 | PASS: 0 |
+| `own_buffer` (the caller's own PROT_READ page, settle failing; `read` from `/dev/zero` into it) | PASS | PASS (no EFAULT) |
+| `window_write_touch` (`SMASH_SYSGUARD_RESETTLE=0`, the old write; must find the frame) | n/a | PASS (frame 1) |

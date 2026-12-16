@@ -21,6 +21,11 @@
  *                 only a page still unsettled (PROT_READ: settle failed on a
  *                 MONITOR page, which a read does not fault).
  *   "readonly"    read-touch only, never a write (shows the write is needed).
+ *   "resettle"    the fix for what readfirst leaves: read, check again, and
+ *                 for a page still unsettled, decide and settle under the page
+ *                 lock (CompressorThread::resettlePinnedPage): leave an EMPTY
+ *                 page, settle any other (restore / mprotect RW, no write);
+ *                 a settle that fails again is retried.
  *
  * Per page: st (EMPTY / ACTIVE / COMPRESSED / MONITOR), racc / wacc (a user
  * or kernel read / write does not fault: mapped readable / writable, frame or
@@ -30,7 +35,9 @@
  * frame. "b" is the caller's buffer (the kernel WRITES it, the harder case);
  * "f" is only in the guard's over-approximated range; thread A allocates,
  * writes and frees f; the allocator decommits a freed page; the compressor
- * compresses or arms (Monitor) an unpinned ACTIVE page.
+ * compresses or arms (Monitor) an unpinned ACTIVE page. Decommit is either
+ * VmRegion's (mprotect RW, then MADV_DONTNEED: the zero page, writable) or a
+ * slab span's (MADV_DONTNEED only: the protection stays).
  *)
 EXTENDS Naturals, Sequences
 
@@ -53,7 +60,7 @@ TypeOK ==
     /\ racc \in [Pages -> BOOLEAN] /\ wacc \in [Pages -> BOOLEAN]
     /\ frame \in [Pages -> BOOLEAN] /\ rel \in [Pages -> BOOLEAN]
     /\ owner \in [Pages -> {"G", "A", "none"}] /\ pins \in [Pages -> 0..1]
-    /\ gpc \in {"pin", "check", "read", "check2", "write", "kernel", "unpin", "done"}
+    /\ gpc \in {"pin", "check", "read", "check2", "write", "resettle", "kernel", "unpin", "done"}
     /\ gi \in 1..3 /\ dec \in BOOLEAN /\ ord \in BOOLEAN /\ kfault \in BOOLEAN
     /\ sfail \in [Pages -> BOOLEAN] /\ sfailMon \in [Pages -> BOOLEAN]
 
@@ -97,7 +104,7 @@ GPin == gpc = "pin" /\
             \/ /\ st[p] \in {"EMPTY", "ACTIVE"} /\ UNCHANGED << st, racc, wacc, frame, sfail, sfailMon >>
          /\ UNCHANGED << rel, owner, gpc, dec, ord, kfault >>
 
-Next1(pc) == IF Mode = "readfirst" \/ Mode = "readonly" THEN "read" ELSE "write"
+Next1(pc) == IF Mode \in {"readfirst", "readonly", "resettle"} THEN "read" ELSE "write"
 
 GCheck == gpc = "check" /\
     IF gi > 2 THEN gpc' = "kernel" /\ gi' = 1 /\ UNCHANGED << pageVars, dec, ord, ghosts >>
@@ -118,12 +125,24 @@ GRead == gpc = "read" /\ LET p == Order[gi] IN
     /\ gi' = IF Mode = "readonly" THEN gi + 1 ELSE gi
     /\ UNCHANGED << rel, owner, pins, dec, ord, ghosts >>
 
-GCheck2 == gpc = "check2" /\ dec' = (dec /\ ~Settled(st[Order[gi]])) /\ gpc' = "write"
+GCheck2 == gpc = "check2" /\ dec' = (dec /\ ~Settled(st[Order[gi]]))
+    /\ gpc' = (IF Mode = "resettle" THEN "resettle" ELSE "write")
     /\ UNCHANGED << pageVars, gi, ord, ghosts >>
 
 GWrite == gpc = "write" /\ LET p == Order[gi] IN
     /\ IF dec THEN Access(p, TRUE) ELSE UNCHANGED << st, racc, wacc, frame >>
     /\ gpc' = "check" /\ gi' = gi + 1
+    /\ UNCHANGED << rel, owner, pins, dec, ord, ghosts >>
+
+\* resettle: one step under the page lock; the free path's release hook takes
+\* the same lock, so the page is EMPTY (freed) or not for the whole step.
+GResettle == gpc = "resettle" /\ LET p == Order[gi] IN
+    \/ /\ dec /\ st[p] \in {"COMPRESSED", "MONITOR"}
+       /\ SettleFail /\ UNCHANGED << st, racc, wacc, frame, gpc, gi >>   \* fails again: retry
+    \/ /\ (~dec \/ st[p] \in {"EMPTY", "ACTIVE"} \/ st[p] \in {"COMPRESSED", "MONITOR"})
+       /\ IF dec /\ st[p] \in {"COMPRESSED", "MONITOR"} THEN Restore(p)   \* settled (no write)
+          ELSE UNCHANGED << st, racc, wacc, frame >>
+       /\ gpc' = "check" /\ gi' = gi + 1
     /\ UNCHANGED << rel, owner, pins, dec, ord, ghosts >>
 
 \* the kernel writes the caller's own buffer
@@ -152,10 +171,15 @@ AFree == owner["f"] = "A"
     /\ st' = [st EXCEPT !["f"] = "EMPTY"] /\ owner' = [owner EXCEPT !["f"] = "none"]
     /\ UNCHANGED << racc, wacc, frame, rel, pins, gpc, gi, dec, ord, ghosts >>
 
-\* MADV_DONTNEED + PROT_RW of a freed page; it now holds no frame
+\* VmRegion: PROT_RW + MADV_DONTNEED of a freed page; it now holds no frame
 Decommit == st["f"] = "EMPTY" /\ owner["f"] = "none" /\ ~rel["f"]
     /\ Set("f", "EMPTY", TRUE, TRUE, FALSE) /\ rel' = [rel EXCEPT !["f"] = TRUE]
     /\ UNCHANGED << owner, pins, gpc, gi, dec, ord, ghosts >>
+
+\* a slab span: MADV_DONTNEED only (a PROT_READ / PROT_NONE page keeps its protection)
+DecommitSlab == st["f"] = "EMPTY" /\ owner["f"] = "none" /\ ~rel["f"]
+    /\ frame' = [frame EXCEPT !["f"] = FALSE] /\ rel' = [rel EXCEPT !["f"] = TRUE]
+    /\ UNCHANGED << st, racc, wacc, owner, pins, gpc, gi, dec, ord, ghosts >>
 
 Compress(p) == st[p] = "ACTIVE" /\ pins[p] = 0 /\ wacc[p]
     /\ Set(p, "COMPRESSED", FALSE, FALSE, FALSE)
@@ -165,8 +189,8 @@ Arm(p) == Monitor /\ st[p] = "ACTIVE" /\ pins[p] = 0 /\ wacc[p]
     /\ Set(p, "MONITOR", TRUE, FALSE, frame[p])
     /\ UNCHANGED << rel, owner, pins, gpc, gi, dec, ord, ghosts >>
 
-Next == GPin \/ GCheck \/ GRead \/ GCheck2 \/ GWrite \/ GKernel \/ GUnpin
-        \/ AAlloc \/ AWrite \/ AFree \/ Decommit \/ \E p \in Pages : Compress(p) \/ Arm(p)
+Next == GPin \/ GCheck \/ GRead \/ GCheck2 \/ GWrite \/ GResettle \/ GKernel \/ GUnpin
+        \/ AAlloc \/ AWrite \/ AFree \/ Decommit \/ DecommitSlab \/ \E p \in Pages : Compress(p) \/ Arm(p)
 Spec == Init /\ [][Next]_vars
 
 \* ---------------- properties ----------------
