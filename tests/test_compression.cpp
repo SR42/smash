@@ -1525,13 +1525,19 @@ static void testReleaseCompressedPages() {
           static_cast<int>(states.get(page_idx)));
 }
 
+// Resident memory that is not a file's: statm's resident less its shared
+// pages. The tables these checks are about are anonymous memory, and the
+// whole figure also grows when code runs for the first time: the kernel maps
+// the 64 KiB of the executable around a page of text it faults in, and a
+// relink that put the recompute on a page of its own read as 68 KiB against
+// a cap of 64 (the UBSan build, 2026-12-16; 4 KiB of it anonymous).
 static long residentKb() {
-    long pages = 0, rss = 0;
+    long pages = 0, rss = 0, shared = 0;
     FILE* f = fopen("/proc/self/statm", "r");
     if (!f) return -1;
-    if (fscanf(f, "%ld %ld", &pages, &rss) != 2) rss = -1;
+    if (fscanf(f, "%ld %ld %ld", &pages, &rss, &shared) != 3) rss = -1;
     fclose(f);
-    return rss < 0 ? -1 : rss * (sysconf(_SC_PAGESIZE) / 1024);
+    return rss < 0 ? -1 : (rss - shared) * (sysconf(_SC_PAGESIZE) / 1024);
 }
 
 // A worker's bucket stats cost nothing until a bucket is used.

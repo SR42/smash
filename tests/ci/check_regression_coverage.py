@@ -56,6 +56,7 @@ REQUIRED = [
     ("fault signals never blocked", r"test_fault_signal_mask_.*", "linux", 7),
     ("page lock word and parking (upstream #153)", r"test_page_lock_(word|park)", "linux", 2),
     ("what counts as coming back (upstream #154)", r"test_thrash_classify(_large_only)?", "linux", 2),
+    ("a page's own break-even window (upstream #194)", r"test_retention_breakeven(_large_only)?", "linux", 2),
     ("compressor exit hang (upstream #143)", r"test_compressor_shutdown_.*", "linux", 5),
     ("stop() during start()", r"test_start_stop_race", "linux", 1),
     ("shared output files (upstream #145)", r"test_log_sinks(_large_only)?", "linux", 2),

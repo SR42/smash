@@ -317,7 +317,13 @@ public:
         return reset;
     }
 
-    void lock(size_t page_idx) {
+    // Out of line, always: the spin and the park are a wait, and whether
+    // the compiler put them into a caller's loop went by how large the rest
+    // of the library was. A merge step that added code elsewhere had them
+    // inlined into the free path's page loop (SmashHeap::releaseHook), and
+    // larson read 137.9 M ops/s against 141.0 before and 140.6 with this
+    // (15 interleaved runs; agents/performance.md, "A window from a price").
+    [[gnu::noinline]] void lock(size_t page_idx) {
         std::atomic<uint32_t>& b = locks_[page_idx];
         const uint32_t me = pageLockToken() << 1;
         if (tryAcquire(b, me)) return;

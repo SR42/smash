@@ -1127,6 +1127,31 @@ foreach(_tc_mode 0 1)
     TIMEOUT 180)
 endforeach()
 
+# SMASH_RETENTION=breakeven (from upstream #194; src/compress/retention.h):
+# the helper's arithmetic and the variables, and then, in both modes, that a
+# page is judged by the window its compression stamped on it: one compressed
+# before any window existed by the shared one, one compressed after by its
+# bucket's, and that inside its window a page earns no back-off back (this
+# branch's). Read off the page's own back-off count (smash_page_info) and the
+# metrics file.
+smash_add_test(test_retention test_retention.cpp)
+add_executable(retention_breakeven_test retention_breakeven_test.cpp)
+set_target_properties(retention_breakeven_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(retention_breakeven_test PRIVATE ${CMAKE_DL_LIBS})
+foreach(_rb_mode 0 1)
+  if(_rb_mode)
+    set(_rb_name test_retention_breakeven_large_only)
+  else()
+    set(_rb_name test_retention_breakeven)
+  endif()
+  smash_add_preload_test(${_rb_name} retention_breakeven_test
+    ENV "SMASH_LARGE_ONLY=${_rb_mode}" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        "SMASH_PREFETCH=off" "SMASH_RETENTION=breakeven" "SMASH_RETENTION_PRICE=0.0001"
+        "SMASH_RETENTION_WMAX_SEC=20" "SMASH_METRICS_INTERVAL_SEC=1"
+        "SMASH_METRICS_FILE=${CMAKE_CURRENT_BINARY_DIR}/retention_breakeven_${_rb_mode}.%p.prom"
+    TIMEOUT 300)
+endforeach()
+
 # A compressed page read through a top-byte-tagged pointer (arm64 TBI) must
 # come back (from upstream #158, where it is arm64 macOS only: macOS reports
 # the fault's address with its tag, and the handler declined it; Firefox

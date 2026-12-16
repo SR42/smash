@@ -459,6 +459,15 @@ endif()
 # What smash's own metadata is made of, item by item, in the metrics file
 # (smash_debug_meta_bytes; needs SMASH_METRICS_RSS_PARTS=1). A build for
 # measuring; from upstream #153.
+# Per-page lifecycle trace for the offline retention-policy simulator
+# (src/util/retention_trace.h, tools/retention_sim/; from upstream #194).
+# Measurement only; the trace is written only when SMASH_RETENTION_TRACE_OUT
+# is also set.
+option(SMASH_RETENTION_TRACE "Per-page compress/refault/write trace (measurement build)" OFF)
+if(SMASH_RETENTION_TRACE)
+  add_compile_definitions(SMASH_RETENTION_TRACE=1)
+endif()
+
 option(SMASH_DEBUG_STATS "Per-item metadata accounting (diagnostic build)" OFF)
 if(SMASH_DEBUG_STATS)
   add_compile_definitions(SMASH_DEBUG_STATS=1)

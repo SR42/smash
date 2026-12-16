@@ -1649,6 +1649,74 @@ ships lands on is not something a change to the compressor decides or a
 measurement on this host predicts: a release is built by another compiler
 on another machine.
 
+## A window from a price (2026-12-16, upstream #194)
+
+`SMASH_RETENTION=breakeven` replaces the fixed window above with one per
+page: its bucket's break-even stay `c / (L * m)`, stamped on the page when
+it is compressed. Upstream's study, simulator and live runs are in
+[docs/ADAPTIVE_RETENTION.md](../docs/ADAPTIVE_RETENTION.md); they are of
+upstream's library, whose fixed window is the cold floor. Upstream's
+conclusion holds here too: the mode does not dominate, it moves a run along
+the curve a longer fixed window moves it along, and what it adds is a dial
+with a unit. What was measured on this branch:
+
+256 MiB of 512-byte objects read in order every 14 s, 6 cycles, cold floor
+2 s, soft-dirty tracking; a page is compressed for about 10 s of each
+period. Two runs each, both shown where they differ:
+
+| setting | window, ticks | scans s | compressions | RSS idle MB | compressor CPU s |
+|---|---|---|---|---|---|
+| mode off (8 ticks) | 8 | 4.45, 4.43 | 399 381 | 105 | 8.0, 7.9 |
+| price 2 | 8.0 | 4.46, 4.42 | 399 381 | 105 | 8.7, 8.0 |
+| price 0.5 (default) | 16.2 | 3.11, 3.05 | 266 355 | 173 | 5.7, 5.9 |
+| price 0.1 | 81 | 3.05, 3.08 | 266 355 | 173 | 5.8, 5.6 |
+| `SMASH_THRASH_WINDOW_TICKS=20` | 20 | 2.98, 3.05 | 266 200 | 171 | 6.3, 5.8 |
+
+- With the window above the stay, every page backs off after its second
+  cycle and is compressed in two cycles of three: 3.6 s less CPU (compressor
+  and scans) for 68 MB more over 84 s, which is 5.6 GiB-seconds. The two
+  runs cost the same at a price of 0.63 CPU-seconds per GiB-second, and the
+  mode put a price of 0.5 on one side and 2 on the other: it chose as its
+  own model says.
+- **What a way back costs is counted per page restored, not per fault**
+  (this branch's). Upstream divides the handler's time by its faults. Here
+  a fault in a scan restores about ten pages (26 700 faults for 266 000
+  compressions), so a page's way back read as 118 us, and the window at the
+  default price was 67 ticks, at a price of 2 still 17: the dial did nothing
+  on this workload. Divided by the pages the faults restored, prefetched
+  ones included, it is 16 and 8.
+- **The stamped window is also the stay after which a page is kept**
+  (`keptAfter`; this branch's). A page counted as kept for its bucket, and
+  its count decayed, at 8 ticks whatever its window: a page coming back at
+  12 ticks of a 20-tick window was kept and come back both, and never waited
+  longer than twice the floor (`test_retention_breakeven`, AGAIN).
+
+**With the mode off** the full set against the commit before (7 runs):
+every allocator path within 2 %, the cold set, the hot set and SQLite
+identical. Two things the set found on the way:
+
+- **Twelve members declared in the middle of `CompressorThread`** moved
+  every later member by 96 bytes: larson 140.6 -> 136.4 M ops/s (11 runs)
+  with no function of the allocator changed. At the end of the class, 146
+  functions that differed from the library before came down to 43.
+- **The page lock's slow path, inlined into the free path's page loop.**
+  With the members at the end larson was still 137.9 against 141.0 (15
+  runs; 139.0 on the tip before the merge). `SmashHeap::releaseHook` had
+  two shapes over the merge's steps, one with `PageLockTable::lock` called
+  and one with its spin and park inlined; which one the compiler chose
+  went by the size of the rest of the library. `lock` is `noinline` now:
+  140.6. 2 MiB churn was 9785 ns with it, 9822 without, 9665 on the commit
+  before and 9785 on the tip before the merge in that run, and 9607, 9689
+  and 9856 in the full set on the final library: no difference that
+  survives a second run.
+
+The full set on the final library (7 runs; the tip before the merge, the
+commit before this step, this step): malloc(64)+free 7.16 / 7.08 / 7.06 ns,
+64 KiB churn 32.9 / 33.3 / 33.2, 320 KiB churn 33.3 / 33.6 / 33.9, larson
+141.3 / 139.5 / 139.0, threadtest 143.0 / 144.8 / 143.4, start and exit
+4.97 / 4.96 / 5.00 ms, restore 7.74 / 7.67 / 7.61 us a page, the cold set
+and SQLite identical.
+
 ## The page map's bound and larson (2026-12-12, upstream #155)
 
 Upstream #155 makes `PageMap::get()` return null for an address at or above
