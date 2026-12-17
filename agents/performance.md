@@ -2047,3 +2047,52 @@ someone decides that trade for hosts above 16 CPUs.
 **The alternative without the memory**: the stacks packed as before, the
 base at a fixed offset and no mask ("mask, base" above) reaches upstream's
 speed and does not pass it.
+
+### What the depth and the lanes do to compression at 64 arenas (2026-12-17)
+
+Three libraries from one commit, `SMASH_NUM_ARENAS=64`: depth 4 (the
+default there), depth 16 (`-DSMASH_THREAD_CACHE_MAX=1024`) and upstream's
+shape, 16 lanes of 16 that four arenas share (`-DSMASH_CACHE_LANES=16`).
+Three interleaved runs each; depth 4 at 16 arenas beside them.
+
+**Programs** (SQLite, `bench_kv_store`, `bench_json`, `bench_leveldb`,
+Redis with 1.5 M keys of 200 B and a hot 5 %): nothing. Peak, RSS after
+cooling, RSS while serving, CPU time and fill time are the same to within
+the spread of three runs for all three (RSS after cooling 62.0 / 62.2 /
+62.1 MiB, 90.9 / 91.2 / 91.2, 130.6 / 130.6 / 130.2; Redis while serving
+233 / 231 / 232). Each of them allocates through one function of its own
+or from a few call sites and fills from one thread: a class has one or two
+arenas, so there is nothing for lanes to mix and nothing for depth to
+speed up.
+
+**A workload made for placement**: 48 call sites of four sizes (64 to 512
+B), half of them hot (every object written every 0.4 s) and half never
+touched after the fill, allocated in turn, a quarter freed and allocated
+again three times, 258 MiB in all, cold floor 2 s. RSS while serving, MiB
+(peak 273; half the bytes are cold, so 150 is everything compressed):
+
+| threads | depth 4 | depth 16 | shared lanes | depth 4, 16 arenas |
+|---|---|---|---|---|
+| 1 | 150 | 150 | 185 | 184 |
+| 4, three link layouts | 178 / 193 / 194 | 158 / 166 / 165 | 194 / 190 / 167 | 200 / 191 / 172 |
+| 16, two layouts | 221 / 222 | 180 / 181 | 200 / 202 | |
+
+On one thread the lanes are the whole story: shared, 64 arenas place no
+better than 16 do. With threads the depth decides, and depth 4 is the
+worst of the three. The reason is the routing hash, which takes a
+per-thread id besides the call site, the stack depth and the class
+(`kThreadArenaHash`, on by default, to spread the slab locks): 4 threads
+with 12 call sites of a class are 48 routes into 64 arenas, 16 threads
+192. So an arena holds hot and cold routes of different threads, and what
+keeps them on different pages is that a refill takes consecutive slots: 16
+of them are one or two whole pages of 256- and 512-byte objects, 4 are
+half a page. Pages holding hot and cold objects both, of 63 000, at 16
+threads: 34 000 at depth 4, 12 700 at depth 16, 20 000 to 27 000 with
+shared lanes (where one thread's own routes share a stack).
+
+So for a host above 64 CPUs the default (depth 4) is the slowest of the
+three and, with threads, the one that compresses least; depth 16 is the
+fastest or level and compresses most, for the per-thread memory in the
+table above. Not decided. The workload is built so that temperature goes
+by call site, which is the premise of call-site arenas and not a
+measurement of how common it is; the threads ran on 8 CPUs.
