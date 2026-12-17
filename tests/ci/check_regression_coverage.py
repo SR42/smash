@@ -92,6 +92,10 @@ REQUIRED = [
     ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
     ("CompressStore first-fit free-list walk under recompression churn (45% of Unbound's CPU)",
      r"test_store_freelist", "all", 1),
+    ("Unbound DNS p99: trim() held a CompressStore shard lock for its whole free-list walk",
+     r"test_trim_handoff(_off|_oversub)?", "all", 3),
+    ("Chunked trim: candidate pages, split-remainder headers, stale walk cursor (data corruption)",
+     r"(test_trim_stress|test_store_freelist_single_hold)", "all", 2),
 ]
 
 # A test output line that means "this case did not exercise its subject".

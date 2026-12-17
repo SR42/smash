@@ -58,6 +58,25 @@ smash_add_test(test_spill_store test_spill_store.cpp)
 
 # CompressStore free lists: O(1) allocation under churn, blob integrity
 smash_add_test(test_store_freelist test_store_freelist.cpp)
+add_test(NAME test_store_freelist_single_hold COMMAND test_store_freelist)
+set_tests_properties(test_store_freelist_single_hold PROPERTIES ENVIRONMENT "SMASH_TRIM_HANDOFF=0")
+# CompressStore::trim() hands the shard lock to waiting releases between
+# chunks (Unbound DNS p99 after #192). _off runs the single-hold trim
+# (SMASH_TRIM_HANDOFF=0) and checks the test still detects the blocking.
+smash_add_test(test_trim_handoff test_trim_handoff.cpp)
+target_link_libraries(test_trim_handoff PRIVATE Threads::Threads)
+add_test(NAME test_trim_handoff_off COMMAND test_trim_handoff --expect-blocking)
+set_tests_properties(test_trim_handoff_off PROPERTIES ENVIRONMENT "SMASH_TRIM_HANDOFF=0")
+# The handoff with the CPUs oversubscribed (busy threads; on Linux pinned to
+# two CPUs). RUN_SERIAL: its busy threads would slow every test beside it.
+smash_add_test(test_trim_handoff_oversub test_trim_handoff_oversub.cpp)
+target_link_libraries(test_trim_handoff_oversub PRIVATE Threads::Threads)
+set_tests_properties(test_trim_handoff_oversub PROPERTIES RUN_SERIAL TRUE)
+# Chunked trim vs concurrent store / release: scripted lock-drop scenarios
+# (split remainder on a page boundary, store on a candidate page, stale walk
+# position) and a concurrent writers + trimmer run (SMASH_STORE_TEST_HOOKS).
+smash_add_test(test_trim_stress test_trim_stress.cpp)
+target_link_libraries(test_trim_stress PRIVATE Threads::Threads)
 smash_add_test(test_retention test_retention.cpp)
 
 # Integration test includes smash_heap.cpp for thread cache methods (needs LZ4 + zstd)
