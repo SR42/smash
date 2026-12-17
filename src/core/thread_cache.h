@@ -25,17 +25,25 @@ class PageMap;
 class alignas(64) ThreadCache {
     // Per-(lane, size-class) pointer stacks. One lane per arena: the lane
     // count is the process's arena count (getTotalArenas(): hot and cold
-    // arenas both, with SMASH_COLD_ARENA_FEEDBACK), fixed at startup, and the
-    // per-class budget kThreadCacheMaxPerClass (256) is split between them,
-    // up to a depth of 16:
+    // arenas both, with SMASH_COLD_ARENA_FEEDBACK), fixed at startup. Every
+    // stack holds up to 16 pointers (kLaneDepth), at every arena count: a
+    // lane is 8 KiB of address space (64 stacks, see kLaneStride), touched
+    // only where a stack is used.
     //
-    //   arenas   4   8  16  32  64  128
-    //   depth   16  16  16   8   4    4
-    //
-    // so a thread has room for 256 pointers per stack (128 KB of address
-    // space for the 64 stacks of a lane, see kLaneStride) from 16 arenas up,
-    // less below (32 KB at 4 arenas, 64 KB at 8), and twice that at 128
-    // arenas, where the depth floor of 4 doubles it.
+    // The depth was a 256-pointer budget per class split between the lanes
+    // (16 up to 16 arenas, 8 at 32, 4 at 64 and at 128), so that a thread
+    // could hold no more however many arenas there were. A host above 16
+    // CPUs paid for that twice. In speed, see below. And in compression,
+    // once it has threads: the routing hash takes a per-thread id, so an
+    // arena holds the call sites of several threads, hot and cold, and what
+    // keeps them on separate pages is that a refill takes consecutive slots.
+    // Sixteen are a page or two of 256- and 512-byte objects, four are half
+    // a page: with 48 call sites, half of them hot, on 16 threads at 64
+    // arenas, 221 MiB stayed resident of 273 at depth 4 and 180 at depth 16
+    // (150 on one thread at either). What it costs is what a thread may
+    // hold: with 64 arenas and every lane in use, 0.7 to 1.1 MiB more RSS a
+    // thread, a fifth (agents/performance.md, "What the depth and the lanes
+    // do to compression at 64 arenas").
     //
     // A lane must never be shared by two arenas. refill() fills a lane from
     // the asking arena's slab and allocate() hands out whatever the lane
@@ -48,10 +56,9 @@ class alignas(64) ThreadCache {
     //
     // Depth is what buys speed: on random replace (x86-64, 8 CPUs) a
     // malloc+free costs 20 ns at depth 4, 14 ns at 8, 11 ns at 16 and
-    // 10 ns at 32 (glibc 17). A large machine, with many arenas, therefore
-    // gets a shallow cache.
+    // 10 ns at 32 (glibc 17).
     //
-    // Depth is capped at 16 (kMaxLaneDepthShift) all the same. A lane keeps
+    // It is no deeper than 16 all the same. A lane keeps
     // handing out the slots it holds, and those sit on pages that are going
     // cold: cooling-page closing only keeps the slab from refilling them.
     // test_cooling_close counts the churn allocations that land on such
@@ -68,23 +75,19 @@ class alignas(64) ThreadCache {
     // the pointers cost a miss on the count and on the slot), then
     // lanes * kLaneStride stacks of pointers.
     //
-    // Where a stack is does not depend on the arena count: the count area is
-    // as long as kMaxCacheLanes lanes need, so the pointers start at a fixed
-    // offset (kPtrsOffset), and every stack has room for kMaxLaneDepth
-    // pointers whatever depth is in use (kStackSlotsShift). What the arena
-    // count decides is how many lanes exist and how deep a stack may fill
-    // (depth_), which is one load on a malloc or free. The lean entries used
-    // to load four values from this header on every call (the pointer base,
-    // the depth's shift, the lane mask, the depth), and the two that the
-    // stack's address was made of cost the most: malloc(64)+free 7.3 -> 5.9
-    // ns and linux-scalability at 4 threads 830 -> 1240 M ops/s with them and
-    // the mask gone, on a host with 16 arenas, where the stacks are where
-    // they were (agents/performance.md, "The thread cache's fixed geometry").
-    // The price is address space, and memory where the depth is under 16: a
-    // stack is 128 bytes of which a host with 64 arenas uses 32, so the
-    // stacks a thread uses are spread over up to four times the pages
-    // (what is never touched is never resident: the cache comes from fresh
-    // bootstrap memory and only the counts of the lanes in use are cleared).
+    // Nothing about a stack depends on the arena count: the count area is as
+    // long as kMaxCacheLanes lanes need, so the pointers start at a fixed
+    // offset (kPtrsOffset), every stack is kLaneDepth pointers long
+    // (kStackSlotsShift), and the arena count decides only how many lanes
+    // exist. The lean entries used to load four values from this header on
+    // every call (the pointer base, the depth's shift, the lane mask, the
+    // depth), and the ones a stack's address was made of cost the most:
+    // malloc(64)+free 7.3 -> 5.9 ns and linux-scalability at 4 threads 830 ->
+    // 1240 M ops/s with them gone, on a host with 16 arenas, where the stacks
+    // are where they were (agents/performance.md, "The thread cache's fixed
+    // geometry"). The price is address space (what is never touched is never
+    // resident: the cache comes from fresh bootstrap memory and only the
+    // counts of the lanes in use are cleared).
     //
     // A lane has kLaneStride stacks, the class count rounded up to a power
     // of two, so a stack's index is a shift and an add. With the 52 classes
@@ -94,7 +97,8 @@ class alignas(64) ThreadCache {
     // of the classes that do not exist are never touched.
     //
     // SMASH_CACHE_LANES=N (build option, power of two) caps the lanes, which
-    // makes arenas share them again: only for measuring that.
+    // makes arenas share them again, and SMASH_CACHE_DEPTH_SHIFT=N (0..4)
+    // makes a stack take 2^N pointers of its 16: both only for measuring.
 #ifdef SMASH_CACHE_LANES
     static constexpr uint32_t kMaxCacheLanes = SMASH_CACHE_LANES;
 #else
@@ -103,22 +107,26 @@ class alignas(64) ThreadCache {
     static constexpr uint32_t kLaneStrideShift = 6;
     static constexpr uint32_t kLaneStride = 1u << kLaneStrideShift;
     static_assert(kNumClasses <= static_cast<int>(kLaneStride), "a lane has a stack per size class");
-    static constexpr uint32_t kMinLaneDepthShift = 2;   // depth >= 4
-    static constexpr uint32_t kMaxLaneDepthShift = 4;   // depth <= 16
-    static constexpr uint32_t kStackSlotsShift = kMaxLaneDepthShift;   // a stack's room, in pointers
+    static constexpr uint32_t kStackSlotsShift = 4;   // a stack's room: 16 pointers
+#ifdef SMASH_CACHE_DEPTH_SHIFT
+    static constexpr uint32_t kLaneDepthShift = SMASH_CACHE_DEPTH_SHIFT;
+#else
+    static constexpr uint32_t kLaneDepthShift = kStackSlotsShift;
+#endif
+    static constexpr uint32_t kLaneDepth = 1u << kLaneDepthShift;   // what a stack may hold
+    static_assert(kLaneDepthShift <= kStackSlotsShift, "a stack has room for 16 pointers");
     static constexpr size_t kHeaderBytes = 64;
     static constexpr size_t kCountsBytes =
         (static_cast<size_t>(kMaxCacheLanes) * kLaneStride * sizeof(uint16_t) + 63) & ~size_t{63};
     static constexpr size_t kPtrsOffset = kHeaderBytes + kCountsBytes;
     static_assert((kMaxCacheLanes & (kMaxCacheLanes - 1)) == 0, "SMASH_CACHE_LANES must be a power of 2");
-    static_assert(kThreadCacheMaxPerClass >= (1 << kMinLaneDepthShift),
-                  "drain buffers are sized kThreadCacheMaxPerClass and must hold a lane");
-    static_assert(kThreadCacheMaxPerClass <= 0x8000, "a lane count must fit uint16_t");
+    static_assert(kThreadCacheMaxPerClass >= static_cast<int>(kLaneDepth),
+                  "drain buffers are sized kThreadCacheMaxPerClass and must hold a stack");
 
 public:
     struct Layout {
         uint32_t lanes;         // power of 2
-        uint32_t depth_shift;   // depth = 1 << depth_shift
+        uint32_t depth_shift;   // depth = 1 << depth_shift; the same at every arena count
         size_t ptrs_offset;     // from the start of the ThreadCache
         size_t bytes;           // the whole allocation
     };
@@ -127,19 +135,13 @@ public:
         uint32_t lanes = static_cast<uint32_t>(getTotalArenas());
         if (lanes < 1) lanes = 1;
         if (lanes > kMaxCacheLanes) lanes = kMaxCacheLanes;
-        // The deepest power of 2 with lanes * depth <= the per-class budget,
-        // no deeper than the cap.
-        uint32_t shift = kMinLaneDepthShift;
-        while (shift < kMaxLaneDepthShift &&
-               (size_t{2} << shift) * lanes <= static_cast<size_t>(kThreadCacheMaxPerClass)) ++shift;
         const size_t stacks = static_cast<size_t>(lanes) * kLaneStride;
-        return Layout{lanes, shift, kPtrsOffset, kPtrsOffset + (stacks << kStackSlotsShift) * sizeof(void*)};
+        return Layout{lanes, kLaneDepthShift, kPtrsOffset, kPtrsOffset + (stacks << kStackSlotsShift) * sizeof(void*)};
     }
 
     ThreadCache* pool_next;
 
 private:
-    uint32_t depth_;        // how many pointers a stack may hold (4, 8 or 16)
     uint32_t lane_mask_;    // lanes - 1
     uint32_t num_stacks_;   // lanes * kLaneStride
 
@@ -173,7 +175,6 @@ public:
     explicit ThreadCache(const Layout& l) {
         pool_next = nullptr;
         lane_mask_ = l.lanes - 1;
-        depth_ = 1u << l.depth_shift;
         num_stacks_ = l.lanes * kLaneStride;
         __builtin_memset(counts(), 0, num_stacks_ * sizeof(uint16_t));
     }
@@ -215,7 +216,7 @@ public:
                 }
             }
         }
-        if (c.count < depth_) [[likely]] {
+        if (c.count < kLaneDepth) [[likely]] {
             c.ptrs[c.count++] = ptr;
             return true;
         }
@@ -231,7 +232,7 @@ public:
     // + free 12.5 -> 9.95 ns without them.
     [[gnu::always_inline]] bool deallocateLean(uint8_t sc, uint8_t arena, void* ptr) {
         auto c = lane(idx(arena, sc));
-        if (c.count < depth_) [[likely]] {
+        if (c.count < kLaneDepth) [[likely]] {
             c.ptrs[c.count++] = ptr;
             return true;
         }
@@ -244,7 +245,7 @@ public:
     }
 
     bool isFull(uint8_t sc, uint8_t arena) const {
-        return laneCount(idx(arena, sc)) >= depth_;
+        return laneCount(idx(arena, sc)) >= kLaneDepth;
     }
 
     bool isFull(uint8_t sc) const {
@@ -292,7 +293,7 @@ public:
     }
 
     uint32_t lanes() const { return lane_mask_ + 1; }
-    uint32_t laneDepth() const { return depth_; }
+    uint32_t laneDepth() const { return kLaneDepth; }
 };
 static_assert(sizeof(ThreadCache) == 64, "the counts start one cache line in (kHeaderBytes)");
 

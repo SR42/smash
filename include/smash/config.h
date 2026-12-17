@@ -344,6 +344,9 @@ inline constexpr size_t kBootstrapMaxExpandSize = 256 * 1024 * 1024;
 // Per-thread memory cost: 64 size classes × 256 ptrs × 8 B = 128 KiB
 // per thread. With ≤16 TBB threads that's 2 MiB total — negligible
 // vs the 1+ GiB heap. Cool-tail RSS ratio at 99.3 % is the gate.
+// Since 2026-12-17 this is no longer what a thread may cache for a class
+// (a stack takes 16 pointers at every arena count, ThreadCache::kLaneDepth):
+// it sizes the buffers a drain and a slab's pending frees move pointers in.
 #ifndef SMASH_THREAD_CACHE_MAX
 inline constexpr int kThreadCacheMaxPerClass = 256;
 #else

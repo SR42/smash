@@ -3824,9 +3824,8 @@ endif()
 # Thread-cache lanes: 32 call sites allocate round robin, then churn; every
 # call site's objects must stay in one arena. A lane shared by two arenas (16
 # fixed lanes against 32+ arenas, upstream #93) hands one arena's objects to
-# the other's call site. Arena counts: 64 (depth 4), 128 (the depth floor:
-# 128 lanes of 4) and 4 (depth 16, the cap). Fast and deterministic (no
-# compressor).
+# the other's call site. Arena counts: 64, 128 (64 with their cold twins) and
+# 4 (fewer lanes than the old 16). Fast and deterministic (no compressor).
 add_executable(thread_cache_lanes_test thread_cache_lanes_test.cpp)
 set_target_properties(thread_cache_lanes_test PROPERTIES CXX_STANDARD 20)
 target_link_libraries(thread_cache_lanes_test PRIVATE ${CMAKE_DL_LIBS})
@@ -3836,16 +3835,17 @@ foreach(_arenas 64 128 4)
                       "SMASH_COLD_ARENA_FEEDBACK=0" "SMASH_NO_COMPRESSOR=1")
 endforeach()
 
-# Thread-cache geometry: where a stack of the cache is does not depend on the
-# arena count (the stacks start at one offset and each has room for 16
-# pointers), so the lean malloc and free load the depth from the cache's
-# header and nothing else. Direct-linked; one run per arena count, with the
-# lanes and the depth the count must give (the last with cold-arena feedback:
-# 64 hot arenas and 64 cold).
+# Thread-cache geometry: nothing about a stack of the cache depends on the
+# arena count (the stacks start at one offset and each takes 16 pointers), so
+# the lean malloc and free load nothing from the cache's header to find or
+# fill one. Direct-linked; one run per arena count, with the lanes the count
+# must give and the depth, 16 at every count since 2026-12-17 (it was 8 at 32
+# arenas and 4 from 64 up); the last with cold-arena feedback: 64 hot arenas
+# and 64 cold.
 add_executable(test_thread_cache_geometry test_thread_cache_geometry.cpp ${printf_SOURCE_DIR}/printf.cpp)
 target_include_directories(test_thread_cache_geometry PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
 target_link_libraries(test_thread_cache_geometry PRIVATE alloc8::headers)
-foreach(_geo "4;4;16" "16;16;16" "32;32;8" "64;64;4" "128;128;4")
+foreach(_geo "4;4;16" "16;16;16" "32;32;16" "64;64;16" "128;128;16")
   list(GET _geo 0 _arenas)
   list(GET _geo 1 _lanes)
   list(GET _geo 2 _depth)
@@ -3855,7 +3855,7 @@ foreach(_geo "4;4;16" "16;16;16" "32;32;8" "64;64;4" "128;128;4")
 endforeach()
 add_test(NAME test_thread_cache_geometry_feedback COMMAND ${CMAKE_COMMAND} -E env
   "SMASH_NUM_ARENAS=64" "SMASH_COLD_ARENA_FEEDBACK=1"
-  $<TARGET_FILE:test_thread_cache_geometry> 128 4)
+  $<TARGET_FILE:test_thread_cache_geometry> 128 16)
 
 # Over-aligned footprint: SmashHeap::memalign() sends every alignment > 16 B to
 # LargeAlloc, which rounds up to a whole page — so an `alignas(64)` 64-byte

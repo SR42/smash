@@ -99,9 +99,9 @@ int mostCommonArena(const std::vector<T*>& blocks) {
     return best;
 }
 
-// Where call site `f` routes: 512 blocks, freed again. Twice a thread's whole
-// cache for a size class (256, kThreadCacheMaxPerClass), so most come from
-// the slab however the cache is split into lanes (SMASH_CACHE_LANES).
+// Where call site `f` routes: 512 blocks, freed again. Far more than the
+// stack of its lane holds (16), so most come from the slab however the cache
+// is split into lanes (SMASH_CACHE_LANES).
 int siteArena(SiteFn f) {
     std::vector<void*> blocks(512);
     for (void*& b : blocks) b = f();

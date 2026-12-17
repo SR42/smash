@@ -14,7 +14,7 @@
 // The lanes now follow the arena count (ThreadCache::layout()).
 //
 // The test runs under LD_PRELOAD in full mode with SMASH_NUM_ARENAS set by
-// the ctest (64: depth 4; 128: the depth floor; 4: depth 16, the cap). 32
+// the ctest (64; 128; 4, fewer lanes than the old fixed 16). 32
 // noinline call sites of 256-byte objects allocate 2048 objects each, round
 // robin; then 200k times a random object is freed and replaced from a random
 // site.

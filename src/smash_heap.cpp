@@ -105,7 +105,7 @@ void* ThreadCache::refill(uint8_t sc, uint8_t arena, Slab* slab) {
     // Batch-allocate from slab into the arena-specific lane
     auto c = lane(idx(arena, sc));
     size_t batch = kThreadCacheBatchSize;
-    if (batch > depth_) batch = depth_;
+    if (batch > kLaneDepth) batch = kLaneDepth;
 
     // Magazine fast path: try to satisfy the refill from the lock-free depot
     // (a batch a peer thread freed). No slab lock_, no bitmap scan.
@@ -159,8 +159,9 @@ void dispatchToSlab(Slab& slab, void** ptrs, Span** spans, size_t n) {
 // pointer from one arena (a lane holds one arena, unless SMASH_CACHE_LANES
 // caps the lanes) -- goes straight to that slab; otherwise group by arena with a
 // counting sort into small fixed-size stack buffers and dispatch one batch
-// per non-empty arena. n is bounded by kThreadCacheMaxPerClass (cache
-// capacity), so all buffers are statically sized.
+// per non-empty arena. n is at most a stack (ThreadCache::kLaneDepth, which
+// kThreadCacheMaxPerClass is asserted to cover), so all buffers are
+// statically sized.
 void drainRangeToSlabs(void** ptrs, size_t start, size_t n,
                        uint8_t sc, Slab* all_slabs, PageMap* page_map) {
     if (n == 0) return;

@@ -1,5 +1,5 @@
-// test_thread_cache_geometry.cpp - where a thread cache keeps a stack does not
-// depend on the arena count.
+// test_thread_cache_geometry.cpp - where a thread cache keeps a stack, and how
+// much the stack takes, do not depend on the arena count.
 //
 // A thread cache is a header, the counts and one stack of pointers per
 // (arena, size class). The arena count is known at startup only, and the cache
@@ -12,8 +12,16 @@
 //
 // Now the stacks start at one offset (the count area is as long as the most
 // lanes a build allows need) and every stack has room for 16 pointers, at
-// every arena count. The arena count decides how many lanes there are and how
-// deep a stack may fill, nothing else: 5.9 ns and 1240 M ops/s.
+// every arena count: 5.9 ns and 1240 M ops/s.
+//
+// And every stack takes 16. The depth was a budget of 256 pointers a class
+// split between the lanes: 8 at 32 arenas, 4 at 64 and 128, so a host above
+// 16 CPUs had the shallow cache, which was the slowest shape measured there
+// and, with threads, the one that compressed least (a refill of 4 slots is
+// half a page of 512-byte objects, and an arena holds several threads' call
+// sites: agents/performance.md, "What the depth and the lanes do to
+// compression at 64 arenas"). The arena count decides how many lanes there
+// are, nothing else.
 //
 // The test builds a cache in a buffer of its own for the arena count the
 // environment gives (SMASH_NUM_ARENAS, set by the ctest, with the lanes and
@@ -22,10 +30,9 @@
 //   - the k-th pointer pushed is at buffer + 64 + lanes_max * 64 * 2
 //     + ((arena * 64 + class) * 16 + k) * 8, and the stack's count at
 //     buffer + 64 + (arena * 64 + class) * 2;
-//   - a stack takes `depth` pointers and refuses the next (the budget of 256
-//     pointers a class is split between the lanes as before: 16, 16, 8, 4, 4
-//     at 4, 16, 32, 64 and 128 arenas), and the slots past the depth are
-//     never written;
+//   - a stack takes `depth` pointers, 16 at 4, 16, 32, 64 and 128 arenas
+//     alike, and refuses the next; in a build with a shallower stack
+//     (SMASH_CACHE_DEPTH_SHIFT) the slots past the depth are never written;
 //   - the pointers come back last in, first out, and then nothing;
 //   - nothing is written past the allocation layout() asks for.
 //

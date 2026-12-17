@@ -55,7 +55,8 @@ CPUs) and is slower where the 16-lane speed came from broken placement: 32 x 8
 on 17–64 CPUs, 64 x 4 on 65–256. At 128 arenas (more than 256 CPUs, or 64 with
 cold-arena feedback) the budget would give depth 2; the floor keeps 4, at
 144 KB per thread. On 4 CPUs or fewer (4 arenas) the budget would give depth
-64; the cap keeps 16.
+64; the cap keeps 16. (Since 2026-12-17 there is no budget: the depth is 16
+at every arena count. "The thread cache's fixed geometry", below.)
 
 **The runtime layout itself costs 1–5%** (as measured in November, on a pair
 of 11 ns; on the 7 ns pair of December the same loads were 18-30 %, and the
@@ -1981,7 +1982,8 @@ stacks start at a fixed offset; every stack has room for 16 pointers
 whatever depth is in use; and the arena is the lane, with no mask (an arena
 that reaches a thread cache has slabs, so its number is below
 `getTotalArenas()`, which is the lane count; a build with `SMASH_CACHE_LANES`
-still masks). The depth is still loaded: it only feeds a branch. Same build
+still masks). The depth was still loaded, feeding only a branch, until it
+became a constant too (below). Same build
 recipe for all three libraries, medians of 5-7 interleaved runs:
 
 | 16 arenas (this host) | e4501a5 | fixed geometry | upstream master |
@@ -2033,7 +2035,8 @@ depth, as the table at the top of this file has it, and upstream gets its
 speed there from lanes that four arenas share (`test_thread_cache_lanes_64`
 fails on its library).
 
-**Depth 16 at every arena count: measured, not taken.** With room for 16
+**Depth 16 at every arena count** (measured here; taken on 2026-12-17,
+after the comparison below). With room for 16
 pointers in every stack, the depth at 64 arenas is one constant
 (`-DSMASH_THREAD_CACHE_MAX=1024`; the "depth 16" columns). It is upstream's
 speed or better with the lanes apart, `test_thread_cache_lanes_64` passes,
@@ -2041,8 +2044,7 @@ and so does `test_cooling_close` at 64 arenas (128 of 38208 churn
 allocations on cooling pages, 122 at depth 4). What it costs is the budget:
 up to 1024 pointers a class held by a thread instead of 256, which is the
 "depth 16" column of the memory table, a third more than the fixed geometry
-alone where a thread uses many call sites. The budget stays 256 until
-someone decides that trade for hosts above 16 CPUs.
+alone where a thread uses many call sites.
 
 **The alternative without the memory**: the stacks packed as before, the
 base at a fixed offset and no mask ("mask, base" above) reaches upstream's
@@ -2090,9 +2092,35 @@ half a page. Pages holding hot and cold objects both, of 63 000, at 16
 threads: 34 000 at depth 4, 12 700 at depth 16, 20 000 to 27 000 with
 shared lanes (where one thread's own routes share a stack).
 
-So for a host above 64 CPUs the default (depth 4) is the slowest of the
-three and, with threads, the one that compresses least; depth 16 is the
-fastest or level and compresses most, for the per-thread memory in the
-table above. Not decided. The workload is built so that temperature goes
+So for a host above 64 CPUs depth 4, the default until then, was the
+slowest of the three and, with threads, the one that compressed least;
+depth 16 is the fastest or level and compresses most, for the per-thread
+memory in the table above. The workload is built so that temperature goes
 by call site, which is the premise of call-site arenas and not a
 measurement of how common it is; the threads ran on 8 CPUs.
+
+**Taken (2026-12-17)**: a stack takes 16 pointers at every arena count
+(`ThreadCache::kLaneDepth`), a compile-time constant, so the lean entries
+load nothing from the cache's header to find or fill a stack. The budget
+(`kThreadCacheMaxPerClass`) now only sizes the buffers a drain moves
+pointers in; `-DSMASH_CACHE_DEPTH_SHIFT=N` builds a shallower stack for
+measuring. The library before it (fixed geometry, depth by budget), the
+new default and upstream master, medians of 5-7 interleaved runs:
+
+| | before | depth 16 | upstream master |
+|---|---|---|---|
+| 16 arenas: malloc(64)+free, ns | 5.88 | 5.65 | 6.20 |
+| 16 arenas: linux-scalability, 4 threads | 1250 | 1287 | 1100 |
+| 16 arenas: threadtest / larson, 4 threads | 147 / 144 | 149 / 147 | 127 / 143 |
+| 64 arenas: malloc(64)+free, ns | 5.85 | 5.70 | 6.27 |
+| 64 arenas: 100k small objects, random free order, ns | 56.8 | 33.7 | 31.6 |
+| 64 arenas: threadtest / larson, 4 threads | 91 / 66 | 149 / 146 | 128 / 140 |
+| 64 arenas: the workload above, 16 threads, MiB | 222 | 180 | |
+| 64 arenas: RSS a thread, 8 x 8 / 32 x 21 / 64 x 21, KiB | 245 / 3593 / 5568 | 322 / 4285 / 6679 | 202 / 2126 / 2428 |
+
+At 16 arenas or fewer nothing changes but the constant (the depth was 16
+there). Hosts of 17 to 64 CPUs (32 arenas) go from depth 8 to 16, and any
+host with cold-arena feedback from its doubled arena count's depth to 16;
+neither was measured separately. `test_cooling_close` at 64 arenas counts
+128 of 38208 churn allocations on cooling pages at depth 16 (122 at depth
+4; its limit is 1 %).
