@@ -8666,7 +8666,7 @@ private:
     // arena keeps the host's THP setting; it used to be MADV_NOHUGEPAGE in this
     // mode, so an idle-tracked heap faulted 4 KiB at a time and ran on 4 KiB
     // TLB entries. On huge pages the scan is also 17x cheaper per page
-    // (claudepc, 1 GiB: 70 ns against 1.2 us): one bit answers for 512 pages.
+    // (the x86 test VM, 1 GiB: 70 ns against 1.2 us): one bit answers for 512 pages.
     //
     // Cost, measured as root on an x86 VM (1 GiB of 4 KiB pages, bitmap words
     // coalesced into runs): pagemap 14 ns, mark 80 ns, read 81 ns per page;
@@ -8730,7 +8730,7 @@ private:
     }
 
     // Can this arena hold a folio of more than one page? Reading a large
-    // folio's flags cost a scan of 4 KiB pages 45 % more (claudepc: 0.85 to
+    // folio's flags cost a scan of 4 KiB pages 45 % more (the x86 test VM: 0.85 to
     // 1.25 us per page), so a host that cannot have them does not pay it.
     // Asked once; a THP setting changed later only makes a page read accessed.
     static bool arenaMayHoldLargeFolios() {
@@ -9440,7 +9440,7 @@ private:
         // two 16 MiB blocks first touched on different nodes, adjacent in
         // the arena, came back as one run, every page of the second was
         // hinted with the first's node, and 0 of its 4096 blobs landed on
-        // its node (test_numa_compressor_yt_hints on claudepc). The rest of
+        // its node (test_numa_compressor_yt_hints on the x86 test VM). The rest of
         // a run is checked instead: one move_pages of one page per
         // kYtSampleStride (and the run's last page), each sample exact, and
         // the pages between two samples take their node only when the two

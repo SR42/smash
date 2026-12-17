@@ -46,7 +46,7 @@ int main() {
     const long nproc = sysconf(_SC_NPROCESSORS_ONLN);
     if (nproc < 4) {
         // Below 4 CPUs the floor is 1 by design, and any load gives cap 1
-        // with or without the thread count: nothing to tell apart (claudepc,
+        // with or without the thread count: nothing to tell apart (the x86 test VM,
         // 2 CPUs, under the suite's load: cap 1).
         dup2(saved, 2);
         std::printf("SKIP: %ld CPUs; the cap's floor is 1 below 4\n", nproc);

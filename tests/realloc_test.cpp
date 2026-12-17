@@ -30,7 +30,7 @@
 //      compressed and dropped. Reads returned zeros without a fault, writes
 //      landed on memory the compressor owned and were lost at the next drop,
 //      and a later restore brought the old blob back: that is how
-//      test_integrity_stress_small_heap failed once on claudepc (units 51-87
+//      test_integrity_stress_small_heap failed once on the x86 test VM (units 51-87
 //      of a block grown at round 18432 read zeros, then versions behind).
 //      Here: the first block grown 8 -> 12 MiB, its tail filled and left
 //      until every tail page is compressed and non-resident (mincore), then

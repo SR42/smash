@@ -32,7 +32,7 @@
 //   the region runs out after a handful of rounds. 300 rounds, the process on
 //   one CPU: a freed block's chunks reach the pool through the decommit queue,
 //   and when the queue lags the next block must wait for them rather than
-//   fall out (1-7 of 100 fell out on the 2-CPU claudepc before it did).
+//   fall out (1-7 of 100 fell out on the 2-CPU x86 test VM before it did).
 //
 // PHASE D (SUBARENA_EXHAUST_PHASE=D) - a full region whose free space is a
 //   sub-arena's dirty run next to its clean run. One CPU fills the region with

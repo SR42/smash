@@ -67,7 +67,7 @@ and `mprotect(PROT_RW)` of the whole 2 MiB keeps it. And the trap: **one 4 KiB
 written into a dropped huge range allocates all 2 MiB** (RSS +2 MiB for one
 page, still there after that page's `mprotect` split it). Per page, smash never
 hits it, because the runs have already split the range: 5 kB of RSS per one-byte
-read with huge pages on or off (claudepc, root, `idle`).
+read with huge pages on or off (the x86 test VM, root, `idle`).
 
 So the option does every step over the whole 2 MiB. The idle scan marks a unit
 whose 512 pages are resident and share one folio head (`kUnitHuge`, from the
@@ -82,13 +82,13 @@ restores all 512 pages through `/proc/self/mem` while still PROT_NONE, then one
 free that touches one drops its mark. The arena base is 2 MiB-aligned for it
 (`reservePagesAligned`), so units are page indices `[u << 9, +512)`.
 
-Measured as root on claudepc (`test_thp_unit_*`): 64 MiB, 32 units, cold; a
+Measured as root on the x86 test VM (`test_thp_unit_*`): 64 MiB, 32 units, cold; a
 one-byte read in each of 4 units brings back exactly those 4, each a huge page
 (AnonHugePages 0 → 8192 KiB, 2048 pages resident, none of the other units);
 without the option the same reads bring back 20 pages of 4 KiB and no huge
 page. The cost is the other side of the same number: 2 MiB of RSS and 512
 decompressions on the faulting thread per cold unit touched, where a sparse
-reader got 4 KiB. Measured as root on claudepc, a one-byte read of a cold unit
+reader got 4 KiB. Measured as root on the x86 test VM, a one-byte read of a cold unit
 takes a median 630 us (lz4; 641 zstd-1; 524-933 over 32 units) against 26 us
 (29) for the per-page restore with its default prefetch of two neighbours a
 side, on data that compresses to almost nothing: most of it is 512 writes

@@ -2398,7 +2398,7 @@ private:
         // set by fresh chunks each time a free lagged — a malloc_numa churn
         // took a whole 1 GiB region into node 0's pool and left plain malloc
         // nothing — and once the region was out, blocks fell out of it (1-7
-        // of 100 rounds on the 2-CPU claudepc). The queue's processing takes
+        // of 100 rounds on the 2-CPU x86 test VM). The queue's processing takes
         // na.chunk_lock, so the wait runs with it released.
         auto waitForInFlight = [&](size_t st) {
             uint64_t deadline = 0;

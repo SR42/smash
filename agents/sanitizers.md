@@ -26,7 +26,7 @@ two fight over the same job. Use it to instrument a single direct-linked test
 binary, not libsmash.
 
 **The suite is clean under UBSan: 0 findings**, unprivileged (75/75) *and* as root
-on claudepc (idle-page tracking exercised), 2026-09-23, after the mid-bin /
+on the x86 test VM (idle-page tracking exercised), 2026-09-23, after the mid-bin /
 NUMA-hint / stdio-retry fixes: 74/75 there, the failure being the pre-existing
 `test_arena_reclaim_concurrent` phase B, then 75/75 in both suites once that was
 fixed. That round turned up two things that were not UB:

@@ -218,7 +218,7 @@ void phaseCold(int cpu) {
     // "Out of RSS" proves compression only if nothing of ours was swapped
     // out: a swapped page is non-resident with its state still ACTIVE, so
     // the freed block is (rightly) kept dirty. Seen on the 2-CPU, 3.9 GB
-    // claudepc during a full ctest -j2 run, which swaps 270-380 MB whenever
+    // x86 test VM during a full ctest -j2 run, which swaps 270-380 MB whenever
     // test_phase3_batch_big (2 GiB) runs.
     const long swapped_kb = vmSwapKb();
     // Let earlier phases' frees settle first: frees made on another CPU go

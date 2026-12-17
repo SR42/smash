@@ -10,7 +10,7 @@
 // 8 MiB compressed and read back (decompression faults); 8 MiB written
 // every 250 ms meanwhile (monitor faults, SMASH_SOFTDIRTY=0). For both kinds the line's n=
 // must equal the pipeline line's fault count, with avg > 0 (printed to 0.1 us:
-// a monitor fault on claudepc takes well under 1 us in the handler, and the
+// a monitor fault on the x86 test VM takes well under 1 us in the handler, and the
 // first version's integer avg=0 failed there), max >= 1 us, avg <= max and
 // p50 <= p99 <= p99.9.
 #include <csignal>

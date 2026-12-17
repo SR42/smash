@@ -177,7 +177,7 @@ The compressor has to know which pages were written since the last tick. `select
 `SMASH_WRITE_TRACK=auto|softdirty|uffd|none` (default `auto`: soft-dirty if it works, else userfaultfd, else `none`).
 
 - `idle` (2026-10-13, opt-in, `SMASH_WRITE_TRACK=idle`) — the page_idle bitmap for reads and writes alike, no page protection at all. Built for an arm64 6.6 host, where `protread` was the only working tracker and its arming, write faults and `mprotect` calls under the `mmap_lock` were the suspected cause of the application's periodic slowdowns. The read-check path ("Idle-page read tracking" above) used to require `/proc/self/clear_refs` as well as `pagemap`; a binary given `CAP_SYS_ADMIN` by `setcap` is non-dumpable, its `/proc/self` files are root-owned, and the clear_refs open failed silently even when pagemap was readable. Both bitmap paths now need `pagemap` only.
-- `yt` (2026-10-13, opt-in, `SMASH_WRITE_TRACK=yt`) — the same accessed-bit signal as `idle`, read through the youngtrace module's page-table walk (`/dev/youngtrace/scanner`, `mode=1`) instead of the bitmap: no PFNs, no rmap walk, 8-28 ns per page against the bitmap's 380-440. The module zeroes its whole output buffer after every request (~110 us at the default 8 MiB), so requests are as large as the buffer can always hold, and so are yt slices (64 MiB until 2026-10-23, which made every request at K > 1 a quarter of that: see "yt: every request covered a quarter of the module's buffer"). A cut request could not be resumed the way yt's own tools resume: in `mode=1` the pages the module cleared but could not report were lost, so they count as accessed instead. (Reported from here to youngtrace as #86 and fixed there in `c56f1b6`: the module now stops before a page table it has no room to report, so a resumed pass loses nothing. Verified 2026-10-26 on claudepc and the arm VM at `scan_buf_cap=65536`: the pre-fix module lost 16-2081 pages per pass in 22 of 25 layouts, including 2 MiB leaves and runs closed at a VMA's end, the fixed one none.) Requests are sized so none can be cut. As first written, a reported item marked only the pages inside its own request; a huge page split by a request edge lost its accessed bit to the first request and its other part read idle, and hot pages were compressed (`test_yt_tracker_thp`: 128 shadow and 86 decompression faults). Every page of the item is marked now.
+- `yt` (2026-10-13, opt-in, `SMASH_WRITE_TRACK=yt`) — the same accessed-bit signal as `idle`, read through the youngtrace module's page-table walk (`/dev/youngtrace/scanner`, `mode=1`) instead of the bitmap: no PFNs, no rmap walk, 8-28 ns per page against the bitmap's 380-440. The module zeroes its whole output buffer after every request (~110 us at the default 8 MiB), so requests are as large as the buffer can always hold, and so are yt slices (64 MiB until 2026-10-23, which made every request at K > 1 a quarter of that: see "yt: every request covered a quarter of the module's buffer"). A cut request could not be resumed the way yt's own tools resume: in `mode=1` the pages the module cleared but could not report were lost, so they count as accessed instead. (Reported from here to youngtrace as #86 and fixed there in `c56f1b6`: the module now stops before a page table it has no room to report, so a resumed pass loses nothing. Verified 2026-10-26 on the x86 test VM and the arm VM at `scan_buf_cap=65536`: the pre-fix module lost 16-2081 pages per pass in 22 of 25 layouts, including 2 MiB leaves and runs closed at a VMA's end, the fixed one none.) Requests are sized so none can be cut. As first written, a reported item marked only the pages inside its own request; a huge page split by a request edge lost its accessed bit to the first request and its other part read idle, and hot pages were compressed (`test_yt_tracker_thp`: 128 shadow and 86 decompression faults). Every page of the item is marked now.
 
 **Why the test matters: arm64 has no soft-dirty** — `CONFIG_MEM_SOFT_DIRTY` does not exist there. smash used to decide soft-dirty worked because the two `/proc` files opened; the kernel accepted the clear as a no-op and reported bit 55 as 0 forever, so on arm64 every page looked never written, Phase 3 was skipped (soft-dirty replaces it), and each tick paid a whole-process page-table walk for nothing. Hot pages were compressed anyway and only Phase B's content check discarded them. Measured on x86 with bit 55 masked out to simulate it (hot 32 MiB rewritten every 20 ms, plus cold 32 MiB): real soft-dirty kept the hot set live; the simulated arm64 kernel compressed all 8192 hot pages; with the fix the same simulated kernel selects `uffd` and matches soft-dirty — hot set live, and for a 3-second writer 60 MiB RSS / 10.5 ms per write pass / 8.5 s CPU against soft-dirty's 60 MiB / 10.3 ms / 8.6 s. `SMASH_SOFTDIRTY=0` is **not** a good workaround there: `protread` was the slowest on both workloads (≈45 % more CPU, 7 % fewer write passes at 20 ms).
 
@@ -662,9 +662,9 @@ the fix 10 below the range and 54 of 64 inside.
 
 Found on the 128-core arm64 box (kernel 6.6) with `integrity_stress_test` at 128 threads x 64 MiB for 1800 s under `idle`: ticks of 4-13 s that were nearly all Phase 1, 10.3M ms of Phase 1 system time against 92 s blocked, and the idle scan at 41.5 us per page over the run, 98 us during the idle wait. A kernel-only profile (`perf record -a -g -e cycles:k`, during the idle wait) put `mutex_spin_on_owner` (7 %) and `osq_lock` (1 %) under `idleScan`'s `pread`/`pwrite`, `page_idle_get_page` at 3 %, and nothing else above 0.6 % but idle and task switching.
 
-Fix: each scanning thread opens its own (`idleBitmapFd()`, thread-local, kept until exit; the shared file if the open fails). `ensureIdleReadFds()` also opened a second shared file over the tracker probe's and leaked the first; it now reuses it. Measured as root on claudepc (2-CPU x86, 2 nodes), the stress workload under `idle` at 2 threads x 256 MiB with 8 workers, 60 s, two runs of each: scan cost **10.1 and 11.3 us per page before, 6.0 and 6.3 after**; Phase 1 system time 13.1/15.0 s to 9.0/9.0 s, blocked 10.1/12.2 s to 4.9/5.2 s. Two CPUs cap the gain there; on the arm64 box eight workers can run at once. Guarded by `test_idle_tracker_workers`.
+Fix: each scanning thread opens its own (`idleBitmapFd()`, thread-local, kept until exit; the shared file if the open fails). `ensureIdleReadFds()` also opened a second shared file over the tracker probe's and leaked the first; it now reuses it. Measured as root on the x86 test VM (2 CPUs, 2 nodes), the stress workload under `idle` at 2 threads x 256 MiB with 8 workers, 60 s, two runs of each: scan cost **10.1 and 11.3 us per page before, 6.0 and 6.3 after**; Phase 1 system time 13.1/15.0 s to 9.0/9.0 s, blocked 10.1/12.2 s to 4.9/5.2 s. Two CPUs cap the gain there; on the arm64 box eight workers can run at once. Guarded by `test_idle_tracker_workers`.
 
-Not fixed: a bitmap read makes the kernel check all 64 pages of each word and walk the mappings of every one marked idle, asked about or not. The new `O other idle` count on `idle_scan=` measured that at 13.6 per page asked during the arm64 box's idle wait (1.3 during the run, a lower bound), and 7-10 per page on claudepc with a dense 512 MiB heap. Scanning in physical-address order over a larger batch would read each word once per pass.
+Not fixed: a bitmap read makes the kernel check all 64 pages of each word and walk the mappings of every one marked idle, asked about or not. The new `O other idle` count on `idle_scan=` measured that at 13.6 per page asked during the arm64 box's idle wait (1.3 during the run, a lower bound), and 7-10 per page on the x86 test VM with a dense 512 MiB heap. Scanning in physical-address order over a larger batch would read each word once per pass.
 
 
 ## yt: every request covered a quarter of the module's buffer (fixed 2026-10-23)
@@ -675,14 +675,14 @@ Fix: a yt slice is the largest power of two of pages that fits one request (`yt_
 
 | | requests | yt scan | read pass avg / p50 / p90 |
 |---|---|---|---|
-| claudepc (2-CPU x86), old | 1168 / 1168 | 473 / 471 ms | 3.5-3.9 / 2.9-3.3 / 4.6-5.0 ms |
-| claudepc, new | 584 / 588 | 414 / 340 ms | 3.4-3.9 / 4.2-4.5 / 7.6-8.3 ms |
+| the x86 test VM (2-CPU x86), old | 1168 / 1168 | 473 / 471 ms | 3.5-3.9 / 2.9-3.3 / 4.6-5.0 ms |
+| the x86 test VM, new | 584 / 588 | 414 / 340 ms | 3.4-3.9 / 4.2-4.5 / 7.6-8.3 ms |
 | arm VM (1 CPU, QEMU-emulated), old | 857 / 832 | 5990 / 6131 ms | 20.8-23.7 / 19.0-20.7 / 28.5-37.1 ms |
 | arm VM, new | 430 / 434 | 4151 / 4124 ms | 22.0-24.1 / 19.6-20.0 / 30.1-38.3 ms |
 
-The arm VM's figures fit about 4.7 ms per request plus 150 ns per page (emulation: about 10x x86), so after the fix half of its scan time is still the per-request zeroing. On claudepc the read pass's median and p90 rose in both runs while its average did not; on the arm VM they did not move. Not explained, and not repeated beyond the two runs. Guarded by `test_yt_tracker_slices`.
+The arm VM's figures fit about 4.7 ms per request plus 150 ns per page (emulation: about 10x x86), so after the fix half of its scan time is still the per-request zeroing. On the x86 test VM the read pass's median and p90 rose in both runs while its average did not; on the arm VM they did not move. Not explained, and not repeated beyond the two runs. Guarded by `test_yt_tracker_slices`.
 
-Not fixed: a worker range edge inside a due slice still splits it into two requests (default worker ranges are `committed / workers`, not slice-aligned), and node-group threads each scan an equal part of every 64 MiB node chunk, one request per part. The zeroing itself could cover only what the previous scan wrote; that is a youngtrace change. Done there in `992e189` (one zero word ends the stream; the bytes after it may be an earlier scan's, which the reader never reads): on claudepc the same 150 s K=4 run scanned in 213 / 245 ms against 340 / 404 ms with the module before it, same requests and pages, cut=0 (2026-10-26).
+Not fixed: a worker range edge inside a due slice still splits it into two requests (default worker ranges are `committed / workers`, not slice-aligned), and node-group threads each scan an equal part of every 64 MiB node chunk, one request per part. The zeroing itself could cover only what the previous scan wrote; that is a youngtrace change. Done there in `992e189` (one zero word ends the stream; the bytes after it may be an earlier scan's, which the reader never reads): on the x86 test VM the same 150 s K=4 run scanned in 213 / 245 ms against 340 / 404 ms with the module before it, same requests and pages, cut=0 (2026-10-26).
 
 ## Sub-arenas: a full region purged every dirty run on each miss (fixed 2026-10-27)
 
@@ -1227,14 +1227,14 @@ page of the run with it. A hinted page is never queried, so the guess stuck:
 two 16 MiB blocks first touched on nodes 0 and 1, adjacent in the arena, came
 back as one 8192-page run, every page of the second was hinted node 0, and 0
 of its 4096 blobs landed on its node ("16384 pages hinted, 0 move_pages
-queries"; `test_numa_compressor_yt_hints` failed on claudepc from 2026-10-26,
+queries"; `test_numa_compressor_yt_hints` failed on the x86 test VM from 2026-10-26,
 passing once when the blocks were not one run). Fix: the rest of a run is
 checked with one `move_pages` call per run (at most 256 pages a call) over
 one page per 64 (`kYtSampleStride`, or per member when members are larger)
 and the run's last page; each sample is exact, the pages between two samples
 take their node only when both agree, and the pages between two that
 disagree stay unknown for Phase 2's batch query. Cost 1/64 of that batch;
-samples count under `node_query=`. Verified as root on claudepc, three runs
+samples count under `node_query=`. Verified as root on the x86 test VM, three runs
 each: fixed 319 pages queried of 8192 and every blob on its node; the
 `yt-run-guess` mutant fails all three as before. Resolution 64 pages: a node
 change and back inside 64 pages still mishints, costing locality only.
@@ -1256,7 +1256,7 @@ the end of each). `test_worker_balance`: four workers, 128 MiB live at the
 bottom of 1 GiB: 25 % each, against 100 % on worker 0 with one slice per
 worker. The first version aligned slices to the chunk only, and a slice edge
 cut every yt request (Phase 1 asks the module about the due scan slices
-inside its range): `test_yt_tracker_slices` as root on claudepc, one worker,
+inside its range): `test_yt_tracker_slices` as root on the x86 test VM, one worker,
 147456 pages committed, got 9216-page slices and 7399-page requests of a
 32768-page scan slice. A phase slice is now also a multiple of
 `1 << sliceShift()` under `idle` and `yt`. And a tick compressed everything
@@ -1374,7 +1374,7 @@ from the old watermark over the tail, whose pages were by then compressed and
 dropped. Reads returned zeros without a fault (state still COMPRESSED), writes
 landed on memory the compressor owned and were lost at the next drop, and a
 later restore brought the old blob back. Found by
-`test_integrity_stress_small_heap` as root on claudepc, 1 run of 13: 21 wrong
+`test_integrity_stress_small_heap` as root on the x86 test VM, 1 run of 13: 21 wrong
 units, all in 51-87 of one block, grown at round 18432 (the test reallocs
 every 512 rounds), zeros first, then versions behind. The path now commits
 the tail like `allocatePages`; `test_realloc_commit` reads the compressed,
@@ -1437,7 +1437,7 @@ tail, so 511 pages of each huge page read accessed for ever. So a heap under thi
 faulted 4 KiB at a time. The scan now reads `/proc/kpageflags` and takes each page of
 a large folio to its head, which also covers a folio that is mapped in part, the state a
 partial purge or compression leaves it in until memory pressure splits it. On huge pages
-one bit answers for 512 pages: 70 ns per page against 1.2 us on claudepc. The flags read
+one bit answers for 512 pages: 70 ns per page against 1.2 us on the x86 test VM. The flags read
 adds 45 % to a scan of 4 KiB pages, so it happens only where the host's THP or mTHP
 settings let the arena hold large folios. A host on `always` now gets huge pages under
 this tracker, with what that costs a sparse workload (22x RSS, see allocation-paths.md);
@@ -1833,7 +1833,7 @@ Not done, and known:
   next write or a probe.
 - The scanning trackers' part (`own_read_`) and the change to a failed
   unit's back-off (`SMASH_THP_UNIT`: its zero pages keep their count) run
-  only as root. They ran on claudepc on 2026-11-11 (the suite, and the
+  only as root. They ran on the x86 test VM on 2026-11-11 (the suite, and the
   idle and yt registrations); nothing tests the unit's part by itself.
 
 Guarded by `test_roi_gate_zero_pages` and its registrations

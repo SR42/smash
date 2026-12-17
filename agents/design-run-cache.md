@@ -97,7 +97,7 @@ compress-only mode, which all depend on today's free path.
    loop, with or without `SMASH_SOFTDIRTY=0`.
 4. **RSS bound and drain**: after a burst, cached bytes ≤ cap; after the trim
    age, 0.
-5. Existing suite, UBSan, and root on claudepc.
+5. Existing suite, UBSan, and root on the x86 test VM.
 
 ## Measurement
 

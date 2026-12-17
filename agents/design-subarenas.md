@@ -25,7 +25,7 @@ Two more costs sit on the same path:
 - **The run cache only reuses exact sizes** (8 slots per CPU): 62% hits on 8
   sizes, 32% on 16 (`smash_sim`, one thread per CPU).
 
-## What jemalloc does (verified in /home/claude/jemalloc, 5.3.1-dev)
+## What jemalloc does (verified in a checkout of jemalloc, 5.3.1-dev)
 
 - **Many small page allocators:** 4 arenas per CPU by default
   (`jemalloc.c:187`, `jemalloc_init.c:377-390`) — 512 on a 128-core box — each
@@ -174,7 +174,7 @@ memory freed by one sub-arena is not stranded there.
 - `smash_sim`: ownership, page map and full-drain accounting (now including
   dirty and clean bins and the chunk pool), across seeds; planted-bug checks
   for a missing purge and a cross-sub-arena double hand-out.
-- Suite, UBSan, root on claudepc.
+- Suite, UBSan, root on the x86 test VM.
 
 ## Configuration
 
