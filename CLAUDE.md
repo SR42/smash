@@ -70,7 +70,7 @@ Read the relevant file before working in that area; none of it is loaded automat
 | [agents/sanitizers.md](agents/sanitizers.md) | UBSan rounds, the `__*_chk` gap, the GCC `constinit` bug |
 | [agents/syscall-compat.md](agents/syscall-compat.md) | EFAULT retry, interposed functions, `_FORTIFY_SOURCE` aliases |
 | [agents/simulator.md](agents/simulator.md) | `smash_sim`: drive the large-block allocator (arenas, free map, decommit queue, run cache) at full rate with stubbed OS calls, per-site lock contention, invariant checks |
-| [agents/benchmarks.md](agents/benchmarks.md) | Benchmark procedures, paper experiments, `verify_paper_claims.py` |
+| [agents/benchmarks.md](agents/benchmarks.md) | Benchmark procedures, paper experiments, `verify_paper_claims.py`; OpenFOAM against glibc and upstream master |
 | [agents/estimator.md](agents/estimator.md) | `SMASH_MODE=observe` (the dry run: stages, trackers, what is not modelled) and `smash-estimate`; both against real runs |
 | [agents/safety.md](agents/safety.md) | Kill switch, watchdog, refault budget: what off-and-inert means, how the drain works, differences from upstream, what is not covered |
 | [agents/containers.md](agents/containers.md) | `SMASH_CGROUP`: what goes wrong under a cgroup v2 memory limit, what the policy does, upstream's measurements, what is not verified here |

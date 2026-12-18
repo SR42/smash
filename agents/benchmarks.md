@@ -254,6 +254,84 @@ Key findings:
 
 Without these flags, Redis's background tasks keep pages warm and Smash cannot compress them effectively.
 
+## OpenFOAM: three cases against glibc and upstream master (2026-12-18)
+
+An application run from outside the tree, kept here for its numbers; nothing in `bench/` drives it. ESI OpenFOAM v2606 (the distribution's package), serial, on a 4-vCPU x86-64 VM with 30 GiB (no AVX, Ubuntu 26.04, glibc 2.43, kernel 7.0, THP `madvise`). The libraries are this branch at `c2f1a7c` and upstream master at `2350f09`, both the default build type, preloaded in full mode. One run at a time, the order rotated each round; wall time and `rusage` from `wait4`, RSS sampled from `/proc/<pid>/status` (the mean is over the samples, the peak is `ru_maxrss`). Every run of a case printed the same last residuals and continuity errors, whatever the allocator.
+
+Cases, all from OpenFOAM's tutorials:
+
+- **rotorDisk**: `incompressible/simpleFoam/rotorDisk` with the background mesh refined to 58 x 108 x 58 (3,504,206 cells after `snappyHexMesh`), 30 iterations of `simpleFoam`. 4.8 GiB peak under glibc.
+- **motorBike**: `incompressible/simpleFoam/motorBike` as it ships, meshed serially (353,578 cells), 500 iterations of `simpleFoam`.
+- **motorBike mesher**: that case's `snappyHexMesh -overwrite`.
+- **damBreak**: `multiphase/interFoam/laminar/damBreak` as it ships (2,268 cells), 501 steps of `interFoam`.
+
+Two things about upstream master decide how its columns read:
+
+- **Master as it stands dies at the start of every OpenFOAM program** (SIGSEGV, stack overflow). `libOpenFOAM.so` defines `malloc` as a wrapper around `__libc_malloc`. `SystemAllocFns::resolve()` takes `dlsym(RTLD_NEXT, "malloc")`, which is that wrapper; libsmash exports `__libc_malloc` too, so the wrapper calls back into smash, and master routes the call to the system allocator again (the caller on record is still glibc's stdio site): `systemCallerMalloc` -> OpenFOAM's `malloc` -> libsmash's `__libc_malloc` -> `systemCallerMalloc`. The "master" runs are master with one change, `resolve()` asking for `__libc_malloc`, `__libc_free`, `__libc_calloc` and `__libc_realloc` first. **This branch has the same defect, not fixed here.** On that VM it dies under `SMASH_LARGE_ONLY=1` (every small allocation goes to the system allocator there) and runs in full mode. Full mode is exposed as well, where glibc allocates a stream buffer: a test program linked with such a wrapper, which reads a file with `getline`, loops for ever in full mode too (glibc 2.39 and 2.43; on 2.39 already at libsmash's start, where `pthread_getattr_np` reads `/proc/self/maps` through stdio). The OpenFOAM programs run here did not get there. The fix and its test (`test_malloc_wrapper*`) are on the branch `fix/system-malloc-wrapper`, cut from upstream master.
+- **Under master part of the solver's memory is glibc's.** Its versioned `operator new` entries do not record their caller (this branch's do, `ALLOC8_SET_CALLER_RA`; [defect-history.md](defect-history.md)), so a `new[]` that follows an `fopen` is routed as a stdio allocation: in the debugger a 17.7 MB `new[]` from `polyMesh`'s constructor sits in `systemCallerMalloc` with `fopen64+31` as its caller. Resident in glibc's `[heap]` after a minute of the solver: 357 of 648 MiB on motorBike and 612 of 3,495 MiB on rotorDisk under master, nothing under this branch. Master was not rerun with that corrected.
+
+Medians; percentages against stock glibc. "THP + 40 s" is `SMASH_THP=1 SMASH_COLD_TIMEOUT_SEC=40` (master has no `SMASH_THP`); "glibc THP" is `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`; "run cache" is `SMASH_RUN_CACHE_MIB=128`.
+
+rotorDisk, 2 runs each:
+
+| Run | Wall s | | s / iteration | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|---|
+| glibc | 465.6 | | 15.27 | 59 | 69 | 3838 | | 4837 | |
+| glibc THP | 381.8 | -18.0 % | 12.57 | 16 | 1.2 | 3937 | +2.6 % | 4924 | +1.8 % |
+| master | 601.2 | +29.1 % | 19.89 | 205 | 153 | 3489 | -9.1 % | 4474 | -7.5 % |
+| branch | 565.7 | +21.5 % | 18.63 | 200 | 180 | 2904 | -24.3 % | 3888 | -19.6 % |
+| master, 40 s | 579.6 | +24.5 % | 19.16 | 186 | 153 | 3521 | -8.2 % | 4442 | -8.2 % |
+| branch, 40 s | 577.9 | +24.1 % | 19.00 | 198 | 180 | 2932 | -23.6 % | 4106 | -15.1 % |
+| branch, THP + 40 s | 451.6 | -3.0 % | 14.88 | 66 | 18 | 2973 | -22.5 % | 4090 | -15.4 % |
+
+The two THP + 40 s runs took 418 and 485 s, the two "branch, 40 s" runs 555 and 601 s; the others repeated within 1 %.
+
+motorBike solver, 2 runs each:
+
+| Run | Wall s | | s / iteration | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|---|
+| glibc | 437.3 | | 0.869 | 18 | 18 | 796 | | 911 | |
+| glibc THP | 375.3 | -14.2 % | 0.747 | 4 | 0.04 | 798 | +0.2 % | 913 | +0.2 % |
+| master | 431.7 | -1.3 % | 0.856 | 24 | 21 | 764 | -4.0 % | 878 | -3.6 % |
+| branch | 572.6 | +30.9 % | 1.140 | 218 | 199 | 571 | -28.2 % | 802 | -11.9 % |
+| master, 40 s | 427.8 | -2.2 % | 0.848 | 21 | 21 | 769 | -3.4 % | 868 | -4.7 % |
+| branch, 40 s | 610.0 | +39.5 % | 1.214 | 225 | 199 | 590 | -25.8 % | 798 | -12.4 % |
+| branch, THP + 40 s | 501.0 | +14.6 % | 0.996 | 125 | 86 | 609 | -23.4 % | 809 | -11.2 % |
+| branch, run cache | 470.6 | +7.6 % | 0.935 | 82 | 75 | 599 | -24.6 % | 829 | -9.0 % |
+| branch, run cache, THP + 40 s | 421.9 | -3.5 % | 0.837 | 44 | 29 | 633 | -20.5 % | 834 | -8.5 % |
+| master, `SMASH_LARGE_CACHE_MB=0` (1 run) | 429.7 | | 0.853 | 24 | 21 | 762 | -4.3 % | 870 | -4.5 % |
+
+glibc's two runs took 425 and 450 s, and a third, beside the last row, 422 s.
+
+motorBike mesher, 2 runs each:
+
+| Run | Wall s | | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|
+| glibc | 133.8 | | 1.2 | 1.1 | 536 | | 843 | |
+| glibc THP | 121.5 | -9.2 % | 0.4 | 0.02 | 533 | -0.7 % | 844 | +0.1 % |
+| master | 149.8 | +12.0 % | 19 | 10 | 667 | +24.3 % | 986 | +16.9 % |
+| branch | 152.6 | +14.0 % | 21 | 17 | 409 | -23.7 % | 699 | -17.1 % |
+| master, 40 s | 146.0 | +9.1 % | 17 | 10 | 671 | +25.2 % | 977 | +15.9 % |
+| branch, 40 s | 154.7 | +15.6 % | 21 | 17 | 419 | -21.9 % | 701 | -16.8 % |
+| branch, THP + 40 s | 145.5 | +8.7 % | 12 | 7.6 | 439 | -18.2 % | 715 | -15.1 % |
+
+damBreak, 10 runs each (3 s, 60 MiB: nothing to save, and each library adds a few MiB of its own):
+
+| Run | Wall s | | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|
+| glibc | 3.1 | | 60 | | 65 | |
+| master | 3.2 | +2.9 % | 66 | +10.6 % | 70 | +7.0 % |
+| branch | 3.1 | +0.0 % | 63 | +5.5 % | 69 | +5.0 % |
+
+What they say:
+
+- **The saving is mostly freed memory given back, and the price is the faults that bring it in again.** On the motorBike solver the branch takes 199 M page faults against glibc's 18 M and spends 218 s in the kernel against 18 s: the solver frees and reallocates its work arrays (a scalar field is 2.7 MiB there) every iteration, and a freed arena block takes the release path. The run cache, which is off by default, takes 31 % over glibc down to 8 % for 3.6 points of the saving; with huge pages and a cold floor longer than an iteration the run is level with glibc at 20 % less memory.
+- **Master's block cache is not why master is level with glibc on motorBike.** Switched off (`SMASH_LARGE_CACHE_MB=0`, last row), nothing moves, though the switch works: churning 2.7 MiB blocks through master takes 3.5 faults a round with the cache and 1040 without. The memory in question is in glibc's heap (above).
+- **rotorDisk**: the branch is 6 % faster than master on 17 % less memory. Against glibc with huge pages, which is 18 % faster than stock glibc for 2.6 % more memory, the branch's best row is still 18 % slower.
+- **The mesher** costs the same time under both libraries; master holds 24 % more memory than glibc there and the branch 24 % less.
+
+Not measured: more than two runs of the three long cases; master with its `operator new` entries corrected; a parallel (MPI) run, which that VM's CPU cannot start; arm64. From the second mesher round on, another user's job held one of the four CPUs (the damBreak table, the run-cache rows and the last motorBike row were measured beside it); glibc's third motorBike run is from that period.
+
 ## Benchmark Result Provenance
 
 Every results JSON written by `bench/run_paper_experiments.py` (`ablation_results.json`, `compress_only_results.json`) carries:
