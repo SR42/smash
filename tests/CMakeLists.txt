@@ -1354,6 +1354,44 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ENV "SMASH_LARGE_ONLY=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 600)
 endif()
 
+# A library of the program's that defines malloc as a wrapper around
+# __libc_malloc (libOpenFOAM.so): smash's system allocator was that wrapper
+# (dlsym(RTLD_NEXT, "malloc")), and the wrapper calls libsmash's own
+# __libc_malloc, so whatever smash handed to the system allocator came back.
+# Under SMASH_LARGE_ONLY=1 that never ends (OpenFOAM died before main); in
+# full mode a stream's buffer and the loader's blocks landed in the arena
+# after all. _tail: the wrapper ends in a jump, and then full mode never ends
+# either (the call site smash sees is still glibc's).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(_mw_form "" "_tail")
+    add_library(malloc_wrapper_lib${_mw_form} SHARED malloc_wrapper_lib.cpp)
+    set_target_properties(malloc_wrapper_lib${_mw_form} PROPERTIES CXX_STANDARD 17)
+    add_executable(malloc_wrapper_test${_mw_form} malloc_wrapper_test.cpp)
+    set_target_properties(malloc_wrapper_test${_mw_form} PROPERTIES CXX_STANDARD 17)
+    target_link_libraries(malloc_wrapper_test${_mw_form}
+      PRIVATE malloc_wrapper_lib${_mw_form} ${CMAKE_DL_LIBS})
+    smash_add_preload_test(test_malloc_wrapper${_mw_form} malloc_wrapper_test${_mw_form}
+      ENV "SMASH_LARGE_ONLY=0" TIMEOUT 120)
+    smash_add_preload_test(test_malloc_wrapper${_mw_form}_large_only malloc_wrapper_test${_mw_form}
+      ENV "SMASH_LARGE_ONLY=1" TIMEOUT 120)
+  endforeach()
+  target_compile_definitions(malloc_wrapper_lib_tail PRIVATE MALLOC_WRAPPER_TAIL)
+
+  # The counterpart: a library that is a whole allocator and has none of
+  # glibc's __libc_ names (a distribution's jemalloc) stays smash's system
+  # allocator. With glibc's names asked for first, malloc was glibc's and
+  # posix_memalign the library's.
+  add_library(malloc_replacement_lib SHARED malloc_replacement_lib.cpp)
+  set_target_properties(malloc_replacement_lib PROPERTIES CXX_STANDARD 17)
+  add_executable(malloc_replacement_test malloc_replacement_test.cpp)
+  set_target_properties(malloc_replacement_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(malloc_replacement_test PRIVATE malloc_replacement_lib ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_malloc_replacement malloc_replacement_test
+    ENV "SMASH_LARGE_ONLY=0" TIMEOUT 120)
+  smash_add_preload_test(test_malloc_replacement_large_only malloc_replacement_test
+    ENV "SMASH_LARGE_ONLY=1" TIMEOUT 120)
+endif()
+
 # The large-file names of wrapped functions (pread64, preadv64, getrlimit64,
 # ...; and prlimit beside prlimit64): one function under two names in
 # glibc, and libsmash defined one, so Python, git and SQLite called past the

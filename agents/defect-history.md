@@ -2553,3 +2553,69 @@ what is not covered here", which also lists the drivers still exposed).
 system call, the argument itself. Found by running the coverage case of
 upstream #190's test (its guard reads every such pointer from syzkaller's
 descriptions) against this branch's library.
+
+## A library's malloc wrapper was taken for the system allocator (fixed 2026-12-18)
+
+Found by running OpenFOAM v2606 under upstream master, which dies at the
+start of every program there; this branch had the same lookup.
+
+**Symptom.** With a library in the program that defines `malloc` as a
+wrapper around `__libc_malloc` (`libOpenFOAM.so`):
+
+- `SMASH_LARGE_ONLY=1`: SIGSEGV before `main`, the stack used up
+  (`blockMesh -help`, exit 139).
+- Full mode, a wrapper that calls `__libc_malloc` and goes on (OpenFOAM's):
+  the program runs, and what must be the system allocator's is smash's: a
+  stream's buffer was in the arena (`smash_in_arena` of `_IO_buf_base`: 1,
+  and 0 without the wrapper library or with the fix).
+- Full mode, a wrapper whose call is its last instruction, a jump: a loop
+  at 100 % CPU at the first stream buffer, on glibc 2.39 at libsmash's own
+  start (`threadInit` -> `pthread_getattr_np` -> `getline` on
+  `/proc/self/maps`).
+
+**Cause.** `SystemAllocFns::resolve()` took `dlsym(RTLD_NEXT, "malloc")`.
+The lookup order behind a preloaded libsmash is the program's libraries and
+then libc, so that was the wrapper, and the wrapper's `__libc_malloc` is
+libsmash's own export (the version script lists it). Every block smash
+handed to the system allocator came back into `xxmalloc`. Large-only mode hands a small size over again, and so on.
+Full mode serves the block from the arena, because alloc8's `__libc_malloc`
+records its caller and that is now the wrapper, not glibc's stream code or
+ld.so; with a jump in the wrapper the return address is still glibc's, the
+block is routed to the system allocator again, and that does not end.
+
+**Fix.** `resolve()` still takes the next definitions of `malloc`, `free`,
+`calloc` and `realloc`, as long as one loaded object has all four (`dladdr`):
+that is an allocator, glibc's or one loaded behind smash. Where they come
+from different objects, a library defines some of them itself, and glibc's
+own names are taken instead: `__libc_malloc`, `__libc_free`,
+`__libc_calloc`, `__libc_realloc`, all four or none (a block goes back to
+the allocator it came from). `libOpenFOAM.so` defines `malloc` and none of
+the others. `SMASH_DEBUG_RESOLVE=1` names the library the system `malloc`
+came from.
+
+**The first fix was wrong.** It asked for glibc's names first and for the
+plain ones only where those do not exist, on the belief that jemalloc and
+tcmalloc export the `__libc_` names too. Ubuntu's `libjemalloc.so.2` exports
+`malloc`, `free`, `calloc`, `realloc`, `posix_memalign` and
+`malloc_usable_size` and no `__libc_` name: loaded behind smash it was
+passed over (`SMASH_DEBUG_RESOLVE`: libc, where the code before said
+libjemalloc), and `posix_memalign` and `malloc_usable_size`, which are
+still asked for by their plain names, were jemalloc's beside a `malloc` and
+`free` of glibc's. Caught before it was committed here, by loading jemalloc
+behind the library; `test_malloc_replacement*` holds it.
+
+**Test.** `test_malloc_wrapper`, `_large_only`, `_tail`, `_tail_large_only`;
+`test_malloc_replacement`, `_large_only` ([tests.md](tests.md)). On the
+x86-64 VM with OpenFOAM v2606 (glibc 2.43): `blockMesh -help` under
+`SMASH_LARGE_ONLY=1` exit 139 before and 0 with the fix; a damBreak
+`interFoam` run (501 steps) ends in both modes, the system `malloc` glibc's.
+
+**Not changed.** A library that wraps all four functions around the
+`__libc_` names is still taken for an allocator. `posix_memalign` and
+`malloc_usable_size` are asked for by their plain names, and so is
+everything in the compress-only library. The OpenFOAM cases of
+[benchmarks.md](benchmarks.md) were not measured again with the fix.
+
+**Why nothing caught it.** No test put a library that defines `malloc`
+between libsmash and libc, and the OpenFOAM runs of this branch were in full
+mode, where the programs finish.

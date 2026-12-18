@@ -546,6 +546,19 @@ struct SystemAllocFns {
     }
 #endif
 
+#if defined(__linux__)
+    // Whether the four functions are one loaded object's (dladdr takes the
+    // loader's lock, which the dlsym calls beside it take too, and does not
+    // allocate).
+    static bool sameObject(void* a, void* b, void* c, void* d) {
+        Dl_info ia{}, ib{}, ic{}, id{};
+        if (!a || !b || !c || !d) return false;
+        if (!dladdr(a, &ia) || !dladdr(b, &ib) || !dladdr(c, &ic) || !dladdr(d, &id)) return false;
+        return ia.dli_fbase && ia.dli_fbase == ib.dli_fbase && ia.dli_fbase == ic.dli_fbase &&
+               ia.dli_fbase == id.dli_fbase;
+    }
+#endif
+
     void resolve() {
         if (pinned) return;
         // dlsym may allocate (glibc < 2.34 callocs a dlerror record on a
@@ -596,10 +609,46 @@ struct SystemAllocFns {
         struct Clear {
             ~Clear() { in_resolve = false; resolving.store(false, std::memory_order_release); }
         } clear;
-        malloc = reinterpret_cast<MallocFn>(dlsym(RTLD_NEXT, "malloc"));
-        free = reinterpret_cast<FreeFn>(dlsym(RTLD_NEXT, "free"));
-        calloc = reinterpret_cast<CallocFn>(dlsym(RTLD_NEXT, "calloc"));
-        realloc = reinterpret_cast<ReallocFn>(dlsym(RTLD_NEXT, "realloc"));
+        // The next definitions of the plain names, as long as one object
+        // has all four: that is an allocator (glibc's, or jemalloc or
+        // tcmalloc loaded behind smash). Where they come from different
+        // objects, a library of the program's defines some of them itself:
+        // libOpenFOAM.so defines malloc, alone, as a wrapper around
+        // __libc_malloc (it can fill new memory with NaN). RTLD_NEXT "malloc"
+        // was that wrapper, and its __libc_malloc is libsmash's own export:
+        // every allocation handed to the "system allocator" came straight
+        // back. In large-only mode a small size is handed over again, without
+        // end: every OpenFOAM program died of SIGSEGV before main. In full
+        // mode the block came back with the wrapper as its call site and was
+        // served from the arena, so a stream's buffer and the loader's blocks
+        // were smash's after all; and a wrapper that ends in a jump leaves
+        // glibc's call site in place, which never ends either. Then glibc's
+        // own names are the allocator, all four or none: a block must go
+        // back to where it came from. Not glibc's names first: a jemalloc
+        // built as distributions build it exports none of them, and would be
+        // passed over for malloc while posix_memalign and malloc_usable_size
+        // below are still its own. tests/malloc_wrapper_test.cpp,
+        // tests/malloc_replacement_test.cpp.
+        void* lm = dlsym(RTLD_NEXT, "malloc");
+        void* lf = dlsym(RTLD_NEXT, "free");
+        void* lc = dlsym(RTLD_NEXT, "calloc");
+        void* lr = dlsym(RTLD_NEXT, "realloc");
+        if (!sameObject(lm, lf, lc, lr)) {
+            void* gm = dlsym(RTLD_NEXT, "__libc_malloc");
+            void* gf = dlsym(RTLD_NEXT, "__libc_free");
+            void* gc = dlsym(RTLD_NEXT, "__libc_calloc");
+            void* gr = dlsym(RTLD_NEXT, "__libc_realloc");
+            if (gm && gf && gc && gr) {
+                lm = gm;
+                lf = gf;
+                lc = gc;
+                lr = gr;
+            }
+        }
+        malloc = reinterpret_cast<MallocFn>(lm);
+        free = reinterpret_cast<FreeFn>(lf);
+        calloc = reinterpret_cast<CallocFn>(lc);
+        realloc = reinterpret_cast<ReallocFn>(lr);
         posix_memalign = reinterpret_cast<MemalignFn>(dlsym(RTLD_NEXT, "posix_memalign"));
         malloc_size = reinterpret_cast<MallocSizeFn>(dlsym(RTLD_NEXT, "malloc_usable_size"));
 
