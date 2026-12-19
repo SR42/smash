@@ -891,6 +891,77 @@ public:
         if (locks) locks->unlock(idx);
     }
 
+    // A raw mremap moved [from, from + len) to `to` (UFFD_EVENT_REMAP, read
+    // by the compressor's ext reader under its exclusive gate). Every tracked
+    // page of the old range keeps its index and moves to its new address.
+    // A page still tracked inside the destination belonged to a mapping the
+    // move replaced (MREMAP_FIXED over it, or one unmapped by a raw munmap):
+    // its index loses its address (pageAddress() null, as for an untracked
+    // page; the slot is not recycled) and is passed to `stale`. Returns the
+    // number of pages moved.
+    template <class Stale>
+    size_t rekeyExternalRange(uintptr_t from, uintptr_t to, size_t len, Stale&& stale) {
+        LockGuard g(track_lock_);
+        return rekeyExternalRangeLocked(from, to, len, stale);
+    }
+    // The same, with lockTracking() held.
+    template <class Stale>
+    size_t rekeyExternalRangeLocked(uintptr_t from, uintptr_t to, size_t len, Stale&& stale) SMASH_NO_TS_ANALYSIS {
+        if (tracking_mode_ || !trk_l1_ || from == to || len == 0) return 0;
+        auto b = reinterpret_cast<uintptr_t>(base_);
+        const uintptr_t arena_hi = b + contig_pages_ * kPageSize;
+        const size_t n = len / kPageSize;
+        // mremap's old and new ranges never overlap (MREMAP_FIXED requires
+        // it; a MAYMOVE target is a free area), so page order is irrelevant.
+        size_t moved = 0;
+        for (size_t k = 0; k < n; ++k) {
+            const uintptr_t src = from + k * kPageSize, dst = to + k * kPageSize;
+            size_t idx = 0;
+            if (!(src >= b && src < arena_hi))
+                if (TrkL2* e = trkSlot(src >> kPageShift, false))
+                    if ((idx = e->load(std::memory_order_relaxed)) != 0) e->store(0, std::memory_order_release);
+            if (dst >= b && dst < arena_hi) continue;
+            TrkL2* e = trkSlot(dst >> kPageShift, idx != 0);
+            if (!e) continue;
+            if (const size_t old = e->load(std::memory_order_relaxed)) {
+                e->store(0, std::memory_order_release);
+                if (old >= contig_pages_ && old - contig_pages_ < kTrackMaxPages)
+                    track_reverse_[old - contig_pages_] = 0;
+                external_live_.fetch_sub(1, std::memory_order_relaxed);
+                stale(old);
+            }
+            if (idx < contig_pages_ || idx - contig_pages_ >= kTrackMaxPages) continue;
+            track_reverse_[idx - contig_pages_] = dst;
+            e->store(static_cast<uint32_t>(idx), std::memory_order_release);
+            ++moved;
+        }
+        return moved;
+    }
+
+    // A raw munmap (or an mremap shrink) removed [lo, hi) (UFFD_EVENT_UNMAP,
+    // read by the ext reader with lockTracking() held): its tracked pages
+    // lose their address as above and are passed to `stale`.
+    template <class Stale>
+    size_t dropExternalRangeLocked(uintptr_t lo, uintptr_t hi, Stale&& stale) SMASH_NO_TS_ANALYSIS {
+        if (tracking_mode_ || !trk_l1_) return 0;
+        auto b = reinterpret_cast<uintptr_t>(base_);
+        const uintptr_t arena_hi = b + contig_pages_ * kPageSize;
+        size_t n = 0;
+        for (uintptr_t a = lo & ~(uintptr_t{kPageSize} - 1); a < hi; a += kPageSize) {
+            if (a >= b && a < arena_hi) continue;
+            TrkL2* e = trkSlot(a >> kPageShift, false);
+            if (!e) continue;
+            const size_t old = e->load(std::memory_order_relaxed);
+            if (!old) continue;
+            e->store(0, std::memory_order_release);
+            if (old >= contig_pages_ && old - contig_pages_ < kTrackMaxPages) track_reverse_[old - contig_pages_] = 0;
+            external_live_.fetch_sub(1, std::memory_order_relaxed);
+            stale(old);
+            ++n;
+        }
+        return n;
+    }
+
     // Return an untracked external slot to the free list. For callers that
     // untrack with recycle=false, finish their per-page bookkeeping, and only
     // then let the next registration reuse the index.

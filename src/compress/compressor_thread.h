@@ -623,8 +623,54 @@ class CompressorThread {
     //   removed_  cleared when custody ends: a settle (zero), a refused MOVE
     //             or a dropped shadow. A stale flag on an ACTIVE or SHADOW
     //             page is harmless: MOVE out refuses it (and clears it).
-    // SMASH_EXT_REMOVE=0 turns this off (external pages back on uffd_, no
-    // events): negative tests only.
+    //
+    // Remap note: moves smash does not see (UFFD_EVENT_REMAP). A raw mremap
+    // (an inline syscall; libc's syscall() is dispatched to the mremap
+    // interposer) of a registered range moved its MISSING PTEs to an address
+    // smash did not track: the kernel drops the uffd context of the moved
+    // VMA unless EVENT_REMAP is on, so every compressed page read zero there
+    // (256 of 256 pages measured). ext_uffd_ also has EVENT_REMAP: the moved
+    // VMA stays registered, and the kernel holds the mremap until the reader
+    // has read the event (model/SmashRawRemap.tla, SmashRawRemap.lean).
+    //   re-key    the reader, holding the gate exclusively and the tracking
+    //             lock from before its read() until the re-key is done, gives
+    //             every tracked page of the old range its new address (same
+    //             index: blob, state and flags stay). A page still tracked in
+    //             the destination belonged to a mapping the move replaced:
+    //             untracked, its blob freed.
+    //   effects   the kernel moves the pages without waiting for smash. So
+    //             every effect takes the page's address from its index inside
+    //             its shared section (uffdCopy / uffdMove / uffdResolve /
+    //             zeroFillObservedLocked / custodyAllowedLocked take the
+    //             index), never one computed before it. Every ioctl on
+    //             ext_uffd_ fails EAGAIN from the start of an mremap until
+    //             its event is read (ctx->mmap_changing, under
+    //             map_changing_lock), and the section is then excluded until
+    //             the re-key: an ioctl in a section either precedes the move
+    //             or sees the new address.
+    //   MOVE out  must be issued on ext_uffd_ for that EAGAIN, and MOVE needs
+    //             its destination on the issuing uffd: an ext page reclaims
+    //             into the twin scratch (ext_twin_, on ext_uffd_). Issued on
+    //             uffd_ into the scratch, a MOVE at a stale address took
+    //             whatever frame was mapped there next (a foreign mapping),
+    //             and a verify mismatch then put that frame into our page.
+    //   snapshot  the compressor reads an ext page under vm::SnapGuard
+    //             (snapRead): a SIGSEGV on a page moved meanwhile lands back
+    //             in the reader (skip the page) instead of killing the
+    //             process. A snapshot of whatever is at a stale address is
+    //             harmless: reclaim compares the moved-out frame with the blob
+    //             (reclaimVerify) and puts a mismatch back.
+    //   stray     a MISSING fault at an untracked address is zero-filled in a
+    //             shared section, after re-checking: a moved page is
+    //             untracked at its new address until the re-key.
+    // Not covered: classic reclaim (SMASH_UFFD=0, or no UFFDIO_MOVE), where
+    // an inline-syscall mremap of a PROT_NONE compressed page still faults
+    // at an unknown address (SIGSEGV).
+    //   unmap     EVENT_UNMAP too: a raw munmap (or the part of a range an
+    //             mremap shrinks away) untracks its pages the same way, so a
+    //             later mapping at that address is not taken for them.
+    // SMASH_EXT_REMOVE=0 turns all this off (external pages back on uffd_,
+    // no events), SMASH_EXT_REMAP=0 only the remap part: negative tests.
     int ext_uffd_ = -1;
     bool ext_remove_ = false;   // ext_uffd_ has EVENT_REMOVE and a reader runs
     std::atomic<uint8_t>* removed_ = nullptr;  // per page idx (external only)
@@ -633,7 +679,8 @@ class CompressorThread {
     std::atomic<uint32_t> rm_gate_{0};
     static inline thread_local int t_gate_depth_ = 0;
     std::atomic<uint64_t> rm_events_{0}, rm_pages_{0}, rm_zeroed_{0}, rm_deferred_{0},
-        rm_reclaim_drop_{0}, rm_cleared_{0}, rm_refused_{0};
+        rm_reclaim_drop_{0}, rm_cleared_{0}, rm_refused_{0}, rm_remaps_{0}, rm_remap_pages_{0},
+        rm_remap_stale_{0}, rm_unmaps_{0}, rm_stale_busy_{0}, snap_skips_{0};
     static inline thread_local bool t_rm_reader_ = false;
     pthread_t rm_thread_{};
     // The reader runs for the object's lifetime. The process's heap object is
@@ -664,6 +711,14 @@ class CompressorThread {
         return (i != 0 && extMiss(i)) ? i : 0;
     }
     int fdForAddr(const void* a) const { return extIdxForAddr(a) ? ext_uffd_ : uffd_; }
+    // The gated ext page an effect targets: the caller's index if it names
+    // one (the address it passed may be stale after a raw mremap; the gated
+    // section recomputes it), else the page at the address.
+    size_t extTarget(size_t idx, const void* a) const {
+        if (!ext_remove_) return 0;
+        if (idx) return extGated(idx) ? idx : 0;
+        return extIdxForAddr(a);
+    }
     bool removedFlag(size_t i) const {
         return removed_ && removed_[i].load(std::memory_order_seq_cst) != 0;
     }
@@ -758,6 +813,8 @@ class CompressorThread {
         for (unsigned spin = 0;; ++spin) {
             {
                 GateGuard g(this, true);
+                a = vm_->pageAddress(i);  // in the section: see the remap note
+                if (!a) return false;
                 struct uffdio_zeropage z{};
                 z.range.start = reinterpret_cast<uintptr_t>(a);
                 z.range.len = kPageSize;
@@ -801,6 +858,8 @@ class CompressorThread {
         if (!a) return false;
 #ifdef __linux__
         GateGuard g(this, true);
+        a = vm_->pageAddress(i);  // in the section: see the remap note
+        if (!a) return false;
         unsigned char v = 1;
         if (syscall(SYS_mincore, a, kPageSize, &v) == 0 && !(v & 1)) {
             zpend_[i].store(0, std::memory_order_seq_cst);
@@ -817,6 +876,29 @@ class CompressorThread {
     bool uffd_init_done_ = false;
     uint8_t* prot_none_ = nullptr;
     char* uffd_scratch_ = nullptr;  // one page per fault slot, uffd-registered
+    // The twin of the scratch area (same length), registered MISSING on
+    // ext_uffd_: an ext page's reclaim MOVEs its frame there instead of into
+    // the scratch, so the MOVE is issued on ext_uffd_ (MOVE needs its
+    // destination on the issuing uffd) and fails EAGAIN while a raw mremap /
+    // munmap is in flight (see the remap note at ext_uffd_). Dropped (madvise)
+    // like the scratch, outside any gated section: the REMOVE event that
+    // generates names no tracked page.
+    char* ext_twin_ = nullptr;
+    bool isTwin(const void* p) const {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p), b = reinterpret_cast<uintptr_t>(ext_twin_);
+        return ext_twin_ && a >= b && a < b + scratchPages() * kPageSize;
+    }
+    // The scratch page an ext page i reclaims into: its twin.
+    void* reclaimScratch(void* scratch, size_t i) const {
+        return (ext_twin_ && extGated(i)) ? static_cast<void*>(extTwin(scratch)) : scratch;
+    }
+    static constexpr size_t scratchPages() { return static_cast<size_t>(kFaultSlotCount + 1 + kReclaimBatch); }
+    char* extTwin(void* scratch) const {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(scratch);
+        const uintptr_t b = reinterpret_cast<uintptr_t>(uffd_scratch_);
+        if (!ext_twin_ || !uffd_scratch_ || p < b || p >= b + scratchPages() * kPageSize) return nullptr;
+        return ext_twin_ + (p - b);
+    }
     // Batched shadow reclaim: each uffd reclaim used to cost three TLB
     // flushes (WP clear, MOVE, scratch madvise), each an IPI to every CPU
     // running the app. After an idle period Phase B reclaims a whole-heap
@@ -906,20 +988,25 @@ class CompressorThread {
     // Set by uffdCopy when it refused to restore a discarded page (left it
     // MISSING, i.e. zero); read by restoreScratchLocked.
     static inline thread_local bool t_copy_dropped_ = false;
-    bool uffdCopy(void* dst, const void* src, bool exist_ok = false) {
+    bool uffdCopy(void* dst, const void* src, bool exist_ok = false, size_t dst_idx = 0) {
         struct uffdio_copy c{};
         c.dst = reinterpret_cast<uintptr_t>(dst);
         c.src = reinterpret_cast<uintptr_t>(src);
         c.len = kPageSize;
         c.mode = 0;
         t_copy_dropped_ = false;
-        if (const size_t ei = ext_remove_ ? extIdxForAddr(dst) : 0) {
+        if (const size_t ei = extTarget(dst_idx, dst)) {
             // ext page: the check and the COPY in one shared section (see
             // ext_uffd_). Discarded: copy nothing; the page stays MISSING and
             // reads zero (ACTIVE: zero-filled on its next fault).
             for (unsigned spin = 0;; ++spin) {
                 {
                     GateGuard g(this, true);
+                    // The address in the section: a raw mremap may have moved
+                    // the page (see the remap note at ext_uffd_).
+                    void* cur = vm_->pageAddress(ei);
+                    if (!cur) { errno = ENOENT; break; }
+                    c.dst = reinterpret_cast<uintptr_t>(cur);
                     if (removedFlag(ei)) {
                         removed_[ei].store(0, std::memory_order_seq_cst);
                         rm_zeroed_.fetch_add(1, std::memory_order_relaxed);
@@ -967,6 +1054,17 @@ class CompressorThread {
     }
     // Missing page → zero page. Already present (a racing fault resolved
     // it, or a reclaim moved the frame back) → nothing to do.
+    // With the page's index (`idx`, an ext page): the address is taken in a
+    // shared section (see the remap note at ext_uffd_); untracked meanwhile:
+    // nothing to do.
+    bool uffdResolve(void* page, size_t idx) {
+        if (const size_t ei = extTarget(idx, page)) {
+            GateGuard g(this, true);
+            void* cur = vm_->pageAddress(ei);
+            return cur ? uffdResolve(cur) : true;
+        }
+        return uffdResolve(page);
+    }
     bool uffdResolve(void* page) {
         struct uffdio_zeropage z{};
         z.range.start = reinterpret_cast<uintptr_t>(page);
@@ -990,15 +1088,17 @@ class CompressorThread {
         return syscall(SYS_ioctl, fdForAddr(page), UFFDIO_WRITEPROTECT, &w) == 0;
     }
     // Atomically move one frame src → dst (dst must be MISSING).
-    bool uffdMove(void* dst, void* src) {
+    bool uffdMove(void* dst, void* src, size_t dst_idx = 0, size_t src_idx = 0) {
         struct uffdio_move m{};
         m.dst = reinterpret_cast<uintptr_t>(dst);
         m.src = reinterpret_cast<uintptr_t>(src);
         m.len = kPageSize;
         m.mode = 0;
-        const int fd = fdForAddr(dst);  // the destination's uffd
-        const size_t src_ext = ext_remove_ ? extIdxForAddr(src) : 0;
-        const size_t dst_ext = ext_remove_ ? extIdxForAddr(dst) : 0;
+        const size_t src_ext = extTarget(src_idx, src);
+        const size_t dst_ext = extTarget(dst_idx, dst);
+        // The destination's uffd. An ext page's MOVE out goes into its twin
+        // scratch, on ext_uffd_ (see ext_twin_).
+        const int fd = (dst_ext || isTwin(dst)) ? ext_uffd_ : fdForAddr(dst);
         if (src_ext || dst_ext) {
             // See ext_uffd_: the flag check and the MOVE in one shared
             // section. Out of an ext page (custody begins): refused while a
@@ -1009,6 +1109,12 @@ class CompressorThread {
             for (unsigned spin = 0;; ++spin) {
                 {
                     GateGuard g(this, true);
+                    // Addresses in the section (see the remap note at ext_uffd_).
+                    void* cs = src_ext ? vm_->pageAddress(src_ext) : src;
+                    void* cd = dst_ext ? vm_->pageAddress(dst_ext) : dst;
+                    if (!cs || !cd) { errno = ENOENT; return false; }
+                    m.src = reinterpret_cast<uintptr_t>(cs);
+                    m.dst = reinterpret_cast<uintptr_t>(cd);
                     if (src_ext && (removedFlag(src_ext) || zpendFlag(src_ext))) {
                         removed_[src_ext].store(0, std::memory_order_seq_cst);
                         rm_refused_.fetch_add(1, std::memory_order_relaxed);
@@ -1020,6 +1126,7 @@ class CompressorThread {
                         errno = ECANCELED;
                         return false;
                     }
+                    if (src_ext && ext_twin_ && !isTwin(dst)) { errno = EINVAL; return false; }
                     m.move = 0;
                     if (syscall(SYS_ioctl, fd, UFFDIO_MOVE, &m) == 0) return true;
                     if (errno != EAGAIN || gateNested()) return false;
@@ -1207,11 +1314,41 @@ private:
         int fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
         if (fd < 0) fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK));
         if (fd < 0) { ext_uffd_fallback(); return; }
+#ifdef SMASH_TEST_HOOKS
+        if (const char* sd = std::getenv("SMASH_TEST_SNAP_DELAY_US")) s_test_snap_delay_us_ = std::atol(sd) % 1000000;
+#endif
+        // SMASH_EXT_REMAP=0: no UFFD_EVENT_REMAP (negative tests only).
+        const char* er = std::getenv("SMASH_EXT_REMAP");
+        const bool want_remap = !(er && er[0] == '0');
         struct uffdio_api api{};
         api.api = UFFD_API;
         api.features = UFFD_FEATURE_SIGBUS | UFFD_FEATURE_MOVE | UFFD_FEATURE_EVENT_REMOVE |
+                       (want_remap ? UFFD_FEATURE_EVENT_REMAP | UFFD_FEATURE_EVENT_UNMAP : 0) |
                        (wp ? UFFD_FEATURE_WP_ASYNC : 0);
         if (ioctlRaw(fd, UFFDIO_API, &api) != 0) { close(fd); ext_uffd_fallback(); return; }
+        if (want_remap) {
+            // The twin scratch (see ext_twin_), the same flags as the scratch.
+            // One more page: the probe of vm::extChangeWait(), kept present.
+            const size_t tl = (scratchPages() + 1) * kPageSize;
+            void* tw = vm::rawMmap(nullptr, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+            struct uffdio_register treg{};
+            treg.range.start = reinterpret_cast<uintptr_t>(tw);
+            treg.range.len = tl;
+            treg.mode = UFFDIO_REGISTER_MODE_MISSING;
+            if (tw == MAP_FAILED || !tw || ioctlRaw(fd, UFFDIO_REGISTER, &treg) != 0) {
+                if (tw && tw != MAP_FAILED) vm::rawMunmap(tw, tl);
+                close(fd);
+                ext_uffd_fallback();
+                return;
+            }
+            BootstrapAlloc::instance().noteForeign(tw, tl, "uffd_ext_twin");
+            ext_twin_ = static_cast<char*>(tw);
+            struct uffdio_zeropage pz{};
+            pz.range.start = reinterpret_cast<uintptr_t>(ext_twin_) + scratchPages() * kPageSize;
+            pz.range.len = kPageSize;
+            if (ioctlRaw(fd, UFFDIO_ZEROPAGE, &pz) == 0)
+                vm::g_uffd_ext_probe.store(pz.range.start, std::memory_order_release);
+        }
         removed_ = bootstrapArray<std::atomic<uint8_t>>(vm_->totalPages(), "pp_removed");
         zpend_ = bootstrapArray<std::atomic<uint8_t>>(vm_->totalPages(), "pp_zpend");
         if (!removed_ || !zpend_) { close(fd); ext_uffd_fallback(); return; }
@@ -1278,6 +1415,7 @@ private:
         constexpr int kDefer = 512;
         struct uffd_msg msgs[kMsgs];
         size_t defer[kDefer];
+        size_t stale[kDefer];
         for (;;) {
             struct pollfd pfd[2] = {{ext_uffd_, POLLIN, 0}, {rm_wake_fd_, POLLIN, 0}};
             const int pr = static_cast<int>(syscall(SYS_ppoll, pfd, 2, nullptr, nullptr, 0));
@@ -1288,12 +1426,44 @@ private:
             // thread until every page of the event is flagged: no effect on
             // an ext page falls between the two (see ext_uffd_). No page lock
             // is taken in here.
-            int nd = 0;
+            int nd = 0, ns = 0;
             gateExclusive();
+            // The tracking lock too, from before the read until the re-key
+            // (UFFD_EVENT_REMAP): the read lets the mremap return, and an
+            // mmap at the old address must not find the moved pages there.
+            // (No holder of the tracking lock waits for the gate or makes a
+            // syscall that waits for this reader.)
+            if (ext_twin_) vm_->lockTracking();
             const ssize_t n = read(ext_uffd_, msgs, sizeof(msgs));
             if (n > 0) {
                 const int cnt = static_cast<int>(static_cast<size_t>(n) / sizeof(struct uffd_msg));
                 for (int m = 0; m < cnt; ++m) {
+                    if (msgs[m].event == UFFD_EVENT_REMAP && ext_twin_) {
+                        // A raw mremap moved a registered range (see the remap
+                        // note at ext_uffd_): its pages keep their indices at
+                        // the new address. A page still tracked inside the
+                        // destination belonged to a mapping it replaced.
+                        rm_remaps_.fetch_add(1, std::memory_order_relaxed);
+                        const uintptr_t from = msgs[m].arg.remap.from, to = msgs[m].arg.remap.to;
+                        const size_t len = static_cast<size_t>(msgs[m].arg.remap.len);
+                        rm_remap_pages_.fetch_add(
+                            vm_->rekeyExternalRangeLocked(from, to, len, [&](size_t d) {
+                                rm_remap_stale_.fetch_add(1, std::memory_order_relaxed);
+                                if (ns < kDefer) stale[ns++] = d;
+                            }),
+                            std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (msgs[m].event == UFFD_EVENT_UNMAP && ext_twin_) {
+                        // A raw munmap / mremap shrink: the pages are gone.
+                        rm_unmaps_.fetch_add(1, std::memory_order_relaxed);
+                        (void)vm_->dropExternalRangeLocked(msgs[m].arg.remove.start, msgs[m].arg.remove.end,
+                                                           [&](size_t d) {
+                            rm_remap_stale_.fetch_add(1, std::memory_order_relaxed);
+                            if (ns < kDefer) stale[ns++] = d;
+                        });
+                        continue;
+                    }
                     if (msgs[m].event != UFFD_EVENT_REMOVE) continue;
                     rm_events_.fetch_add(1, std::memory_order_relaxed);
                     const uintptr_t lo = msgs[m].arg.remove.start & ~(uintptr_t{kPageSize} - 1);
@@ -1310,7 +1480,35 @@ private:
                     }
                 }
             }
+            if (ext_twin_) vm_->unlockTracking();
             gateRelease();
+            // Pages of a replaced mapping: free what smash held for them.
+            // As detachExternalPage, the slot recycled. A busy page is left
+            // as it is (untracked, never restored; its slot is not reused).
+            for (int k = 0; k < ns; ++k) {
+                const size_t i = stale[k];
+                if (!locks_->tryLock(i)) {
+                    rm_stale_busy_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (!vm_->pageAddress(i)) {
+                    const PageState st = states_->get(i);
+                    if (deferred_pending_) deferred_pending_[i].store(false, std::memory_order_release);
+                    if ((st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW) && compressed_[i].data)
+                        releaseBlob(i);
+                    compressed_[i] = {};
+                    resetExternalPageMeta(i);
+                    states_->set(i, PageState::EMPTY);
+                    if (ext_wp_) {
+                        if (ext_wp_[i] & kExtMiss) ext_uffd_pages_.fetch_sub(1, std::memory_order_relaxed);
+                        ext_wp_[i] = 0;
+                    }
+                    if (prot_none_) prot_none_[i] = 0;
+                    zpend_[i].store(0, std::memory_order_seq_cst);
+                    vm_->recycleExternalSlot(i);
+                }
+                locks_->unlock(i);
+            }
             // Free the blobs early. A busy page is skipped: whoever holds its
             // lock checks removed_ in the gate (and may be waiting on an
             // EAGAIN only a later read() can end: never block here).
@@ -1434,9 +1632,10 @@ private:
         }
     }
 #else
-    bool uffdCopy(void*, const void*, bool = false) { return false; }
+    bool uffdCopy(void*, const void*, bool = false, size_t = 0) { return false; }
     bool uffdResolve(void*) { return false; }
-    bool uffdMove(void*, void*) { return false; }
+    bool uffdResolve(void*, size_t) { return false; }
+    bool uffdMove(void*, void*, size_t = 0, size_t = 0) { return false; }
     bool uffdWp(void*, bool) { return false; }
     static void uffdDrop(void*) {}
 public:
@@ -1458,18 +1657,18 @@ private:
 #endif
         return m;
     }
-    bool moveBack(void* dst, void* src) {
+    bool moveBack(void* dst, void* src, size_t i) {
 #ifdef SMASH_TEST_HOOKS
         s_test_mismatch_restores_.fetch_add(1, std::memory_order_relaxed);
         if (s_test_restore_fail_.load(std::memory_order_relaxed) & 1) { errno = ENOMEM; return false; }
 #endif
-        return uffdMove(dst, src);
+        return uffdMove(dst, src, i, 0);
     }
-    bool copyBack(void* dst, const void* src) {
+    bool copyBack(void* dst, const void* src, size_t i) {
 #ifdef SMASH_TEST_HOOKS
         if (s_test_restore_fail_.load(std::memory_order_relaxed) & 2) { errno = ENOMEM; return false; }
 #endif
-        return uffdCopy(dst, src);
+        return uffdCopy(dst, src, false, i);
     }
     // /proc/self/mem writes use lseek + write, never pwrite64: sandboxes
     // (Firefox's seccomp policies) allow different syscalls per process type
@@ -1581,8 +1780,11 @@ private:
     // the scratch: on a double failure the page stayed MISSING and ACTIVE and
     // the next access zero-filled it (formal audit, #157).
     bool restoreScratchLocked(size_t i, void* page_addr, void* scratch) {
-        if (moveBack(page_addr, scratch)) return true;
+        if (moveBack(page_addr, scratch, i)) return true;
         const int move_err = errno;
+        // A raw mremap replaced the mapping this page was in (see the remap
+        // note at ext_uffd_): the page no longer exists; drop the frame.
+        if (extGated(i) && !vm_->pageAddress(i)) return false;
         if (move_err == ECANCELED) {
             // A discard covered the page (uffdMove): its pre-discard frame is
             // not put back; the caller drops it, the page stays MISSING (zero).
@@ -1610,8 +1812,14 @@ private:
                 nanosleep(&ts, nullptr);
 #endif
             }
+            // An ext page's address in each round (a raw mremap may move it).
+            if (extGated(i)) {
+                void* cur = vm_->pageAddress(i);
+                if (!cur) return false;  // its mapping is gone: drop the frame
+                page_addr = cur;
+            }
             // 1. UFFDIO_COPY: the normal way to fill a MISSING page.
-            if (copyBack(page_addr, scratch)) break;
+            if (copyBack(page_addr, scratch, i)) break;
             copy_err = errno;
             // 2. The page is present after all (EEXIST: something mapped
             //    it): overwrite it in place.
@@ -1625,7 +1833,7 @@ private:
                 none = true;
                 prot_none_[i] = 1;
             }
-            if (none && uffdResolve(page_addr) && selfMemRestore(page_addr, scratch)) break;
+            if (none && uffdResolve(page_addr, i) && selfMemRestore(page_addr, scratch)) break;
 #ifdef SMASH_TEST_HOOKS
             if (auto cb = s_test_round_cb_.load(std::memory_order_relaxed)) cb(page_addr);
 #endif
@@ -2747,6 +2955,8 @@ public:
     static inline std::atomic<bool> s_test_shadow_mismatch_{false};
     static inline std::atomic<int> s_test_restore_fail_{0};
     static inline std::atomic<bool> s_test_no_rbatch_{false};
+    // SMASH_TEST_SNAP_DELAY_US: a sleep inside snapRead's guarded window.
+    static inline long s_test_snap_delay_us_ = 0;
     static inline std::atomic<uint64_t> s_test_mismatch_restores_{0};
     //   selfmem_fail_n:    the next N /proc/self/mem restore writes "fail"
     //   round_cb:          called (page lock held) after every restore round
@@ -2935,9 +3145,11 @@ public:
         vm::g_uffd_fd.store(-1, std::memory_order_seq_cst);
         if (ext_uffd_ >= 0) { close(ext_uffd_); ext_uffd_ = -1; }
         vm::g_uffd_ext_fd.store(-1, std::memory_order_seq_cst);
+        vm::g_uffd_ext_probe.store(0, std::memory_order_seq_cst);
         ext_remove_ = false;  // no reader here, and no registration (no EVENT_FORK)
         rm_joinable_ = false;  // the parent's reader thread does not exist here
         if (rm_wake_fd_ >= 0) { close(rm_wake_fd_); rm_wake_fd_ = -1; }
+        ext_twin_ = nullptr;
         vm::g_uffd_off.store(true, std::memory_order_release);  // uffdInit never runs again here
         uffd_mode_ = false;
         wp_scan_ = false;  // child: no uffd-wp registration (soft-dirty again)
@@ -3254,6 +3466,52 @@ private:
     // fully resident; SMASH_AGE_ORDER made it the common case). Compare with
     // the free slots zeroed the same way. A slot allocated or freed since
     // compression still shows up as a mismatch (conservative discard).
+    // The compressor's read of a page through its address. An ext page a
+    // raw mremap may move at any time (the kernel does not wait for smash;
+    // see the remap note at ext_uffd_): a SIGSEGV on it lands back here
+    // (vm::SnapGuard) and the page is skipped, instead of killing the
+    // process from the compressor thread. (process_vm_readv does the same
+    // at ~2.8 us per 4 KiB read on the x86-64 test host, vs 76 ns for the
+    // memcpy: it doubled the compressor's CPU time on external pages.)
+    bool snapRead(void* dst, const void* src, size_t i) {
+#ifdef __linux__
+        if (ext_twin_ && extGated(i)) {
+            vm::SnapGuard& g = vm::snapGuard();
+            // The thread's signal mask, read once per thread (smash's own
+            // threads never change it): restored after a landing, instead of
+            // sigsetjmp saving it with a syscall on every read.
+            static thread_local sigset_t t_mask;
+            static thread_local bool t_mask_ok = false;
+            if (!t_mask_ok) t_mask_ok = pthread_sigmask(SIG_SETMASK, nullptr, &t_mask) == 0;
+            sigjmp_buf jb;
+            if (sigsetjmp(jb, t_mask_ok ? 0 : 1)) {  // a SIGSEGV in the copy: the page is gone
+                if (t_mask_ok) pthread_sigmask(SIG_SETMASK, &t_mask, nullptr);
+                snap_skips_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            g.lo = reinterpret_cast<uintptr_t>(src);
+            g.hi = g.lo + kPageSize;
+            g.jb = &jb;
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            g.active = 1;
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+#ifdef SMASH_TEST_HOOKS
+            if (const long us = s_test_snap_delay_us_) {  // widen the window (raw_mremap_test)
+                struct timespec ts{0, us * 1000};
+                syscall(SYS_nanosleep, &ts, nullptr);
+            }
+#endif
+            std::memcpy(dst, src, kPageSize);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            g.active = 0;
+            return true;
+        }
+#else
+        (void)i;
+#endif
+        __builtin_memcpy(dst, src, kPageSize);
+        return true;
+    }
     bool shadowMatches(const void* page_addr, const void* decompressed, size_t page_idx) {
         alignas(64) unsigned char live[kPageSize];
         __builtin_memcpy(live, page_addr, kPageSize);
@@ -4492,7 +4750,11 @@ private:
                 vm::protectPages(page_addr, kPageSize, true, true);  // PROT_RW
                 if (uffdPage(page_idx)) prot_none_[page_idx] = 0;
             }
-            __builtin_memcpy(worker.page_buf, page_addr, kPageSize);
+            if (!snapRead(worker.page_buf, page_addr, page_idx)) {
+                states_->set(page_idx, restore_st);
+                locks_->unlock(page_idx);
+                return false;
+            }
             // Snapshot verification for deferred mode. Without PROT_READ
             // protection during the snapshot, a concurrent write can land
             // between our memcpy and the eventual PROT_NONE — the blob
@@ -4500,8 +4762,8 @@ private:
             // the writer's update. Re-read and compare; abort on mismatch.
             if (fixavEnabled()) {
                 alignas(64) uint8_t verify_buf[kPageSize];
-                __builtin_memcpy(verify_buf, page_addr, kPageSize);
-                if (__builtin_memcmp(verify_buf, worker.page_buf, kPageSize) != 0) {
+                if (!snapRead(verify_buf, page_addr, page_idx) ||
+                    __builtin_memcmp(verify_buf, worker.page_buf, kPageSize) != 0) {
                     snapshot_verify_fails_.fetch_add(1, std::memory_order_relaxed);
                     states_->set(page_idx, restore_st);
                     locks_->unlock(page_idx);
@@ -5493,7 +5755,7 @@ private:
                 h_decomp_fail_.fetch_add(1, std::memory_order_relaxed);
             // Populate backing before the page becomes readable so a
             // concurrent app load never sees a readable-but-empty page.
-            const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf);
+            const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf, adj);
             releaseFaultSlot(slot);
             if (!restored) {  // VMA cap: prefetch is optional, keep it compressed
                 locks_->unlock(adj);
@@ -5670,11 +5932,11 @@ private:
         if (forkPending()) { locks_->unlock(i); return true; }
         int slot = acquireFaultSlot();
         if (slot < 0) { locks_->unlock(i); return true; }  // busy: retry next tick
-        void* scratch = scratchPage(slot);
+        void* scratch = reclaimScratch(scratchPage(slot), i);
         // MOVE refuses a uffd-wp'd PTE (EBUSY); the page is cold, clear it.
         if (wp_scan_) uffdWp(page_addr, false);
-        bool moved = uffdMove(scratch, page_addr);
-        if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr);
+        bool moved = uffdMove(scratch, page_addr, 0, i);
+        if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr, 0, i);
         if (!moved && errno == ECANCELED) {  // a discard may zap it: drop the shadow
             noteMoveRefused(i);
             releaseFaultSlot(slot);
@@ -5779,18 +6041,19 @@ private:
                 k = e;
             }
         }
-        int used = 0;
+        int used = 0, used_twin = 0;
         for (int k = 0; k < n; ++k) {
             const size_t i = rb[k];
             void* page_addr = vm_->pageAddress(i);
-            void* scratch = uffd_rbatch_ + static_cast<size_t>(k) * kPageSize;
+            void* scratch = reclaimScratch(uffd_rbatch_ + static_cast<size_t>(k) * kPageSize, i);
+            if (scratch != uffd_rbatch_ + static_cast<size_t>(k) * kPageSize) used_twin = k + 1;
             if (forkPending()) {  // see forkPending(): stays SHADOW for now
                 if (wp_scan_) uffdWp(page_addr, true);
                 locks_->unlock(i);
                 continue;
             }
-            bool moved = uffdMove(scratch, page_addr);
-            if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr);
+            bool moved = uffdMove(scratch, page_addr, 0, i);
+            if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr, 0, i);
             if (!moved && errno == ECANCELED) {  // a discard may zap it: drop the shadow
                 noteMoveRefused(i);
                 if (wp_scan_) uffdWp(page_addr, true);
@@ -5838,6 +6101,8 @@ private:
         }
         releaseFaultSlot(slot);
         if (used) syscall(SYS_madvise, uffd_rbatch_, static_cast<size_t>(used) * kPageSize, MADV_DONTNEED);
+        if (used_twin)  // the ext pages' frames (see ext_twin_)
+            syscall(SYS_madvise, extTwin(uffd_rbatch_), static_cast<size_t>(used_twin) * kPageSize, MADV_DONTNEED);
         rbatch_busy_.store(false, std::memory_order_release);
 #else
         for (int k = 0; k < n; ++k) locks_->unlock(rb[k]);
@@ -6569,12 +6834,14 @@ private:
     // expected to succeed there.
     // Returns false if the page could not be made accessible (VMA cap): the
     // caller must then leave the page COMPRESSED with its blob intact.
-    bool restorePageContents(void* page_addr, const void* src) {
+    // `idx`: the page's index when the caller has it (an ext page's address
+    // may change under a raw mremap; the uffd copy then targets the index).
+    bool restorePageContents(void* page_addr, const void* src, size_t idx = 0) {
         if (!page_addr || !vm_->contains(reinterpret_cast<uintptr_t>(page_addr))) {
             return true;  // not ours: nothing to restore
         }
         if (uffd_mode_) {
-            const size_t pi = vm_->pageIndex(reinterpret_cast<uintptr_t>(page_addr));
+            const size_t pi = idx ? idx : vm_->pageIndex(reinterpret_cast<uintptr_t>(page_addr));
             if (uffdPage(pi)) {
                 // Dropped page (MISSING): install the bytes atomically.
                 // A page protected PROT_NONE for an earlier fork: copy first,
@@ -6588,13 +6855,14 @@ private:
                 // a classic drop's decommit is still deferred): the bytes in
                 // place are the blob's.
                 if (prot_none_[pi]) {
-                    if (!uffdCopy(page_addr, src, /*exist_ok=*/true)) return false;
-                    if (!vm::protectPages(page_addr, kPageSize, true, true)) return false;
+                    if (!uffdCopy(page_addr, src, /*exist_ok=*/true, pi)) return false;
+                    if (extGated(pi)) page_addr = vm_->pageAddress(pi);
+                    if (!page_addr || !vm::protectPages(page_addr, kPageSize, true, true)) return false;
                     prot_none_[pi] = 0;
                     testRestoreGap(page_addr);
                     return true;
                 }
-                if (!uffdCopy(page_addr, src)) return false;
+                if (!uffdCopy(page_addr, src, false, pi)) return false;
                 testRestoreGap(page_addr);
                 return true;
             }
@@ -7232,7 +7500,8 @@ private:
     // failure keeps the classic path (uffd-wp only where available, as
     // before). Registration does not survive fork (no EVENT_FORK: the child
     // runs classic, and uffdPrepareFork protects every MISSING page first) or
-    // mremap (the wrapper restores, unregisters and re-tracks).
+    // mremap (the wrapper restores, unregisters and re-tracks; a raw mremap:
+    // the remap note at ext_uffd_).
     //
     // Write tracking (wp mode, x86-64 6.7+): PAGEMAP_SCAN each tick like the
     // arena. Never-touched pages (not present, or the zero page) count as
@@ -8396,7 +8665,7 @@ private:
             slotDCtx(slot), compressed_[i].data, fault_slots_[slot].buf,
             compressed_[i].compressedSize(), kPageSize, algo, sc);
         if (got != kPageSize) h_decomp_fail_.fetch_add(1, std::memory_order_relaxed);
-        bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
+        bool restored = restorePageContents(page_addr, fault_slots_[slot].buf, i) ||
                         restoreWholeVma(i, fault_slots_[slot].buf);
         releaseFaultSlot(slot);
         if (!restored) return false;
@@ -10250,6 +10519,18 @@ public:
                                      (unsigned long long)self->rm_cleared_.load(std::memory_order_relaxed),
                                      (unsigned long long)self->rm_refused_.load(std::memory_order_relaxed));
             if (n > 0) (void)!write(2, buf, (size_t)n);
+            // Raw mremaps of registered ranges (UFFD_EVENT_REMAP): events,
+            // pages re-keyed, pages of a replaced mapping dropped.
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                                     "[smash stats] remap_events %s events=%llu pages=%llu unmaps=%llu stale=%llu stale_busy=%llu snap_skips=%llu\n",
+                                     self->ext_twin_ ? "on" : "off",
+                                     (unsigned long long)self->rm_remaps_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_remap_pages_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_unmaps_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_remap_stale_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_stale_busy_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->snap_skips_.load(std::memory_order_relaxed));
+            if (n > 0) (void)!write(2, buf, (size_t)n);
         }
 #endif
         {
@@ -10442,7 +10723,7 @@ public:
                     slotDCtx(slot),
                     compressed_[i].data, fault_slots_[slot].buf,
                     compressed_[i].compressedSize(), kPageSize, algo, sc);
-                bool restored = restorePageContents(page_addr, fault_slots_[slot].buf) ||
+                bool restored = restorePageContents(page_addr, fault_slots_[slot].buf, i) ||
                                 restoreWholeVma(i, fault_slots_[slot].buf);
                 releaseFaultSlot(slot);
                 // On failure (VMA cap) the page stays COMPRESSED with its
@@ -12075,6 +12356,11 @@ public:
     bool strayExternalMissing(uintptr_t addr) {
 #ifdef __linux__
         if (!uffd_mode_ || vm::faultSignal() != SIGBUS || ext_uffd_ever_ == 0) return false;
+        // In a shared section, re-checked: a raw mremap's pages are untracked
+        // at their new address until the reader re-keys them (see the remap
+        // note at ext_uffd_); zero-filling one of them would lose it.
+        GateGuard g(this, ext_twin_ != nullptr);
+        if (g.on && vm_->contains(addr)) return true;  // re-keyed: retry the access
         void* page = reinterpret_cast<void*>(addr & ~(uintptr_t{kPageSize} - 1));
         struct uffdio_zeropage z{};
         z.range.start = reinterpret_cast<uintptr_t>(page);
@@ -12448,7 +12734,7 @@ public:
             // uffd: smash itself touched a MISSING page it holds locked (not
             // a dropped one: those are COMPRESSED). Zero-fill and go on.
             if (uffdFault(page_idx) && states_->get(page_idx) != PageState::COMPRESSED) {
-                uffdResolve(vm_->pageAddress(page_idx));
+                uffdResolve(vm_->pageAddress(page_idx), page_idx);
                 return true;
             }
             return false;
@@ -12537,13 +12823,13 @@ public:
             // the single-page restore merges, so skip the /proc/self/maps scan.
             bool restored;
             if (uffdPage(page_idx)) {
-                restored = restorePageContents(page_addr, buf);
+                restored = restorePageContents(page_addr, buf, page_idx);
             } else {
                 const int split = inaccessibleNeighbors(page_idx);
                 const bool near_cap = split > 0 && vma_near_cap_.load(std::memory_order_relaxed);
                 restored = near_cap && restoreNearCap(page_idx, buf);
                 if (!restored) {
-                    restored = restorePageContents(page_addr, buf);
+                    restored = restorePageContents(page_addr, buf, page_idx);
                     if (restored) noteFaultSplits(split);
                 }
                 if (!restored) restored = restoreWholeVma(page_idx, buf);
@@ -12734,7 +13020,7 @@ public:
             // Retained as defensive fallback.
             void* page_addr = vm_->pageAddress(page_idx);
             if (uffdFault(page_idx)) {
-                uffdResolve(page_addr);
+                uffdResolve(page_addr, page_idx);
             } else if (!vm::commitPages(page_addr, kPageSize)) {
                 vm::remapPages(page_addr, kPageSize, true, true);
             }
@@ -12748,7 +13034,7 @@ public:
         case PageState::ACTIVE_MONITORING: {
             void* page_addr = vm_->pageAddress(page_idx);
             if (uffdFault(page_idx)) {
-                uffdResolve(page_addr);
+                uffdResolve(page_addr, page_idx);
             } else if (!makeResidentPageWritable(page_idx, page_addr)) {
                 // VMA cap, neighbor busy: stay monitored, re-fault, retry.
                 locks_->unlock(page_idx);
@@ -12771,7 +13057,7 @@ public:
             rstats::noteTrackingFault();
             if (uffdFault(page_idx)) {
                 // MISSING page (first touch / decommitted).
-                uffdResolve(page_addr);
+                uffdResolve(page_addr, page_idx);
                 locks_->unlock(page_idx);
                 return true;
             }
@@ -12790,7 +13076,7 @@ public:
             // Fault means Phase 3 set PROT_READ and a write occurred.
             // Discard the shadow blob, restore to ACTIVE.
             void* page_addr = vm_->pageAddress(page_idx);
-            if (uffdFault(page_idx)) uffdResolve(page_addr);  // racing MISSING
+            if (uffdFault(page_idx)) uffdResolve(page_addr, page_idx);  // racing MISSING
             else vm::protectPages(page_addr, kPageSize, true, true);
             releaseBlob(page_idx);
             compressed_[page_idx] = {};
@@ -12811,7 +13097,7 @@ public:
             if (uffdFault(page_idx) && page_idx < vm_->committedPages()) {
                 // EMPTY / never-tracked page in the registered arena: a
                 // first touch arrives as a MISSING fault.
-                uffdResolve(vm_->pageAddress(page_idx));
+                uffdResolve(vm_->pageAddress(page_idx), page_idx);
                 locks_->unlock(page_idx);
                 rstats::noteTrackingFault();
                 return true;

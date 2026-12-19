@@ -122,6 +122,9 @@ inline std::atomic<int> g_uffd_fd{-1};
 // The second userfaultfd, for external pages reclaimed through uffd (opened
 // with UFFD_FEATURE_EVENT_REMOVE; CompressorThread::ext_uffd_). -1 if none.
 inline std::atomic<int> g_uffd_ext_fd{-1};
+// A page registered on it and always present (the zero page): the probe of
+// extChangeWait(). 0 if none.
+inline std::atomic<uintptr_t> g_uffd_ext_probe{0};
 // Go runtime mappings (external_track.h trackCaller): one was tracked; and
 // raw discards turned out not to be seen (no REMOVE events), so none may be.
 inline std::atomic<bool> g_go_tracked{false};
@@ -253,6 +256,31 @@ inline void uffdZeroFill(void* addr, size_t size) {
     uffd_detail::zeroFill(fd, lo, hi, false);
 #else
     (void)addr; (void)size;
+#endif
+}
+
+// Wait until no raw mremap / munmap of a range on the external uffd is in
+// flight (its event not yet read, or read but not yet applied: the reader
+// holds the tracking lock for that). Called before an interposer looks up or
+// registers tracking at an address: the kernel unmaps the old range, and may
+// hand its addresses to another mmap, before the event is read, while the
+// tracking there still names the moved pages (model/SmashRawRemap.tla,
+// noregwait_buggy). Every ioctl on the uffd fails EAGAIN while an mremap or
+// munmap of one of its ranges is in flight; on the always-present probe page
+// UFFDIO_ZEROPAGE otherwise fails EEXIST.
+inline void extChangeWait() {
+#if defined(__linux__)
+    const int fd = g_uffd_ext_fd.load(std::memory_order_acquire);
+    const uintptr_t pg = g_uffd_ext_probe.load(std::memory_order_acquire);
+    if (fd < 0 || !pg) return;
+    const uint64_t ps = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    for (unsigned spin = 0;; ++spin) {
+        struct { uint64_t start, len, mode; int64_t zeropage; } z{pg, ps, 0, 0};
+        // _IOWR(0xAA, 0x04, struct uffdio_zeropage) = UFFDIO_ZEROPAGE
+        const unsigned long kZero = (3UL << 30) | (sizeof(z) << 16) | (0xAAUL << 8) | 0x04UL;
+        if (syscall(SYS_ioctl, fd, kZero, &z) == 0 || errno != EAGAIN) return;
+        if (spin > 16) syscall(SYS_sched_yield);
+    }
 #endif
 }
 

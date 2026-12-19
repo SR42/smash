@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <csignal>
+#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <unistd.h>
@@ -36,6 +37,23 @@
 #endif
 
 namespace smash::vm {
+
+// The compressor's read of an external page a raw mremap may move away at
+// any moment (the kernel does not wait for smash; compressor_thread.h, the
+// remap note at ext_uffd_): a SIGSEGV in [lo, hi) while `active` lands back
+// in the reader (siglongjmp), which skips the page. Thread-local, set and
+// cleared around one memcpy; checked first thing in the handler (Linux).
+struct SnapGuard {
+    volatile sig_atomic_t active;
+    uintptr_t lo, hi;
+    sigjmp_buf* jb;
+};
+#if defined(__linux__)
+inline SnapGuard& snapGuard() {
+    static thread_local SnapGuard g{};  // trivial: no lazy-init guard
+    return g;
+}
+#endif
 
 // Callback type: receives faulting address, returns true if handled.
 using FaultCallback = bool(*)(uintptr_t fault_addr, void* context);
@@ -393,6 +411,16 @@ class FaultHandler {
     }
 
     static void signalHandler(int sig, siginfo_t* info, void* ucontext) {
+#if defined(__linux__)
+        if (sig == SIGSEGV) {
+            SnapGuard& sg = snapGuard();
+            const uintptr_t fa = stripAddressTag(reinterpret_cast<uintptr_t>(info->si_addr));
+            if (sg.active && fa >= sg.lo && fa < sg.hi) {
+                sg.active = 0;
+                siglongjmp(*sg.jb, 1);  // the reader restores its signal mask
+            }
+        }
+#endif
         int saved_errno = errno;
         // Bounded re-entry guard is LINUX ONLY — see faultDepth() decl for why
         // macOS must not touch TLS in the handler. On macOS depthOk is always

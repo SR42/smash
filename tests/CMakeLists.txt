@@ -362,6 +362,35 @@ if(NOT APPLE)
                        "SMASH_UFFD=0" "SMASH_GO_GUARD=0")
   set_tests_properties(test_raw_discard_nofix_fails test_raw_discard_go_classic_nofix_fails
                        PROPERTIES WILL_FAIL TRUE)
+  # Raw mremap of a mapping with compressed pages: an inline syscall
+  # (UFFD_EVENT_REMAP, uffd only) and libc's syscall() (dispatched to the
+  # mremap interposer, both modes).
+  add_executable(raw_mremap_test raw_mremap_test.cpp)
+  set_target_properties(raw_mremap_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(raw_mremap_test PRIVATE ${CMAKE_DL_LIBS})
+  function(add_raw_mremap_test test_name)
+    add_test(NAME ${test_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" ${ARGN})
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+  endfunction()
+  set(_rm $<TARGET_FILE:raw_mremap_test>)
+  add_raw_mremap_test(test_raw_mremap_move ${_rm} move)
+  add_raw_mremap_test(test_raw_mremap_grow ${_rm} grow)
+  add_raw_mremap_test(test_raw_mremap_pingpong ${_rm} pingpong)
+  # The compressor's snapshot read slowed (3 ms) so moves land inside it.
+  add_raw_mremap_test(test_raw_mremap_pingpong_snapdelay "SMASH_TEST_SNAP_DELAY_US=3000" ${_rm} pingpong)
+  add_raw_mremap_test(test_raw_mremap_unmap ${_rm} unmap)
+  add_raw_mremap_test(test_raw_mremap_shrink ${_rm} shrink)
+  add_raw_mremap_test(test_raw_mremap_unmap_nofix_fails "SMASH_EXT_REMAP=0" ${_rm} unmap)
+  add_raw_mremap_test(test_raw_mremap_libc_move ${_rm} move libc)
+  add_raw_mremap_test(test_raw_mremap_libc_pingpong ${_rm} pingpong libc)
+  add_raw_mremap_test(test_raw_mremap_classic_libc_move "SMASH_UFFD=0" ${_rm} move libc)
+  add_raw_mremap_test(test_raw_mremap_classic_libc_grow "SMASH_UFFD=0" ${_rm} grow libc)
+  add_raw_mremap_test(test_raw_mremap_nofix_fails "SMASH_EXT_REMAP=0" ${_rm} move)
+  add_raw_mremap_test(test_raw_mremap_libc_nofix_fails "SMASH_EXT_REMAP=0" "SMASH_RAW_MAP_DISPATCH=0" ${_rm} move libc)
+  set_tests_properties(test_raw_mremap_nofix_fails test_raw_mremap_libc_nofix_fails
+                       test_raw_mremap_unmap_nofix_fails PROPERTIES WILL_FAIL TRUE)
   # The same with a real Go program (cgo; the runtime's scavenger), if a Go
   # toolchain is installed.
   find_program(SMASH_GO_EXE go)

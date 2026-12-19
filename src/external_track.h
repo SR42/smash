@@ -206,6 +206,7 @@ inline void registerRange(VmRegion* vm, void* base, size_t len) {
     if (g_smash_skip_external_tracking.load(std::memory_order_acquire)) return;
     if (!g_smash_page_states_for_external) return;
     const size_t npages = (len + kPageSize - 1) / kPageSize;
+    vm::extChangeWait();  // no stale tracking at these addresses (see there)
     // Oversized single mapping guard: a mapping larger than the whole slot
     // budget can never be fully tracked, and such mappings are app-managed
     // arenas (a DB buffer pool, a GC heap) kept warm by the app — skip it
@@ -252,6 +253,7 @@ inline size_t detachRange(VmRegion* vm, void* base, size_t len, Mode mode) {
     if (vm->externalLivePages() == 0) return 0;
     ExternalDetachFn fn = g_smash_external_detach.load(std::memory_order_acquire);
     if (!fn) return 0;
+    vm::extChangeWait();  // no stale tracking at these addresses (see there)
     return fn(pageDown(base), pageUp(base, len), mode);
 }
 

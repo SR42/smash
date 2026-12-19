@@ -78,7 +78,27 @@ bool waitCompressed(const unsigned char* b, size_t step, size_t first, double se
     }
     return true;
 }
-long rawDontneed(void* p, size_t len) { return syscall(SYS_madvise, p, len, MADV_DONTNEED); }
+// An inline syscall, as the Go runtime makes it: neither libc's madvise nor
+// its syscall() (both of which smash interposes) sees it.
+long rawSyscall3(long n, long a, long b, long c) {
+#if defined(__x86_64__)
+    long ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+#elif defined(__aarch64__)
+    register long x8 asm("x8") = n;
+    register long x0 asm("x0") = a;
+    register long x1 asm("x1") = b;
+    register long x2 asm("x2") = c;
+    asm volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+#else
+    return syscall(n, a, b, c);
+#endif
+}
+long rawDontneed(void* p, size_t len) {
+    return rawSyscall3(SYS_madvise, reinterpret_cast<long>(p), static_cast<long>(len), MADV_DONTNEED);
+}
 
 int testUffd() {
     auto* b = static_cast<unsigned char*>(

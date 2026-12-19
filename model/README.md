@@ -622,6 +622,7 @@ stated.
 | SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
 | raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
 | the REMOVE-event reader's lifetime (destruction, stop(), fork) | `removeReaderLoop` (the eventfd `rm_wake_fd_`, `rm_stop_`), `stopRemoveReader` from `~CompressorThread`, `resetForFork` | ✔ `SmashReaderLifetime` (see its section) |
+| raw mremap / munmap of an external uffd page smash holds (UFFD_EVENT_REMAP / _UNMAP) | the remap note at `ext_uffd_`; the reader's re-key (`rekeyExternalRange`) and UNMAP drop; `extTarget` and the in-section `pageAddress` of `uffdCopy` / `uffdResolve` / `uffdMove` / `restoreScratchLocked`; the ext MOVE out into the twin scratch `ext_twin_`; `snapRead` (`vm::SnapGuard`); `vm::extChangeWait` in `ext::registerRange` / `ext::detachRange` | ✔ `SmashRawRemap` (protocol as encoded there; see its section) |
 
 ## Ranked gaps, and what covers them now
 
@@ -798,6 +799,21 @@ stated.
 | `SmashRawDiscard_nopostmove_buggy` | violated | **NoStaleRead is violated.** | 19127 (at stop) | 21 | 19 |
 | `SmashRawDiscard_nozpend_buggy` | violated | **NoStaleRead is violated.** | 36954 (at stop) | 23 | 21 |
 | `SmashRawDiscard_twoapps_fixed` | pass | No error (exhaustive) | 766293 | 43 | - |
+| `SmashRawRemap_all_fixed` | pass | No error (exhaustive) | 1152712 | 45 | - |
+| `SmashRawRemap_cachedaddr_buggy` | violated | **NoAbort is violated.** | 3817 (at stop) | 15 | 15 |
+| `SmashRawRemap_commitcheck_buggy` | violated | **NoAbort is violated.** | 1887 (at stop) | 13 | 13 |
+| `SmashRawRemap_dontneed_fixed` | pass | No error (exhaustive) | 353638 | 44 | - |
+| `SmashRawRemap_fixed` | pass | No error (exhaustive) | 20802 | 35 | - |
+| `SmashRawRemap_foreign_fixed` | pass | No error (exhaustive) | 63724 | 36 | - |
+| `SmashRawRemap_memcpy_buggy` | violated | **NoSmashFault is violated.** | 60 (at stop) | 5 | 5 |
+| `SmashRawRemap_noregwait_buggy` | violated | **NoStaleRegister is violated.** | 332 (at stop) | 7 | 7 |
+| `SmashRawRemap_noremap_buggy` | violated | **NoLostData is violated.** | 506 (at stop) | 11 | 11 |
+| `SmashRawRemap_notracklock_buggy` | violated | **NoStaleRegister is violated.** | 1628 (at stop) | 10 | 10 |
+| `SmashRawRemap_nounmapev_buggy` | violated | **NoStaleRegister is violated.** | 198 (at stop) | 7 | 7 |
+| `SmashRawRemap_scratchmove_buggy` | violated | **NoForeignTheft is violated.** | 991 (at stop) | 9 | 9 |
+| `SmashRawRemap_strayungated_buggy` | violated | **NoStrayZero is violated.** | 3839 (at stop) | 15 | 15 |
+| `SmashRawRemap_twinabort_buggy` | violated | **NoAbort is violated.** | 494 (at stop) | 9 | 9 |
+| `SmashRawRemap_unmap_fixed` | pass | No error (exhaustive) | 33258 | 34 | - |
 
 With 8 TLC workers the violated runs' stop counts and counterexample lengths vary slightly from run to run; the passes are exhaustive and deterministic.
 
@@ -811,6 +827,7 @@ Lean (`lean` 4.36; each file ends with `#print axioms` for its headline theorems
 | `SmashForkRestore.lean` | `gate_safe` (the shipped fork gate), `reconcile_safe`, `waitRestores_safe`; `master_violates_stale`, `master_violates_zero`, `publishFirst_violates` (gated restorer only; the free path and the exempt compressor restore are TLC-only) | propext |
 | `SmashUffdMoveBack.lean` | `retry_safe`, `park_safe`, `Chain159.fix_safe` (#159's chain with RW only once the data is in place); `master_violates`, `master_m6_no_data`, `Chain159.shipped_violates` (the merged chain exposes the zero page) | propext / none |
 | `SmashRawDiscard.lean` | `reachable_safe` (the gated REMOVE-event protocol; any number of stores, sequential discards and compress cycles); `nofix_stale`, `nozpend_stale`, `nopostmove_stale` | propext / none |
+| `SmashRawRemap.lean` | `reachable_safe` (the remap / unmap protocol with a mapping appearing at A, raw or through the libc wrapper; any number of stores and compress cycles); `scratchmove_theft`, `noregwait_stale`, `twinabort_abort` | propext / none |
 | `SmashLockToken.lean` | `fixed_safe` (record_forker, release_all given its premise, linux; any thread/page type, injective nonzero tokens); `macos_violates` | propext / none |
 | existing 8 files | unchanged statements | propext / none (SmashRestoreRace previously also used Classical.choice + Quot.sound via `simp` over `Int` `!=`; now `decide`) |
 
@@ -1119,3 +1136,91 @@ TLC 2026.12.03 via `ONLY=SmashReaderLifetime bash model/run_all.sh` (4 workers, 
 - Axioms: `reachable_safe`, `destroy_terminates` and `discard_answered` use propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.37.1, 34 s). Every match is exhaustive.
 
 Regression test: `test_stop_no_drain` destroys the `CompressorThread` and checks that no thread named `smash-rmevents` is left. Before the fix it fails 10 of 10 runs in Release; under TSan it also fails 10 of 10 and reports 2 races. With the fix it passes 10 of 10 in both, with 0 races (the x86-64 test host, 2026-12-19).
+
+## Raw mremap and munmap smash does not see (SmashRawRemap)
+
+A raw mremap moves a VMA without smash's interposers seeing it. Examples are an inline syscall, or a libc `syscall(SYS_mremap)` before the syscall() interposer routed memory-map calls to the libc wrappers. On master no uffd has UFFD_FEATURE_EVENT_REMAP, so the kernel drops the moved VMA's uffd context. A COMPRESSED page is MISSING, and at the new address it becomes a plain none PTE that reads zero, while smash still tracks the old address. The same holds for a raw munmap followed by a new mapping at the old address: smash's stale index can still act there. In classic (non-uffd) mode only the syscall() interposer path is covered. An inline-asm mremap of a PROT_NONE ext page in classic mode is still a SIGSEGV.
+
+The fix adds UFFD_FEATURE_EVENT_REMAP and UFFD_FEATURE_EVENT_UNMAP to ext_uffd_. Kernel facts the model uses (Linux 6.10+, checked on 6.12):
+- mremap or munmap of a registered VMA, under mmap_write_lock: mmap_changing++, the VMA moves (its PTEs move with it, and a none PTE stays none) or is unmapped, and the event is queued. mmap_write_lock is then dropped and the call blocks until the reader read()s the event. Then mmap_changing-- and the call returns. Between the unlock and the read, another thread may map at the old address.
+- UFFDIO_COPY / ZEROPAGE / MOVE hold ctx->map_changing_lock for read across their mmap_changing check and the operation, while mremap_userfaultfd_prep takes it for write to increment. An ext-ctx ioctl therefore either completes entirely before the step, or fails EAGAIN until the event is read.
+- MOVE needs its dst registered with the issuing ctx; its src may be any anonymous VMA. An ioctl at an unmapped address fails ENOENT.
+
+The protocol (`fixed`), on top of SmashRawDiscard's gate:
+- **Reader.** It takes the gate exclusive, then the tracking lock, and read()s. While holding both it processes the events:
+  - REMAP re-keys every tracked page of the range (index to new address); a page still tracked at the destination loses its address.
+  - UNMAP drops tracking for the range.
+  - REMOVE flags pages as in SmashRawDiscard.
+
+  After the gate is released it settles the unmapped pages with tryLock (free the blob, EMPTY, recycle the slot).
+- **Addresses in the section.** Every ext effect computes the page's address from its index inside its shared section: COPY, ZEROPAGE, the MOVE out, the MOVE back, the mincore observation and the snapshot read. An EAGAIN retry leaves the section and recomputes the address. The key fact: inside a section a stale address implies mmap_changing > 0, because the reader cannot re-key while the section holds the gate. So an ext ioctl at a stale address always fails EAGAIN.
+- **Snapshot.** The model reads through process_vm_readv: an unmapped or MISSING address gives EFAULT, so the page is skipped. The code (`snapRead`) does a memcpy under `vm::SnapGuard`: a SIGSEGV in it (an unmapped address) lands back in the reader by siglongjmp, and the page is skipped. That is the same outcome at memcpy cost: process_vm_readv took ~2.8 µs per 4 KiB read on the x86-64 test host, against 76 ns for the memcpy, and doubled the compressor's CPU time on external pages. A MISSING page raises SIGBUS and takes the existing fault path (a gated zero-fill at the address from the index), so the snapshot reads zero. The snapshot is kept across EAGAIN. A stale or foreign snapshot cannot be committed, because the reclaim verify (memcmp of the moved-out frame against the decompressed blob) fails and the frame is MOVEd back.
+- **MOVE out into the twin.** An ext page's reclaim MOVEs its frame into the page's twin scratch (`ext_twin_`, registered on ext_uffd_), issued on ext_uffd_, so it fails EAGAIN while mmap_changing > 0. The twin then serves as the scratch: verify, MOVE back, and the drop (madvise, outside any section; the twin is untracked, so the reader ignores that REMOVE). The model has a second hop, twin to the regular scratch on uffd_, which may fail and then leaves the section and takes the gated MOVE back. That was a version of the code (and `_twinabort_buggy` an earlier one). The code has no hop 2: its behaviors are the model's with hop 2 always succeeding, a subset. Process CPU time to compress 65536 external pages (x86-64 test host, 3 interleaved runs each): #200 0.63-0.66 s; process_vm_readv plus hop 2 1.23-1.25 s; process_vm_readv, no hop 2 1.06-1.08 s; the guarded memcpy, no hop 2 (the code) 0.64-0.67 s.
+- **No address** (the mapping is gone): post-MOVE drops the frame.
+- **syscall().** libc's `syscall()` sends SYS_mmap / munmap / mremap / madvise / mprotect to smash's wrappers, so a raw call through libc settles tracked pages first in both modes; the events above cover inline syscalls under uffd reclaim.
+- **Stray fault.** A MISSING fault at an address smash does not track is zero-filled only inside a shared section, after re-checking that the address is still untracked.
+- **Wrapper.** `vm::extChangeWait()` spins on UFFDIO_ZEROPAGE against a dedicated ext-registered, always-present probe page. EAGAIN means wait; anything else means proceed. It runs at the start of `ext::registerRange` (the mmap / mremap wrappers) and in `ext::detachRange` (MAP_FIXED, munmap, mprotect, madvise). Together with the reader's tracking lock, it orders any registration or detach after the re-key.
+
+The model (`SmashRawRemap.tla`) has one page at A and these actors:
+- one app thread (load / store; a MISSING fault takes the tracked restore or the stray path);
+- the compressor (snapshot, shadow discard, the two-hop MOVE out, verify / commit / MOVE back / drop);
+- the reader;
+- one kernel step: mremap A to B, or munmap of A when `Unmap = TRUE`;
+- optionally one raw DONTNEED at B (`NDisc`);
+- optionally a mapping at A after the step (`Foreign`), made raw or through the libc wrapper (registerRange).
+
+Each gated section is two steps (enter and take the address, then the ioctl), so the kernel step can fall between them. An EAGAIN retry waits for mmap_changing = 0. Properties:
+- `NoLostData`: a load returns an allowed value (the SmashRawDiscard spec).
+- `NoStrayZero`: the stray path never zero-fills a page in custody.
+- `NoAbort`: no MOVE back fails (restoreScratchLocked would abort()).
+- `NoSmashFault`: the compressor never reads an unmapped address.
+- `NoForeignTheft`: no MOVE out takes the frame of another mapping.
+- `NoStaleRegister`: registerRange never reuses a stale index of a page in custody. Doing so would set the page ACTIVE without its lock, and the next fault would zero-fill it; `noregwait` and `notracklock` reach NoLostData violations that way when this invariant is off.
+- Deadlock checking is on; only the final state stutters.
+
+Bounds: MaxW = 2, MaxR = 2, MaxComp = 2.
+
+| cfg | variant | actors | result |
+|---|---|---|---|
+| `_fixed` | the protocol | mremap | no error, 20802 distinct states, depth 35 |
+| `_dontneed_fixed` | the protocol | mremap, raw DONTNEED at B | no error, 353638 states, depth 44 |
+| `_foreign_fixed` | the protocol | mremap, a mapping at A | no error, 63724 states, depth 36 |
+| `_all_fixed` | the protocol | mremap, DONTNEED at B, a mapping at A | no error, 1152712 states, depth 45 |
+| `_unmap_fixed` | the protocol | munmap of A, a mapping at A | no error, 33258 states, depth 34 |
+| `_noremap_buggy` | master: no REMAP event | mremap | NoLostData violated (11 states: the moved MISSING page reads zero) |
+| `_cachedaddr_buggy` | post-MOVE uses the address from before the MOVE out | mremap | NoAbort violated (15 states) |
+| `_strayungated_buggy` | the stray zero-fill decides outside the gate | mremap | NoStrayZero violated (15 states) |
+| `_memcpy_buggy` | the snapshot is a memcpy | mremap | NoSmashFault violated (5 states: the move lands between the address lookup and the memcpy) |
+| `_commitcheck_buggy` | MOVE out on the scratch ctx, plus a commit-time check pageAddress == snapshot address | mremap | NoAbort violated (13 states: snapshot at A, mremap, re-key, a legitimate MOVE out at B, the check aborts) |
+| `_scratchmove_buggy` | MOVE out on the scratch ctx, no check | mremap, a mapping at A | NoForeignTheft violated (9 states: the MOVE out at the stale A takes the new mapping's frame; with that invariant off, the frame is later MOVEd back into our page at B and loaded) |
+| `_twinabort_buggy` | hop-2 failure: the twin-back in the same section abort()s on EAGAIN (as first implemented) | mremap | NoAbort violated (9 states: hop 1, mremap, hop 2 fails, the twin-back gets EAGAIN) |
+| `_noregwait_buggy` | registerRange does not wait for mmap_changing = 0 | mremap, a mapping at A | NoStaleRegister violated (7 states: another thread's mmap lands at A before the reader runs and reuses the stale index) |
+| `_notracklock_buggy` | the reader does not hold the tracking lock from read() to the re-key | mremap, a mapping at A | NoStaleRegister violated (10 states: the registration lands between read() and the re-key) |
+| `_nounmapev_buggy` | no UFFD_FEATURE_EVENT_UNMAP | munmap of A, a mapping at A | NoStaleRegister violated (7 states); with it off, NoForeignTheft (the ext MOVE out at A takes the new mapping's frame: mmap_changing never rose) |
+
+TLC 2026.12.03, deadlock checking on. Fixed rows: 8 workers (as `ONLY=SmashRawRemap bash model/run_all.sh <tla2tools.jar> <logdir> 8`). Buggy rows: `-workers 1`, so their counts are reproducible; with 8 workers the count at stop varies from run to run. Violated runs stop at the first counterexample.
+
+Findings:
+- A memcpy snapshot faults (SIGSEGV) when the move lands between the address lookup and the read. process_vm_readv turns that into EFAULT; the code gets the same with a guarded memcpy (`vm::SnapGuard`).
+- A commit-time address check cannot tell whether the move happened before or after the ioctl, so it aborts legitimate reclaims. Without any check, a MOVE out on the scratch ctx at the stale address steals a frame from whatever is mapped there now. Issuing hop 1 on ext_uffd_ closes both: a stale address in a section means the ioctl EAGAINs.
+- The first two-hop implementation moved the frame back from the twin in the same section and abort()ed on failure. It assumed that holding the gate excludes a remap. It does not: the gate only stops the reader from reading the event, so mmap_changing stays up for the rest of the section and the twin-back EAGAINs.
+- registerRange's trackExternalPage returns an existing index for an address it already tracks and sets that page ACTIVE. mremap and munmap drop mmap_write_lock before they wait for the reader, so another thread's mmap(NULL) can get the old address before the re-key. Both the wait for mmap_changing = 0 and the reader's tracking lock are needed (`_noregwait_buggy`, `_notracklock_buggy`).
+
+Modeling choices:
+- One page and one kernel step; mremap and munmap are not combined.
+- The reader's read() takes every queued event.
+- The REMOVE the twin's madvise generates is not modeled (the twin is untracked).
+- The UNMAP settle (free the blob, EMPTY, recycle) is not modeled: the page is unreachable once unmapped.
+- A re-key's stale destination pages are not modeled (one page).
+- MAP_FIXED's detachRange is not modeled separately; it does the same wait as registerRange.
+- A foreign mapping's own contents are only read (snapshot) or taken (MOVE).
+- Sequentially consistent memory.
+
+`SmashRawRemap.lean` covers the protocol without DONTNEED; the DONTNEED part is SmashRawDiscard's proof, and the combination is TLC-only (`_dontneed_fixed`, `_all_fixed`).
+- The model has one page at A and one kernel step (mremap to B, or munmap). A mapping may appear at A afterwards, raw or through the libc wrapper. The model allows any number of stores and compress cycles in any interleaving: snapshot (ours, foreign, or skipped), shadow discard, the MOVE out (EAGAIN, success, refused), hop 2 (success, or failure leaving the frame in the twin), post-MOVE drop / commit / MOVE back with EAGAIN retry. It also has the tracked COPY restore, the tracked and stray zero-fills, the reader's read and processing, and the wrapper's registration.
+- Each gated section is two steps (enter, effect), so the kernel step can fall between them. The ioctl's EAGAIN check is atomic with it.
+- Values are tags: c (current), o (overwritten), f (the foreign mapping's), z (a zero-fill).
+- `reachable_safe` is an inductive invariant `Inv`, with one clause per location in place of `∀ x` (simp under a binder goes through funext). It shows that no MOVE takes a foreign frame, no MOVE back aborts, and registerRange never reuses a stale index of a page in custody. While the page is mapped, it holds the current value when present; when MISSING it is COMPRESSED with the current value in the blob, or being reclaimed with it in the scratch.
+- `scratchmove_theft`, `noregwait_stale` and `twinabort_abort` are concrete traces.
+- Axioms: `reachable_safe` uses propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.37.1), about 65 s. Every match is exhaustive, because a wildcard arm elaborates through Classical.choice.
+- Deadlock freedom, the memcpy snapshot and the commit-time check are TLC-only.

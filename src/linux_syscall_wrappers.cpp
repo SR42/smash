@@ -2937,6 +2937,36 @@ SMASH_VISIBLE long syscall(long nr, ...) {
     // fault handler's restores) bind here too and are never guarded.
     smash::sysguard::Guard sg;
     if (smash::g_smash_vm_region && !smash::sysguard::fromSmash(__builtin_return_address(0))) {
+        // Memory-map changes take the libc wrappers' path (above), which
+        // settle tracked external pages first: a raw syscall(SYS_mremap) of
+        // a mapping with compressed pages moved MISSING PTEs to an address
+        // smash did not know, where they read zero (classic: PROT_NONE pages
+        // there faulted into an unknown address, SIGSEGV).
+        // SMASH_RAW_MAP_DISPATCH=0 turns this off (negative tests only).
+        static int dispatch = -1;
+        if (__builtin_expect(dispatch < 0, 0) &&
+            (nr == SYS_mmap || nr == SYS_munmap || nr == SYS_mremap || nr == SYS_madvise || nr == SYS_mprotect)) {
+            const char* v = getenv("SMASH_RAW_MAP_DISPATCH");
+            __atomic_store_n(&dispatch, (v && v[0] == '0') ? 0 : 1, __ATOMIC_RELAXED);
+        }
+        if (dispatch != 0) switch (nr) {
+        case SYS_mmap:
+            return reinterpret_cast<long>(mmap(reinterpret_cast<void*>(a), static_cast<size_t>(b),
+                                               static_cast<int>(c), static_cast<int>(d),
+                                               static_cast<int>(e), static_cast<off_t>(f)));
+        case SYS_munmap:
+            return munmap(reinterpret_cast<void*>(a), static_cast<size_t>(b));
+        case SYS_mremap:
+            return reinterpret_cast<long>(mremap(reinterpret_cast<void*>(a), static_cast<size_t>(b),
+                                                 static_cast<size_t>(c), static_cast<int>(d),
+                                                 reinterpret_cast<void*>(e)));
+        case SYS_madvise:
+            return madvise(reinterpret_cast<void*>(a), static_cast<size_t>(b), static_cast<int>(c));
+        case SYS_mprotect:
+            return mprotect(reinterpret_cast<void*>(a), static_cast<size_t>(b), static_cast<int>(c));
+        default:
+            break;
+        }
         const uint64_t args[8] = {static_cast<uint64_t>(a), static_cast<uint64_t>(b), static_cast<uint64_t>(c),
                                   static_cast<uint64_t>(d), static_cast<uint64_t>(e), static_cast<uint64_t>(f)};
         sg.enter(nr, args);
