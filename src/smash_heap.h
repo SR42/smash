@@ -1782,6 +1782,10 @@ public:
             g_smash_wait_unpin.store(
                 +[](size_t idx) { s_external_self_->compressor_.unpinWaitPage(idx); },
                 std::memory_order_release);
+            // Refills settle the pages of the blocks they hand out
+            // (CompressorThread::settleAllocPage); off with SMASH_ALLOC_SETTLE=0.
+            if (compressor_.allocSettleOn())
+                g_alloc_settle_page = +[](uintptr_t b) { s_external_self_->compressor_.settleAllocPage(b); };
             g_smash_wait_pin.store(
                 +[](uintptr_t addr, size_t* idx) -> bool {
                     return s_external_self_->compressor_.pinWaitPage(addr, *idx);

@@ -368,28 +368,69 @@ static void smash_print_banner() {
 
 namespace smash {
 
+namespace {
+// Settle every page the `n` slots of `obj_size` bytes at ptrs[] touch, so
+// each is resident and writable by the kernel when the refill returns (see
+// g_alloc_settle_page). Out of the slab lock: settling can fault and
+// decompress, and takes page locks. Consecutive slots on one page settle it
+// once; a page that comes up again later is settled again (harmless; a full
+// dedupe measured slower).
+[[gnu::noinline]] void settleRefillBatch(void* const* ptrs, size_t n, size_t obj_size,
+                                         void (*settle)(uintptr_t)) {
+    uintptr_t last = ~uintptr_t{0};
+    for (size_t k = 0; k < n; ++k) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(ptrs[k]);
+        const uintptr_t end = a + obj_size;
+        for (uintptr_t pg = a & ~(uintptr_t{kPageSize} - 1); pg < end; pg += kPageSize) {
+            if (pg == last) continue;
+            last = pg;
+            settle(pg < a ? a : pg);  // a byte of this slot on page pg
+        }
+    }
+}
+}  // namespace
+
+uint16_t ThreadCache::settleStaleLane(Lane c, uint8_t sc) {
+    const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED) & kCountMask;
+    if (auto settle = g_alloc_settle_page) settleRefillBatch(c.ptrs, n, classSize(sc), settle);
+    // Clears the stale bit (the scan leaves a lane with the bit alone, so
+    // this store overwrites nothing it set).
+    __atomic_store_n(&c.count, n, __ATOMIC_RELAXED);
+    return n;
+}
+
 void* ThreadCache::refill(uint8_t sc, uint8_t arena, Slab* slab) {
     // Batch-allocate from slab into the arena-specific lane
     auto c = lane(idx(arena, sc));
+    // A stale lane (see kStaleBit) still holds slots: settle them, pop one.
+    if (__atomic_load_n(&c.count, __ATOMIC_RELAXED) & kStaleBit) [[unlikely]] {
+        if (const uint16_t n = settleStaleLane(c, sc)) {
+            __atomic_store_n(&c.count, static_cast<uint16_t>(n - 1), __ATOMIC_RELAXED);
+            return c.ptrs[n - 1];
+        }
+    }
     size_t batch = kThreadCacheBatchSize;
     if (batch > static_cast<size_t>(kPerLaneDepth)) batch = kPerLaneDepth;
 
+    // The batch is built in a local buffer and published into the lane by
+    // atomic stores (see putSlot): the compressor's scan may be reading the
+    // lane's slots under a count it loaded before the lane emptied.
+    void* buf[kPerLaneDepth];
+    size_t got = 0;
     // Magazine fast path: try to satisfy the refill from the lock-free depot
     // (a batch a peer thread freed). No slab lock_, no bitmap scan.
-    if (Slab::magazineEnabled()) {
-        size_t got = slab->allocateBatchMag(c.ptrs);
-        if (got > 0) {
-            c.count = static_cast<uint16_t>(got - 1);
-            return c.ptrs[got - 1];
-        }
+    if (Slab::magazineEnabled()) got = slab->allocateBatchMag(buf);
+    if (got == 0) got = slab->allocateBatch(buf, batch);
+    if (got == 0) return nullptr;
+    if (g_alloc_settle_armed.load(std::memory_order_relaxed)) {
+        if (auto settle = g_alloc_settle_page)
+            settleRefillBatch(buf, got, classSize(sc), settle);
     }
 
-    size_t got = slab->allocateBatch(c.ptrs, batch);
-    if (got == 0) return nullptr;
-
     // Return one, keep the rest in cache
-    c.count = static_cast<uint16_t>(got - 1);
-    return c.ptrs[got - 1];
+    for (size_t k = 0; k + 1 < got; ++k) putSlot(&c.ptrs[k], buf[k]);
+    putCount(c.count, static_cast<uint16_t>(got - 1));
+    return buf[got - 1];
 }
 
 namespace {
@@ -496,12 +537,21 @@ void drainRangeToSlabs(void** ptrs, size_t start, size_t n,
 
 void ThreadCache::drain(uint8_t sc, uint8_t arena, Slab* all_slabs, PageMap* page_map) {
     auto c = lane(idx(arena, sc));
+    // A stale lane (see kStaleBit): settle its slots and clear the bit, and
+    // drain only if it is also full. Every count below is this one load (the
+    // scan may set the bit at any time; a reload with it would index past
+    // the lane).
+    uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED);
+    if (n & kStaleBit) [[unlikely]] {
+        n = settleStaleLane(c, sc);
+        if (n < kPerLaneDepth) return;
+    }
     // Drain half the lane
-    size_t to_drain = c.count / 2;
-    if (to_drain == 0) to_drain = c.count;
-    const size_t start = c.count - to_drain;
+    size_t to_drain = n / 2;
+    if (to_drain == 0) to_drain = n;
+    const size_t start = n - to_drain;
     drainRangeToSlabs(c.ptrs, start, to_drain, sc, all_slabs, page_map);
-    c.count = static_cast<uint16_t>(start);
+    __atomic_store_n(&c.count, static_cast<uint16_t>(start), __ATOMIC_RELAXED);
 }
 
 void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
@@ -513,10 +563,10 @@ void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
     for (int ln = 0; ln < kCacheLanes; ++ln) {
         for (int sc = 0; sc < kNumClasses; ++sc) {
             auto c = this->lane(ln * kNumClasses + sc);
-            if (c.count > 0) {
-                drainRangeToSlabs(c.ptrs, 0, c.count, static_cast<uint8_t>(sc), all_slabs, page_map);
-                c.count = 0;
-            }
+            // A stale lane drains as any other.
+            const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED) & kCountMask;
+            if (n > 0) drainRangeToSlabs(c.ptrs, 0, n, static_cast<uint8_t>(sc), all_slabs, page_map);
+            putCount(c.count, 0);
         }
     }
 }

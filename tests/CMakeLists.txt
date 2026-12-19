@@ -164,6 +164,22 @@ if(APPLE)
 endif()
 add_test(NAME test_contention COMMAND test_contention)
 
+# The compressor's cached-slot scan reading thread caches while their owners
+# push and pop (ThreadCache::markCachedLanes): atomic accesses on both sides
+# (run under ThreadSanitizer by the CI stress job), slot values never torn,
+# fresh blocks kernel-writable.
+add_executable(test_cache_scan_race
+  test_cache_scan_race.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/smash_heap.cpp
+  ${printf_SOURCE_DIR}/printf.cpp
+)
+target_include_directories(test_cache_scan_race PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_cache_scan_race PRIVATE alloc8::headers lz4_static libzstd_static ${CMAKE_DL_LIBS})
+if(APPLE)
+  target_compile_options(test_cache_scan_race PRIVATE -ftls-model=initial-exec)
+endif()
+add_test(NAME test_cache_scan_race COMMAND test_cache_scan_race)
+
 # Exit path: stop() keeps compressed pages compressed and the fault handler
 # installed; a read after stop() decompresses on demand (needs LZ4 + zstd).
 add_executable(test_stop_no_drain test_stop_no_drain.cpp ${printf_SOURCE_DIR}/printf.cpp)
@@ -533,6 +549,41 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${_lo}"
         $<TARGET_FILE:thread_getattr_first_alloc_test>)
     set_tests_properties(test_thread_getattr_first_alloc_lo${_lo} PROPERTIES TIMEOUT 60)
+  endforeach()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+  # malloc / realloc(NULL) / posix_memalign / aligned_alloc / memalign /
+  # operator new must return blocks the KERNEL can write: glibc's
+  # pthread_getattr_np fills a fresh realloc(NULL, 32) buffer with an
+  # internal sched_getaffinity, and every HotSpot JVM died with "error = 14"
+  # when it landed on a compressed page. The test writes each fresh block
+  # first with an inline getrandom syscall (no interposer can settle it):
+  # slots that sat in the thread cache while their pages compressed (cache),
+  # a fresh thread's refill from spans whose free slots are all on
+  # compressed pages (refill), pthread_getattr_np itself, and large blocks.
+  # uffd reclaim on and off; SMASH_ALLOC_SETTLE=0 is the negative control
+  # for each mechanism (must fail).
+  add_executable(malloc_kernel_write_test malloc_kernel_write_test.cpp)
+  set_target_properties(malloc_kernel_write_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(malloc_kernel_write_test PRIVATE Threads::Threads)
+  foreach(_uffd 1 0)
+    set(_sfx "")
+    if(_uffd STREQUAL "0")
+      set(_sfx "_nouffd")
+    endif()
+    set(_mkw_env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_UFFD=${_uffd}"
+        "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1")
+    add_test(NAME test_malloc_kernel_write${_sfx}
+      COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} $<TARGET_FILE:malloc_kernel_write_test> all)
+    set_tests_properties(test_malloc_kernel_write${_sfx} PROPERTIES TIMEOUT 300)
+    foreach(_case cache refill)
+      add_test(NAME test_malloc_kernel_write_${_case}${_sfx}_nofix_fails
+        COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} "SMASH_ALLOC_SETTLE=0"
+          $<TARGET_FILE:malloc_kernel_write_test> ${_case})
+      set_tests_properties(test_malloc_kernel_write_${_case}${_sfx}_nofix_fails
+        PROPERTIES TIMEOUT 300 WILL_FAIL TRUE SKIP_RETURN_CODE 77)
+    endforeach()
   endforeach()
 endif()
 

@@ -21,6 +21,7 @@
 #include "../vm/platform_mem.h"
 #include "../core/bootstrap_alloc.h"
 #include "../core/page_map.h"
+#include "../core/thread_cache.h"  // cached-slot scan (holdCachedRange)
 #include "../util/waker.h"
 #include "../util/spinlock.h"
 #include "../util/relaxed.h"
@@ -1906,11 +1907,17 @@ private:
         // pages waited extra ticks for an arm and reclaim lagged (73% -> 59%
         // on the paper's SQLite metric). A concurrent restore of page i-1
         // can split the run after all; kVmaSafetyMargin covers that.
-        if (waitPinned(i)) return;  // futex waiter: never PROT_NONE (pinWaitPage)
+        if (waitPinned(i) || allocHeld(i)) return;  // futex waiter / fresh block: never PROT_NONE
         size_t& run_end = arm_run_end_[worker_id];
         if (run_end != i && !chargeVmaBudget(2)) return;
         locks_->lock(i);
-        if (!waitPinned(i) && states_->transition(i, PageState::ACTIVE, PageState::ACTIVE_MONITORING)) {
+        bool armed = !waitPinned(i) && states_->transition(i, PageState::ACTIVE, PageState::ACTIVE_MONITORING);
+        if (armed) {
+            // Same handshake as compressPage: back off for a fresh block.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (allocHeld(i)) { states_->set(i, PageState::ACTIVE); armed = false; }
+        }
+        if (armed) {
             vm::protectPages(vm_->pageAddress(i), kPageSize, false, false);  // PROT_NONE
             notePageProtNone(i);
             read_armed_[i] = 1;
@@ -3809,6 +3816,18 @@ private:
                 if (cold_count_[i] < 255) cold_count_[i]++;
                 decayCompressedRecompressCount(i);
             }
+            // A fresh block was handed out on this page (settleAllocPage) or a
+            // thread cache holds a slot on it (holdCachedRange): one tick of
+            // the hold is used up, and the page restarts its cold streak as an
+            // allocation would. After the streak update above, so it ends at 0.
+            if (alloc_hold_) {
+                uint8_t h = alloc_hold_[i].load(std::memory_order_relaxed);
+                if (h) {
+                    while (h && !alloc_hold_[i].compare_exchange_weak(
+                                    h, static_cast<uint8_t>(h - 1), std::memory_order_relaxed)) {}
+                    cold_count_[i] = 0;
+                }
+            }
             if (g_tag_density && page_map_) {
                 // Density mode: frees on a dense page of an aged span must not
                 // be cached. Approximate (bitmap read without the slab lock;
@@ -4005,6 +4024,8 @@ private:
                 return;
             // A futex waiter is blocked on this page (pinWaitPage).
             if (waitPinned(i)) return;
+            // A fresh block or a thread-cached slot is on it (settleAllocPage).
+            if (allocHeld(i)) return;
 
             // P3: persisted profile fast-path skip. If a prior run marked
             // this (arena, size_class) bucket as ALWAYS_SKIP (mean ratio
@@ -4335,10 +4356,11 @@ private:
         // there is no shadow re-inflate to avoid).
         if (isDeferredReclaimMode()) return;
 #endif
-        if (waitPinned(page_idx)) return;  // futex waiter: never PROT_NONE
+        if (waitPinned(page_idx) || allocHeld(page_idx)) return;  // futex waiter / fresh block: never PROT_NONE
         if (!chargeVmaBudget(2)) return;  // VMA budget spent: stay PROT_READ
         locks_->lock(page_idx);
-        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING && !waitPinned(page_idx)) {
+        if (states_->get(page_idx) == PageState::ACTIVE_MONITORING && !waitPinned(page_idx) &&
+            !allocHeld(page_idx)) {
             void* page_addr = vm_->pageAddress(page_idx);
             vm::protectPages(page_addr, kPageSize, false, false);  // PROT_NONE
             notePageProtNone(page_idx);
@@ -4405,13 +4427,19 @@ private:
             return;
         }
         bool any_ok = false;
+        // Orders the run's ACTIVE -> ACTIVE_MONITORING CASes (phase3Range)
+        // before the alloc-hold loads below: the compressor half of the
+        // settleAllocPage handshake.
+        if (alloc_hold_) std::atomic_thread_fence(std::memory_order_seq_cst);
         for (size_t k = run_start; k < run_end; ++k) {
             locks_->lock(k);
             if (states_->get(k) != PageState::ACTIVE_MONITORING) {
                 locks_->unlock(k);
                 continue;
             }
-            if (waitPinned(k)) {  // futex / kernel-write pin (pinWaitPage): leave it RW
+            // Futex / kernel-write pin (pinWaitPage), or a fresh block /
+            // thread-cached slot (settleAllocPage): leave it RW.
+            if (waitPinned(k) || allocHeld(k)) {
                 states_->set(k, PageState::ACTIVE);
                 locks_->unlock(k);
                 continue;
@@ -4524,6 +4552,18 @@ private:
         if (waitPinned(page_idx) ||
             !((st == PageState::ACTIVE || st == PageState::ACTIVE_MONITORING) &&
               states_->transition(page_idx, st, PageState::COMPRESSING))) {
+            locks_->unlock(page_idx);
+            return false;
+        }
+        // An allocation settled a fresh block on this page after phase 2
+        // looked at it (settleAllocPage: hold store, fence, state load). The
+        // CAS above and this load are ordered by the fence, so either the
+        // allocator sees COMPRESSING and settles the page again under its
+        // lock, or this sees the hold and backs off before any protection
+        // change (model/SmashAllocSettle.tla, NoKernelEfault).
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (allocHeld(page_idx)) {
+            states_->set(page_idx, st);
             locks_->unlock(page_idx);
             return false;
         }
@@ -9080,6 +9120,11 @@ private:
         dispatch(1);  // Phase 1: access tracking
         probeMigration();
         scanFutexWaiters();  // pin blocked futex words / held robust mutexes
+        // Hold the pages under thread-cached slots (settleAllocPage). From
+        // the first tick that can protect a page on, refills settle too.
+        scanThreadCaches();
+        if (!defer_phases && alloc_hold_ && !g_alloc_settle_armed.load(std::memory_order_relaxed))
+            g_alloc_settle_armed.store(true, std::memory_order_relaxed);
 
         if (!defer_phases && isDeferredReclaimMode())
             dispatch(4);  // Phase B: reclaim confirmed-cold shadow pages
@@ -9702,6 +9747,10 @@ public:
         // and unconditional init keeps pointer-null checks out of fault path.
         deferred_pending_ = bootstrapArray<std::atomic<bool>>(max_pages, "pp_deferred_pending");
         wait_pins_ = bootstrapArray<std::atomic<uint16_t>>(max_pages, "pp_wait_pins");  // futex-wait pins
+        // Fresh-block holds (settleAllocPage); demand-zero. SMASH_ALLOC_SETTLE=0:
+        // none, so neither refills nor the cached-slot scan settle anything.
+        if (const char* e = std::getenv("SMASH_ALLOC_SETTLE"); !(e && e[0] == '0'))
+            alloc_hold_ = bootstrapArray<std::atomic<uint8_t>>(max_pages, "pp_alloc_hold");
         ext_wp_ = bootstrapArray<uint8_t>(max_pages, "pp_ext_wp");  // demand-zero; external pages only
         if (const char* e = std::getenv("SMASH_EXT_UFFD")) cfg_ext_uffd_ = e[0] != '0';
         deferred_queue_tick_ = bootstrapArray<uint32_t>(max_pages, "pp_deferred_queue_tick");
@@ -12479,6 +12528,127 @@ public:
         }
         locks_->unlock(i);
         return r;
+    }
+
+    // ── Fresh blocks the kernel can write (#malloc-kernel-write) ─────────
+    //
+    // malloc could return a block on a page that is not plain resident RW
+    // memory: a refill (Slab::allocateBatch) consumes a fallback slot on a
+    // COMPRESSED or cooling page when its span has no warm one (and TAP's
+    // sparse-page exception refills cold, nearly empty pages on purpose),
+    // and a slot that sat in a thread cache while its page cooled is handed
+    // out by the lean malloc with no check at all. The application's first
+    // user-mode access faults and is served; a first write by the kernel
+    // from inside libc (glibc's pthread_getattr_np: realloc(NULL, 32), then
+    // an internal sched_getaffinity into it; every HotSpot thread start)
+    // gets EFAULT. Measured on master: half of the fresh malloc(16..64) and
+    // realloc(NULL, 16..64) blocks after the heap went cold, both modes.
+    //
+    // Two halves, neither adding an instruction to the lean malloc / free:
+    //  * settleAllocPage (ThreadCache::refill, every page of the batch):
+    //    set the page's alloc hold, write-touch one byte of the block in user
+    //    mode (a fault restores the page as for any access), fence, and if
+    //    the page is still not ACTIVE settle it under its lock and retry.
+    //  * the cached-slot scan (coordinator, each tick after Phase 1;
+    //    ThreadCache::markCachedLanes): every non-empty lane that is not
+    //    stale is marked stale (kStaleBit) and its slots' pages are held for
+    //    this tick (holdCachedRange; restored if not ACTIVE). The owner's
+    //    next lean malloc or free on a stale lane fails its compare and takes
+    //    the slow path, which settles the lane's slots (settleStaleLane) and
+    //    clears the bit. A lane still stale a tick later is left alone: its
+    //    pages may be compressed, since the owner settles them before it
+    //    hands one out.
+    // A held page is skipped by every transition that makes an ACTIVE page
+    // inaccessible: compressPage (and hence the shadow and Phase B),
+    // armReadCheck, escalateToDeepMonitoring and the Phase 3 PROT_READ arm.
+    // Phase 1 uses up one tick of the hold and restarts the cold streak.
+    // settleAllocPage returns only while at most one Phase 1 pass has used
+    // the hold it stored (else it stores it again: the thread may have been
+    // descheduled in between), so with 3 ticks a refilled block stays
+    // kernel-writable until at least the second Phase 1 pass after malloc
+    // returns, on every config; 2 is not enough under Phase 3, which arms
+    // regardless of coldness (model/SmashAllocSettle.tla, model/README.md).
+    // Residual windows of the cached-slot half: a slot freed into a lane
+    // after the scan and popped before the next one is not settled
+    // (compressed before the kernel write only at floor <= close + 1, i.e.
+    // SMASH_COLD_TIMEOUT_SEC <= 2, or armed under Phase 3); and an owner
+    // preempted for more than a tick between its load and its store of a
+    // lane count can drop the bit. SMASH_ALLOC_SETTLE=0 turns both halves
+    // off (negative control).
+    static constexpr uint8_t kAllocHoldTicks = 3;
+    static constexpr uint8_t kScanHoldTicks = 1;  // a lane just marked stale
+    std::atomic<uint8_t>* alloc_hold_ = nullptr;
+    bool allocSettleOn() const { return alloc_hold_ != nullptr; }
+    bool allocHeld(size_t i) const {
+        return alloc_hold_ && alloc_hold_[i].load(std::memory_order_relaxed) != 0;
+    }
+    std::atomic<uint64_t> alloc_settle_locked_{0};  // pages settled under the lock
+    std::atomic<uint64_t> tc_hold_settled_{0};      // cached-slot pages restored by the scan
+    // App thread, no smash lock held, not in a signal handler. `b` is a byte
+    // of a block this thread was just handed (so writing it is the caller's
+    // right; the fetch_or changes nothing).
+    void settleAllocPage(uintptr_t b) {
+        if (!alloc_hold_ || !vm_ || !vm_->contains(b)) return;
+        const size_t i = vm_->pageIndex(b);
+        if (i >= vm_->totalPages()) return;
+        for (int attempt = 0;; ++attempt) {
+            alloc_hold_[i].store(kAllocHoldTicks, std::memory_order_relaxed);
+            // User-mode write: a PROT_NONE / PROT_READ / uffd-MISSING page
+            // faults here and the handler makes it plain RW (as the first
+            // application store would). seq_cst: also the fence that orders
+            // the hold store before the state load (the allocator half of
+            // the handshake in compressPage / armReadCheck / Phase 3).
+            __atomic_fetch_or(reinterpret_cast<uint8_t*>(b), uint8_t{0}, __ATOMIC_SEQ_CST);
+#if !defined(__x86_64__)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+            const PageState st = states_->get(i);
+            if (st == PageState::ACTIVE || st == PageState::EMPTY) {
+                // At most one Phase 1 pass since the store: the hold covers
+                // the next full tick. Else store it again.
+                if (alloc_hold_[i].load(std::memory_order_relaxed) + 1 >= kAllocHoldTicks) return;
+                continue;
+            }
+            // Still not plain RW: a uffd shadow page (writable, so the touch
+            // did not fault, but Phase B would MOVE it away), a page in
+            // COMPRESSING, or a protection the fault path did not undo.
+            // Decide and settle under the page lock, as a pin does.
+            {
+                ForkGateScope gate(this);  // a restore: not across a fork()
+                locks_->lock(i);
+                settlePinnedLocked(i);
+                locks_->unlock(i);
+            }
+            alloc_settle_locked_.fetch_add(1, std::memory_order_relaxed);
+            if (attempt > 0) sched_yield();  // COMPRESSING: let it finish
+        }
+    }
+    // Coordinator, after Phase 1 and before Phase B / Phase 2 / Phase 3.
+    // [lo, hi) is a slot some thread's cache holds.
+    void holdCachedRange(uintptr_t lo, uintptr_t hi) {
+        for (uintptr_t pg = lo & ~(uintptr_t{kPageSize} - 1); pg < hi; pg += kPageSize) {
+            const uintptr_t b = pg < lo ? lo : pg;
+            if (!vm_->contains(b)) continue;
+            const size_t i = vm_->pageIndex(b);
+            if (i >= vm_->totalPages()) continue;
+            // One tick (Phase 2 / 3 of this tick), never lowering a refill's hold.
+            if (alloc_hold_[i].load(std::memory_order_relaxed) < kScanHoldTicks)
+                alloc_hold_[i].store(kScanHoldTicks, std::memory_order_relaxed);
+            const PageState st = states_->get(i);
+            if (st == PageState::ACTIVE || st == PageState::EMPTY) continue;
+            // Compressed (or monitored) while cached: restore it now, as the
+            // futex-waiter scan does. Never wait at the fork gate or on a
+            // page lock here; a busy page is retried on the next tick.
+            ForkGateScope gate(this, Try{});
+            if (!gate.ok() || !locks_->tryLock(i)) continue;
+            settlePinnedLocked(i);
+            locks_->unlock(i);
+            tc_hold_settled_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    void scanThreadCaches() {
+        if (!alloc_hold_) return;
+        ThreadCache::markCachedLanes([this](uintptr_t p, size_t sz) { holdCachedRange(p, p + sz); });
     }
 #ifdef SMASH_TEST_HOOKS
     // tests/guard_settle_retry_test.cpp: arm the page holding `a` PROT_READ /

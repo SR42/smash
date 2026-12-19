@@ -28,7 +28,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <signal.h>
-#include <string>
 #include <thread>
 #include <unistd.h>
 
@@ -36,39 +35,50 @@ namespace {
 
 constexpr size_t kChunk = 2 * 1024 * 1024;
 
-std::string captureSigusr2Stats() {
+// The stats are read into a static buffer: readStats must not allocate.
+// Its heap blocks would come from refills in this thread, and a refill
+// settles every page of its batch (settleAllocPage) -- a refault of the
+// test's own heap pages inside the LATE window, classified like any other
+// (one recompressed two ticks earlier counts as thrash), not the chunk-B
+// refault the window is there to measure.
+char g_stats[1 << 16];
+
+// Fills g_stats (NUL-terminated); false on error.
+bool captureSigusr2Stats() {
+    g_stats[0] = 0;
     char path[] = "/tmp/smash-thrash-stats-XXXXXX";
     int fd = mkstemp(path);
-    if (fd < 0) return {};
+    if (fd < 0) return false;
     unlink(path);
     int saved = dup(2);
-    if (saved < 0) { close(fd); return {}; }
+    if (saved < 0) { close(fd); return false; }
     fflush(stderr);
-    if (dup2(fd, 2) < 0) { close(saved); close(fd); return {}; }
+    if (dup2(fd, 2) < 0) { close(saved); close(fd); return false; }
     kill(getpid(), SIGUSR2);  // handler runs synchronously inside kill()
     fsync(fd);
     fflush(stderr);
     dup2(saved, 2);
     close(saved);
     lseek(fd, 0, SEEK_SET);
-    std::string out;
-    char buf[4096];
+    size_t n = 0;
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n <= 0) break;
-        out.append(buf, static_cast<size_t>(n));
+        ssize_t r = read(fd, g_stats + n, sizeof(g_stats) - 1 - n);
+        if (r <= 0) break;
+        n += static_cast<size_t>(r);
+        if (n >= sizeof(g_stats) - 1) break;
     }
+    g_stats[n] = 0;
     close(fd);
-    return out;
+    return true;
 }
 
-long parseField(const std::string& s, const char* needle) {
-    auto pos = s.find(needle);
-    if (pos == std::string::npos) return -1;
+long parseField(const char* s, const char* needle) {
+    const char* pos = std::strstr(s, needle);
+    if (!pos) return -1;
     pos += std::strlen(needle);
     char* end = nullptr;
-    long v = std::strtol(s.c_str() + pos, &end, 10);
-    if (end == s.c_str() + pos) return -1;
+    long v = std::strtol(pos, &end, 10);
+    if (end == pos) return -1;
     return v;
 }
 
@@ -76,13 +86,11 @@ struct Stats { long compressed = -1, thrash = -1, refaults = -1; };
 
 Stats readStats() {
     Stats st;
-    std::string s = captureSigusr2Stats();
-    st.compressed = parseField(s, "compressed=");
-    auto pos = s.find("refault_thrash=");
-    if (pos != std::string::npos) {
-        st.thrash = parseField(s, "refault_thrash=");
-        auto slash = s.find('/', pos);
-        if (slash != std::string::npos) st.refaults = std::strtol(s.c_str() + slash + 1, nullptr, 10);
+    captureSigusr2Stats();
+    st.compressed = parseField(g_stats, "compressed=");
+    if (const char* pos = std::strstr(g_stats, "refault_thrash=")) {
+        st.thrash = parseField(pos, "refault_thrash=");
+        if (const char* slash = std::strchr(pos, '/')) st.refaults = std::strtol(slash + 1, nullptr, 10);
     }
     return st;
 }

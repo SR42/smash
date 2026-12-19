@@ -65,6 +65,8 @@ REQUIRED = [
     ("clangd / rust-analyzer SIGBUS: cached thread stacks' DTVs freed with every signal blocked",
      r"test_thread_exit_tls.*", "linux", 3),
     ("smash-estimate: unmanaged thread stacks counted in the projection", r"test_smash_estimate_stack", "linux", 1),
+    ("JVM 'pthread_getattr_np failed with error = 14': malloc / realloc returned blocks on compressed "
+     "pages, the kernel's first write got EFAULT", r"test_malloc_kernel_write(_nouffd)?", "linux", 2),
     ("clangd EFAULT: stdio calls blocked in glibc's internal read() while their buffer goes cold",
      r"test_stdio_blocked_read.*", "linux", 6),
     ("stdio (fscanf, fprintf, fputs, setvbuf buffers) blocked in the kernel while the buffer goes cold",

@@ -623,6 +623,8 @@ stated.
 | raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
 | the REMOVE-event reader's lifetime (destruction, stop(), fork) | `removeReaderLoop` (the eventfd `rm_wake_fd_`, `rm_stop_`), `stopRemoveReader` from `~CompressorThread`, `resetForFork` | ✔ `SmashReaderLifetime` (see its section) |
 | raw mremap / munmap of an external uffd page smash holds (UFFD_EVENT_REMAP / _UNMAP) | the remap note at `ext_uffd_`; the reader's re-key (`rekeyExternalRange`) and UNMAP drop; `extTarget` and the in-section `pageAddress` of `uffdCopy` / `uffdResolve` / `uffdMove` / `restoreScratchLocked`; the ext MOVE out into the twin scratch `ext_twin_`; `snapRead` (`vm::SnapGuard`); `vm::extChangeWait` in `ext::registerRange` / `ext::detachRange` | ✔ `SmashRawRemap` (protocol as encoded there; see its section) |
+| SmashAllocSettle: refill settle, alloc hold, stale lanes | `settleRefillBatch` (smash_heap.cpp) from `ThreadCache::refill` → `settleAllocPage`; `ThreadCache::markCachedLanes` → `holdCachedRange` (`scanThreadCaches`, after `scanFutexWaiters` in the tick); the stale bit in `ThreadCache::allocate` / `deallocate` (core/thread_cache.h) and `settleStaleLane` from `refill` / `drain`; `allocHeld` in `phase1Range` (uses the hold), `phase2Range`, `compressPage` (after the CAS, fenced), `armReadCheck`, `escalateToDeepMonitoring`, `flushPhase3Run` (compressor_thread.h) | ✔ refill path proven (Lean, every floor, Phase 3 on or off); cache path TLC only, with the residual windows below |
+| SmashAllocScan: the scan against the owner, step by step | `ThreadCache::markCachedLanes` (count load, OR, slot loads) against `allocate` / `deallocate` / `refill` / `drain` / `drainAll` / `reset` (core/thread_cache.h, smash_heap.cpp), every lane access atomic (`putSlot` / `putCount`) | ✔ TLC (2 blocks, weak and sc reads) and Lean (unbounded ticks, one tracked block) with untorn reads; a torn read violates; non-TAP age orders violate (not covered) |
 
 ## Ranked gaps, and what covers them now
 
@@ -1224,3 +1226,182 @@ Modeling choices:
 - `scratchmove_theft`, `noregwait_stale` and `twinabort_abort` are concrete traces.
 - Axioms: `reachable_safe` uses propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.37.1), about 65 s. Every match is exhaustive, because a wildcard arm elaborates through Classical.choice.
 - Deadlock freedom, the memcpy snapshot and the commit-time check are TLC-only.
+
+## Fresh malloc blocks the kernel writes (SmashAllocSettle)
+
+The JVM's "pthread_getattr_np failed with error = 14" (EFAULT). glibc's `pthread_getattr_np` calls `realloc(NULL, 32)` for a cpuset buffer and fills it with an internal `sched_getaffinity`: the block's first write comes from the kernel, not from user mode, so the fault handler never sees it. malloc could return a block on a page that was not plain RW:
+- **Thread cache.** The lean malloc (`SmashFastRedirect::malloc`, smash_heap.cpp) pops a cached slot with no check. A slot that sat in the cache while its page cooled and compressed comes back on a PROT_NONE / uffd-MISSING page.
+- **Refill fallback.** `Slab::allocateBatch` (core/slab.h) takes `Span::consumeFallback` slots (core/span.h) on a COOLING or COMPRESSED page when the span has no warm slot. TAP's sparse-page exception does this on purpose.
+
+Both paths are reachable from every small-object entry point (malloc, realloc, calloc's malloc, posix_memalign, aligned_alloc, memalign, operator new). Large blocks are not affected: a cached large block is EMPTY and recommitted on reuse (measured: 0 of 6).
+
+**The fix** has two halves. Neither adds an instruction to the lean malloc or free.
+- **Refill settle.** Once the compressor has ticked, `ThreadCache::refill` calls `settleRefillBatch` (smash_heap.cpp), which calls `settleAllocPage` (compressor_thread.h) for each page of the batch:
+  1. Store the page's alloc hold (`kAllocHoldTicks` = 3).
+  2. Write-touch one byte of the block in user mode: an atomic OR of 0, seq_cst, which is also the fence. A fault restores the page.
+  3. Load the page state:
+     - not ACTIVE: settle the page under its lock (`settlePinnedLocked`), then loop;
+     - ACTIVE, but the hold was used more than once meanwhile: loop;
+     - otherwise: return.
+- **Stale lanes.** Every tick, after Phase 1 and the futex-waiter scan, the coordinator walks every thread cache (`ThreadCache::markCachedLanes`, over a registry of the caches).
+  - A non-empty lane without the stale bit gets the bit (`kStaleBit`, an atomic OR into the lane count). Its slots' pages are held for this tick and restored if they are not ACTIVE (`holdCachedRange`; tryLock; a busy page waits a tick).
+  - A lane still stale a tick later is left alone, so its pages can be compressed.
+  - The bit makes the count ≥ the lane depth, so the owner's next lean malloc or free on that lane fails its usual compare. The slow path (`refill` / `drain`) then settles every slot of the lane (`settleStaleLane`), clears the bit, and goes on.
+  - An idle thread's cache therefore does not keep its pages resident: they go cold, and the thread settles them when it comes back.
+  - A first version held cached slots' pages every tick, so they never compressed. Two macOS tests that wait for a malloc'd object to go cold failed with it: `test_sysguard_spawn_file_actions`, `test_kernel_write_mach_rcv_aux`.
+
+A held page is skipped by every transition that makes an ACTIVE page inaccessible:
+- `compressPage`, and with it the shadow and Phase B;
+- `armReadCheck`;
+- `escalateToDeepMonitoring`;
+- the Phase 3 PROT_READ arm.
+
+`compressPage`, `armReadCheck` and `flushPhase3Run` re-check the hold after their CAS, behind a seq_cst fence, and back off (Dekker). Phase 1 uses up one tick of the hold and restarts the cold streak. `SMASH_ALLOC_SETTLE=0` turns both halves off (negative control).
+
+`SmashAllocSettle.tla` models one page, one application thread and the compressor's tick.
+- Compressor: Phase 1, the scan (marks the lane stale; holds for `ScanHold` ticks), Phase 2 (CAS, re-check, protect), and Phase 3 (claim, re-check, protect).
+- Application: the refill settle loop; a lean free into the cache, only while the TAP tag is warm; the lean pop, as a load and a later store of the lane count, which drops a bit set in between (`Straddle` bounds the Phase 1 passes in between); the stale pop (settle loop first); and the kernel write.
+- `Window` bounds when the kernel write may come: 0 means before the next Phase 1 pass (pthread_getattr_np: microseconds), 1 means up to a full tick later.
+
+TLC (run with `-deadlock`, bounded by `MaxTicks` = 5; local, 8 workers):
+
+| cfg | Config | NoKernelEfault |
+|---|---|---|
+| `_master_buggy` | no settle, no hold, no scan | violated (3 states: a refill on a compressed page, then the kernel write) |
+| `_touchonly_buggy` | user-mode touch only, floor 1 | violated (9 states: touched, recompressed, written) |
+| `_nodekker_buggy` | no re-check after the CAS | violated (11 states: Phase 2 picks the page, the settle returns, the CAS lands) |
+| `_noscan_buggy` | refill settle only | violated (20 states: a cached slot's page compresses, then the pop) |
+| `_hold2_phase3_buggy` | 2-tick hold, Phase 3 | violated (16 states: one Phase 1 pass between the store and the return, a second before the write, then the Phase 3 arm) |
+| `_fixed` | the fix, floor 4 / close 2, window 1 | holds (9307 distinct states) |
+| `_floor2_window0_fixed` | the fix, floor 2 / close 1, window 0 | holds (8648) |
+| `_phase3_refill_fixed` | the fix, Phase 3, refill path, window 1 | holds (4141) |
+| `_noscanhold_fixed` | the fix without the scan's one-tick hold | holds (9548) |
+| `_floor2_window1_buggy` | residual: floor 2, window 1 | violated (15 states) |
+| `_floor1_window0_buggy` | residual: floor 1 (`SMASH_COLD_TIMEOUT_SEC=1`), window 0 | violated (10 states) |
+| `_phase3_residual_buggy` | residual: Phase 3 with the cache path | violated (10 states) |
+| `_straddle_residual_buggy` | residual: a pop preempted between its load and store of the count | violated (35 states) |
+
+`_noscanhold_fixed` holds because TAP admits a slot into a cache only on a warm page. The lane is therefore marked before that page can reach the floor. The scan's hold and its page restore cover a slot whose page cooled while it sat in the lane. Non-TAP age orders are not covered: SmashAllocScan `_notap_buggy`, below.
+
+**Residual windows** (cached-slot half only):
+- A slot freed into a lane after the scan and popped before the next scan is not settled. It can be compressed before the kernel write only:
+  - at floor ≤ close + 1 with a write a tick late (`SMASH_COLD_TIMEOUT_SEC=2`);
+  - at floor 1 even with an immediate write (`SMASH_COLD_TIMEOUT_SEC=1`);
+  - on a Phase 3 config (macOS; Linux without soft-dirty), where Phase 3 arms regardless of coldness.
+
+  With the default floor 10 / close 5 the pass count alone keeps the page uncompressed for the window.
+- A lean pop or free preempted between its load and its store of the lane count, for longer than the page takes to compress (seconds), drops the stale bit and can return a slot on a compressed page.
+- Not modeled:
+  - `SMASH_COOLING_CLOSE_TICKS` above the floor;
+  - eager fill and the cgroup early floor;
+  - kernel writes more than a tick after malloc returns.
+- Modeled in SmashAllocScan (below): the scan step by step against the owner's loads and stores, including a slot store not yet visible to the scan (safe), and non-TAP age orders (`SMASH_AGE_ORDER` ≠ 3: violated, `_notap_buggy`).
+
+`SmashAllocSettle.lean` proves the refill half with a compressor more permissive than the TLA+ one: Phase 2 may claim any unheld ACTIVE page, so the result holds for every cold floor.
+- `fixed_no_kernel_efault`: in every reachable state of the fixed refill path (3-tick hold, Dekker re-checks), with Phase 3 on or off, no kernel write before the second Phase 1 pass after malloc returns gets EFAULT. The invariant is a Bool checked by kernel evaluation over all 2 × 7680 × 16 (Phase 3, state, action) cases.
+- `master_violates`, `nodekker_violates`, `hold2_phase3_violates`: concrete traces.
+- `hold3_same_schedule_blocked`: the `hold2` schedule is not possible with the 3-tick hold.
+- Axioms: none. With a 2-tick hold, the evaluation fails.
+
+**Cost** (same host, 3 interleaved runs × 4 rounds each, load 1.7–2.6):
+- **Lean malloc/free pair.** 7.0 ns on master, 7.1 ns with the fix. Unchanged: the lane compare is still one compare.
+- **Refill-heavy loop.** 1M `malloc(48)` then 1M `free`, so a refill every 16 mallocs and blocks never touched: 20.0 ns per pair on master, 24.2 ns with the fix, 21.2 ns with `SMASH_ALLOC_SETTLE=0`.
+  - Hypothesis, not measured: most of the difference is the settle's write-touch of a block the loop never writes. An application pays that miss on its own first write anyway.
+- **RSS after 20 s idle.** 1.6M small blocks, half freed, `SMASH_COLD_TIMEOUT_SEC=2`: 28.60 / 28.65 MB (uffd, master / fix) and 28.70 / 28.73 MB (classic).
+- **Pages that stay resident.** Pages under the slots of a lane its owner uses every tick are held every tick, so they are not compressed. Idle lanes are not held.
+
+Regression test: `tests/malloc_kernel_write_test.cpp` (Linux x86-64 / aarch64). It writes each fresh block first by an inline-asm `getrandom` syscall:
+- `cache`: the main thread's cached slots after the heap went cold;
+- `refill`: a fresh thread per allocation API at the same call site;
+- `getattr`: 64 fresh threads call `pthread_getattr_np`;
+- `large`.
+
+Registered tests: `test_malloc_kernel_write{,_nouffd}`, plus `test_malloc_kernel_write_{cache,refill}{,_nouffd}_nofix_fails` (`SMASH_ALLOC_SETTLE=0`, `WILL_FAIL`).
+
+Measured on the x86-64 test host (AMD EPYC 9R14, Amazon Linux 2023, Linux 6.12), `SMASH_COLD_TIMEOUT_SEC=1`. Each cell is "uffd / classic":
+
+| case | master (8b7c7371) | `SMASH_ALLOC_SETTLE=0` | the fix (5 runs) |
+|---|---|---|---|
+| cache (lean malloc) | 128/128 / 128/128 EFAULT | 128/128 / 128/128 | 0/128 / 0/128 |
+| refill, 6 APIs | 48/576 / 48/576 (all aligned_alloc) | 48/576 / 24-48/576 | 0/576 / 0/576 |
+| pthread_getattr_np | 3/64 / 5/64 failed | 2/64 / 4-5/64 | 0/64 / 0/64 |
+| large | 0/6 / 0/6 | 0/6 / 0/6 | 0/6 / 0/6 |
+
+On master the `getattr` case first deadlocked inside `pthread_getattr_np`: its realloc was the thread's first arena lookup, which queries the stack base with `pthread_getattr_np` again (a separate bug, fixed on another branch). The test therefore does one malloc in each thread first.
+
+### The scan against the owner, step by step (SmashAllocScan)
+
+CI's ThreadSanitizer job (stress, both Linux ISAs) reported a data race on this PR: `ThreadCache::markCachedLanes` (the compressor's scan) loaded a lane's slots while the owner thread stored them with plain stores in `ThreadCache::deallocate`. The same test binary, run five times, also showed the count store in `ThreadCache::refill` racing the scan's count load. The question was whether a stale or torn read lets the scan treat a cached slot as not cached and so let its page be compressed. A later lean pop would then return the block with no settle, and the kernel's first write would get EFAULT.
+
+`SmashAllocSettle` makes the scan one atomic step on a one-slot lane. `SmashAllocScan.tla` runs it as the code does, against the owner's individual loads and stores:
+- **Scan.** Load the count (skip the lane if it is 0 or stale). OR the stale bit into the count as it is then. Load slot 0 .. n-1 and hold each slot's page.
+- **Owner.** A lean pop loads the count, then stores count - 1. A lean free loads the count, stores the slot, then stores count + 1. Refill and drain also load and later store the count. A store after the OR drops the bit.
+- **Lane.** One lane of depth 2 holds the slots of 2 blocks, each on its own page.
+- **Slot reads.** `Read` selects what a slot load returns:
+  - `"sc"`: the current value;
+  - `"weak"`: the value the scan's core sees. A slot store may stay invisible until a flush or the next Phase 1 pass, so the count can be seen first (arm64, relaxed stores);
+  - `"torn"`: as `"weak"`, or a value no store wrote.
+
+**What can happen with untorn reads (a design property, not a bug):** the scan can miss a cached slot in a tick.
+- It loads the count before a free completes, so the new slot is past n.
+- On arm64 it sees the count but not yet the slot store.
+- An owner operation that loaded the count before the OR drops the bit.
+
+All three involve a slot freed into the lane during this tick. TAP admits such a slot only while its page tag is warm (cold < close at this tick's Phase 1), and nothing else enters a lane between two scans. So the missed page is at most close - 1 cold, and the next scan sees the slot and holds it, or the owner pops it first. Phase 2 needs cold ≥ floor, so neither this tick's Phase 2 nor the next tick's can compress it.
+
+**What a torn read adds:** a slot that has been in the lane since an earlier tick, and is therefore colder, can be missed. One torn read plus one owner operation straddling the OR lose the hold for two ticks running. A lean pop then returns the block without a settle, and Phase 2 compresses it inside the kernel-write window (`_tornread_buggy`, 31 states; `torn_violates` in Lean).
+
+The plain stores made such a read possible in the C++ memory model. No torn read was observed on x86-64 in 5 Release runs (about 23M slot reads each), and none was ever reported.
+
+**The fix: every access to a lane is atomic.**
+- `ThreadCache::putSlot` / `putCount` are relaxed atomic stores, used by the lean free, refill, `drainAll` and `reset`.
+  - `refill` builds its batch in a local buffer and publishes it slot by slot.
+  - `reset` stores the counts one by one instead of a `memset`.
+- `laneCount` is an atomic load.
+- The `no_sanitize("thread")` attribute on `markCachedLanes` is gone.
+
+A relaxed load then returns a value some store wrote, so `"torn"` is excluded and `"weak"` covers every allowed outcome. On x86-64 and arm64 the stores are the same `mov` / `str` as before.
+
+**Results:**
+
+| cfg | Read | Straddle / Tap | NoKernelEfault |
+|---|---|---|---|
+| `_weak_fixed` | weak | 0 / TAP | holds (19335751 distinct states, depth 89, MaxTicks 7) |
+| `_sc_fixed` | sc | 0 / TAP | holds (4728691, depth 75, MaxTicks 7) |
+| `_tornread_buggy` | torn | 0 / TAP | violated (31 states) |
+| `_straddle_residual_buggy` | weak | 1 / TAP | violated (22 states): the documented residual (an operation preempted across a Phase 1 pass) |
+| `_notap_buggy` | weak | 0 / no TAP | violated (10 states): see below |
+
+All runs use floor 4 / close 2, hold 3, scan hold 1, window 1. The default is floor 10 / close 5.
+
+The table's runs use NB = 2 blocks. One larger run, `_weak_fixed` with NB = 3 and MaxTicks 5, on the x86-64 test host (TLC, 1 h 42 min), also holds: 3441188766 distinct states, depth 84. Its cfg is not checked in, because it would exceed `run_all.sh`'s 30-minute default timeout. To reproduce it, copy `_weak_fixed.cfg` and set `NB = 3`, `MaxTicks = 5`.
+
+**`SmashAllocScan.lean`** proves the fixed configuration (untorn reads, TAP, no operation across a Phase 1 pass, floor 4 / close 2, window 1) for unbounded ticks.
+- **Abstraction.** One tracked block, which can be any block. Every other block's operation appears only through the stale bit it may drop.
+- **Scan reads.**
+  - At the count load, if the block is in the lane with its slot store visible, the scan will read its slot this tick unless the block leaves the lane first.
+  - The scan may also hold the block's page at any time during the slot loads (an over-approximation).
+- **Settles** leave the page ACTIVE with a 2- or 3-tick hold, as `SmashAllocSettle.lean` proves.
+- **Results.**
+  - `fixed_no_kernel_efault`: an inductive invariant, checked by kernel evaluation over all 215040 × 38 (state, action) pairs.
+  - `torn_violates`: the 26-step torn trace.
+  - `fixed_same_schedule_blocked`: the same schedule is impossible with untorn reads.
+  - Axioms: none, for all three. The check runs in 42 parts and takes 382 s with Lean 4.37.1.
+
+**Not covered (found here).** Under `SMASH_AGE_ORDER` ≠ 3 (no TAP; experimental, not the default), the lean free puts a block in its lane whatever its page state. A block whose page was compressed while it was live can be freed into the cache and popped again before any scan, with no settle: `_notap_buggy`, 10 states, no race with the scan involved. Closing it needs a page check on the lean free, or the TAP cold tag set for compressed pages in every age order. Not done here.
+
+**Regression test:** `tests/test_cache_scan_race.cpp` (`test_cache_scan_race`, added to CI's ThreadSanitizer job).
+- 6 worker threads × 3 rounds churn small blocks: lean pops and pushes, refills, drains, stale-lane settles, and reuse of pooled caches.
+- 2 threads run `markCachedLanes` in a loop next to the compressor's own scan.
+- Each fresh block is written first by a `getrandom` syscall.
+- It checks that every slot value read is a block address, and that no first write gets EFAULT.
+
+On the x86-64 test host under ThreadSanitizer:
+- **#201 as pushed:** 5 of 5 runs fail with a data race (the first report each time: `ThreadCache::refill`'s count store against `markCachedLanes`' count load). `test_contention` passed 5 of 5 there; its race only showed in CI.
+- **With the fix:** 5 of 5 pass, with 4.6M to 5.1M slot reads and 1.8M kernel first writes each. `test_contention` also passes 5 of 5.
+
+Release builds pass 5 of 5 both before and after the fix: 0 bad slot values and 0 EFAULT.
+
+**Cost** (same host, 3 interleaved runs × 4 rounds, load 3.7 → 2.6, `mbench` as above):
+- Lean malloc/free pair: 6.8–7.6 ns both before and after.
+- Refill-heavy loop, steady rounds: 23.2–23.5 ns per pair both before and after.
