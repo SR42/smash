@@ -80,6 +80,9 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <sys/syscall.h>      // SYS_membarrier
 #include <linux/membarrier.h> // MEMBARRIER_CMD_*
 #include <linux/userfaultfd.h> // SMASH_UFFD
+#include <poll.h>               // struct pollfd (REMOVE-event reader)
+#include <sys/eventfd.h>        // the REMOVE-event reader's stop wake
+#include <sys/prctl.h>          // PR_SET_NAME (the REMOVE-event reader)
 #include <sys/ioctl.h>
 #ifndef UFFD_USER_MODE_ONLY
 #define UFFD_USER_MODE_ONLY 1
@@ -562,6 +565,251 @@ class CompressorThread {
     // No protection changes, no VMA splits. Pages protected PROT_NONE before
     // a fork (prot_none_) keep the classic path; the child never uses uffd.
     int uffd_ = -1;
+    // ── Discards smash does not see (UFFD_EVENT_REMOVE) ──────────────────────
+    // A raw madvise(MADV_DONTNEED / MADV_REMOVE) syscall bypasses the libc
+    // madvise interposer (the Go runtime scavenges its heap that way). On a
+    // page smash had compressed, the zap is a no-op (the page is already
+    // MISSING) and the next access restored the OLD contents where the
+    // kernel guarantees zeros. Go 1.26 skips zeroing fully scavenged spans
+    // (mheap.go initSpan, needZeroAfterSysUnused), so go-ycsb read stale
+    // heap metadata ("found pointer to free object", type confusion).
+    //
+    // External pages smash reclaims through uffd (kExtMiss) are registered on
+    // a SECOND userfaultfd, ext_uffd_, opened with UFFD_FEATURE_EVENT_REMOVE:
+    // the kernel then tells smash about every DONTNEED / REMOVE of such a
+    // range, before it zaps the pages, and blocks the madvise until a reader
+    // has read the event. (The arena stays on uffd_: smash's own decommits
+    // would otherwise each wait for the reader.) smash never madvises a
+    // kExtMiss page itself; the libc interposer path releases every page
+    // lock before its syscall. So the madvising thread never holds a page
+    // lock the reader could wait for.
+    //
+    // Protocol (model/SmashRawDiscard.tla, SmashRawDiscard.lean). The kernel
+    // queues the event and blocks the madvise (UFFDIO_COPY / ZEROPAGE / MOVE
+    // into ext_uffd_ meanwhile fail EAGAIN); the reader's read() releases it;
+    // the madvise thread then zaps the range (present PTEs freed, MISSING
+    // ones untouched) and returns, with no further signal to smash. So a
+    // "discarded?" check made before an effect (COPY, MOVE back, commit) can
+    // be overtaken by the zap, and a page smash takes custody of after the
+    // read can still be zapped later.
+    //   gate      rm_gate_, a writer-preferring rwlock. The reader holds it
+    //             exclusively from before read() until every page of the
+    //             event is flagged; each effect on a kExtMiss page runs in a
+    //             shared section together with its flag check (gateEnter /
+    //             gateExit, under the page lock; never a page lock inside).
+    //             An effect that fails EAGAIN leaves the section and retries
+    //             from the check (the reader needs the gate to release it).
+    //   reader    flags every tracked page in the range zpend_ ("the zap may
+    //             still come") and every page smash holds the contents of
+    //             (any state but ACTIVE) removed_; after releasing the gate,
+    //             settles the removed_ pages it can tryLock (zapSettleLocked;
+    //             a busy page is left to the restore that holds it).
+    //   restore   COPY of the blob (uffdCopy): if removed_, nothing is copied
+    //             and the page stays MISSING, i.e. zero (ACTIVE, zero-filled
+    //             on its next fault). zapPendingLocked settles a flagged
+    //             page early on the fault, prefetch and drain paths.
+    //   custody   a page enters smash's custody only in a shared section that
+    //             finds zpend_ clear: the snapshot commit (compressPage) and
+    //             the reclaim MOVE out (uffdMove from an ext page, also
+    //             refused if removed_). MOVE back (restoreScratchLocked) of a
+    //             removed_ page drops the frame instead.
+    //   zpend_    cleared only on observing the PTE empty, in a shared section
+    //             with the clear: a MISSING fault zero-filled (which also
+    //             clears removed_), mincore() == 0 before a snapshot, or the
+    //             libc path's zero-fill after its own madvise. If a zap is
+    //             still outstanding at that point, what smash takes custody
+    //             of later is zero plus writes made before the zap, i.e.
+    //             concurrent with the madvise, which may keep them.
+    //   removed_  cleared when custody ends: a settle (zero), a refused MOVE
+    //             or a dropped shadow. A stale flag on an ACTIVE or SHADOW
+    //             page is harmless: MOVE out refuses it (and clears it).
+    // SMASH_EXT_REMOVE=0 turns this off (external pages back on uffd_, no
+    // events): negative tests only.
+    int ext_uffd_ = -1;
+    bool ext_remove_ = false;   // ext_uffd_ has EVENT_REMOVE and a reader runs
+    std::atomic<uint8_t>* removed_ = nullptr;  // per page idx (external only)
+    std::atomic<uint8_t>* zpend_ = nullptr;    // per page idx (external only)
+    static constexpr uint32_t kGateW = 1u << 31;
+    std::atomic<uint32_t> rm_gate_{0};
+    static inline thread_local int t_gate_depth_ = 0;
+    std::atomic<uint64_t> rm_events_{0}, rm_pages_{0}, rm_zeroed_{0}, rm_deferred_{0},
+        rm_reclaim_drop_{0}, rm_cleared_{0}, rm_refused_{0};
+    static inline thread_local bool t_rm_reader_ = false;
+    pthread_t rm_thread_{};
+    // The reader runs for the object's lifetime. The process's heap object is
+    // never destroyed, but a test that owns a CompressorThread destroys it,
+    // and the reader must not outlive it (it reads ext_uffd_, the gate, the
+    // VM): ~CompressorThread sets rm_stop_, wakes the reader through
+    // rm_wake_fd_ (an eventfd it polls next to ext_uffd_) and joins it.
+    int rm_wake_fd_ = -1;
+    bool rm_joinable_ = false;
+    std::atomic<bool> rm_stop_{false};
+    bool extMiss(size_t i) const {
+        return ext_wp_ && i >= vm_->contigPages() && (ext_wp_[i] & kExtMiss);
+    }
+    // The uffd an ioctl on this page must use: ext_uffd_ for an external
+    // page registered there for MISSING faults, uffd_ otherwise (arena,
+    // scratch, uffd-wp-only external runs).
+    int fdForPage(size_t i) const { return (ext_uffd_ >= 0 && extMiss(i)) ? ext_uffd_ : uffd_; }
+    // Page index of an ext_uffd_ page, 0 otherwise.
+    size_t extIdxForAddr(const void* a) const {
+        if (ext_uffd_ < 0 || !vm_) return 0;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(a);
+        if (p >= vm::g_uffd_lo && p < vm::g_uffd_hi) return 0;
+        if (uffd_scratch_ && p >= reinterpret_cast<uintptr_t>(uffd_scratch_) &&
+            p < reinterpret_cast<uintptr_t>(uffd_scratch_) +
+                    static_cast<size_t>(kFaultSlotCount + 1 + kReclaimBatch) * kPageSize)
+            return 0;
+        const size_t i = vm_->pageIndex(p);
+        return (i != 0 && extMiss(i)) ? i : 0;
+    }
+    int fdForAddr(const void* a) const { return extIdxForAddr(a) ? ext_uffd_ : uffd_; }
+    bool removedFlag(size_t i) const {
+        return removed_ && removed_[i].load(std::memory_order_seq_cst) != 0;
+    }
+    bool zpendFlag(size_t i) const {
+        return zpend_ && zpend_[i].load(std::memory_order_seq_cst) != 0;
+    }
+    bool extGated(size_t i) const { return ext_remove_ && i != 0 && extMiss(i); }
+    static void gateRelax(unsigned spin) {
+#ifdef __linux__
+        if (spin > 64) syscall(SYS_sched_yield);
+#else
+        (void)spin;
+#endif
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield");
+#endif
+    }
+    // Shared section (re-entrant on a thread: a nested section, e.g. a fault
+    // inside one, is part of the outer one).
+    void gateEnter() {
+        if (t_gate_depth_++ > 0) return;
+        for (unsigned spin = 0;; ++spin) {
+            uint32_t v = rm_gate_.load(std::memory_order_seq_cst);
+            if (!(v & kGateW) &&
+                rm_gate_.compare_exchange_weak(v, v + 1, std::memory_order_seq_cst))
+                return;
+            gateRelax(spin);
+        }
+    }
+    void gateExit() {
+        if (--t_gate_depth_ > 0) return;
+        rm_gate_.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    bool gateNested() const { return t_gate_depth_ > 0; }
+    void gateExclusive() {  // the reader only
+        rm_gate_.fetch_or(kGateW, std::memory_order_seq_cst);
+        for (unsigned spin = 0; (rm_gate_.load(std::memory_order_seq_cst) & ~kGateW) != 0; ++spin)
+            gateRelax(spin);
+    }
+    void gateRelease() { rm_gate_.fetch_and(~kGateW, std::memory_order_seq_cst); }
+    struct GateGuard {
+        CompressorThread* t;
+        bool on;
+        GateGuard(CompressorThread* c, bool o) : t(c), on(o) { if (on) t->gateEnter(); }
+        ~GateGuard() { if (on) t->gateExit(); }
+        GateGuard(const GateGuard&) = delete;
+        GateGuard& operator=(const GateGuard&) = delete;
+    };
+    // Page lock held, removed_[i] set: settle the page for a discard the app
+    // made (or is making). A compressed page becomes the zero page; a shadow
+    // loses its blob (its frame is zapped by the discard itself; zpend_ keeps
+    // it out of custody until that is observed). Either way custody ends:
+    // removed_ cleared. A MISSING page in a fault (`missing_fault`) is
+    // zero-filled (both flags cleared).
+    void zapSettleLocked(size_t i, bool missing_fault) {
+        void* a = vm_->pageAddress(i);
+        if (!a) return;
+        const PageState st = states_->get(i);
+        if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW) {
+            if (deferred_pending_) deferred_pending_[i].store(false, std::memory_order_release);
+            if (compressed_[i].data) releaseBlob(i);
+            compressed_[i] = {};
+            const bool zp = zpendFlag(i);
+            resetExternalPageMeta(i);  // clears both flags
+            if (zp) zpend_[i].store(1, std::memory_order_seq_cst);
+            pstats::onExit(i, pstats::kShadowDiscard);
+            states_->set(i, PageState::ACTIVE);
+            rm_zeroed_.fetch_add(1, std::memory_order_relaxed);
+            if (st == PageState::COMPRESSED && prot_none_ && prot_none_[i]) {
+                // PROT_NONE (protected for a fork): make it RW; its frame was
+                // dropped, so it faults MISSING -> zero.
+                if (makeResidentPageWritable(i, a)) prot_none_[i] = 0;
+            } else if (st == PageState::COMPRESSED) {
+                // MISSING -> zero page (best effort: else zero on its fault).
+                (void)zeroFillObservedLocked(i);
+            }
+            return;
+        }
+        if (missing_fault && st == PageState::ACTIVE) zeroFillObservedLocked(i);
+    }
+    // Page lock held: a MISSING ext page is zero-filled; a successful
+    // ZEROPAGE observed the PTE empty, so both flags are cleared with it, in
+    // one shared section. EAGAIN (an event not yet read): leave the section
+    // and retry.
+    bool zeroFillObservedLocked(size_t i) {
+        void* a = vm_->pageAddress(i);
+        if (!a) return false;
+        if (!extGated(i)) return uffdResolve(a);
+#ifdef __linux__
+        for (unsigned spin = 0;; ++spin) {
+            {
+                GateGuard g(this, true);
+                struct uffdio_zeropage z{};
+                z.range.start = reinterpret_cast<uintptr_t>(a);
+                z.range.len = kPageSize;
+                if (syscall(SYS_ioctl, ext_uffd_, UFFDIO_ZEROPAGE, &z) == 0) {
+                    removed_[i].store(0, std::memory_order_seq_cst);
+                    zpend_[i].store(0, std::memory_order_seq_cst);
+                    rm_cleared_.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                if (errno != EAGAIN || gateNested() || t_rm_reader_) break;
+            }
+            gateRelax(spin);
+        }
+#endif
+        if (t_rm_reader_) return false;  // EAGAIN on the reader: MISSING, zero on fault
+        return uffdResolve(a);  // EEXIST: present (or a wp marker)
+    }
+    // Page lock held, before putting contents into page i. True if a discard
+    // covered the page: it has been settled (zero), the caller must not
+    // restore it. An optimization: uffdCopy re-checks in the gate.
+    bool zapPendingLocked(size_t i, bool missing_fault = false) {
+        if (!extGated(i)) return false;
+        if (!removedFlag(i)) {
+            if (missing_fault && states_->get(i) == PageState::ACTIVE && zpendFlag(i)) {
+                zeroFillObservedLocked(i);
+                return true;
+            }
+            return false;
+        }
+        const PageState st = states_->get(i);
+        const bool act = st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW ||
+                         (missing_fault && st == PageState::ACTIVE);
+        if (act) zapSettleLocked(i, missing_fault);
+        return act;
+    }
+    // Page lock held, before a snapshot of ACTIVE ext page i: may it enter
+    // custody? A zpend_ page may once the PTE is observed empty (mincore).
+    bool custodyAllowedLocked(size_t i) {
+        if (!extGated(i) || !zpendFlag(i)) return true;
+        void* a = vm_->pageAddress(i);
+        if (!a) return false;
+#ifdef __linux__
+        GateGuard g(this, true);
+        unsigned char v = 1;
+        if (syscall(SYS_mincore, a, kPageSize, &v) == 0 && !(v & 1)) {
+            zpend_[i].store(0, std::memory_order_seq_cst);
+            rm_cleared_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+#endif
+        return false;
+    }
     // Read by app threads (fault handler, detach / pin paths) while uffdInit
     // sets it: atomic. Set once uffd_, uffd_scratch_ and prot_none_ are in
     // place and the fd is published, before the zero-fill pass.
@@ -621,6 +869,9 @@ class CompressorThread {
     // (which uffdPrepareFork also takes) after paused_ is set.
     bool forkPending() const { return paused_.load(std::memory_order_seq_cst); }
     void noteMoveRefused(size_t i) {
+        // Custody ends (the frame stays; zpend_ keeps a pending zap's page
+        // out of custody): no removed_ left behind (see ext_uffd_).
+        if (removed_) removed_[i].store(0, std::memory_order_seq_cst);
         releaseBlob(i);
         compressed_[i] = {};
         shadow_tick_[i] = 0;
@@ -652,16 +903,49 @@ class CompressorThread {
         if (uffd_verbose_) (void)!write(2, msg, std::strlen(msg));
     }
 #ifdef __linux__
+    // Set by uffdCopy when it refused to restore a discarded page (left it
+    // MISSING, i.e. zero); read by restoreScratchLocked.
+    static inline thread_local bool t_copy_dropped_ = false;
     bool uffdCopy(void* dst, const void* src, bool exist_ok = false) {
         struct uffdio_copy c{};
         c.dst = reinterpret_cast<uintptr_t>(dst);
         c.src = reinterpret_cast<uintptr_t>(src);
         c.len = kPageSize;
         c.mode = 0;
-        for (int tries = 0; tries < 64; ++tries) {
-            if (syscall(SYS_ioctl, uffd_, UFFDIO_COPY, &c) == 0) return true;
-            if (errno != EAGAIN) break;
-            c.copy = 0;
+        t_copy_dropped_ = false;
+        if (const size_t ei = ext_remove_ ? extIdxForAddr(dst) : 0) {
+            // ext page: the check and the COPY in one shared section (see
+            // ext_uffd_). Discarded: copy nothing; the page stays MISSING and
+            // reads zero (ACTIVE: zero-filled on its next fault).
+            for (unsigned spin = 0;; ++spin) {
+                {
+                    GateGuard g(this, true);
+                    if (removedFlag(ei)) {
+                        removed_[ei].store(0, std::memory_order_seq_cst);
+                        rm_zeroed_.fetch_add(1, std::memory_order_relaxed);
+                        t_copy_dropped_ = true;
+                        // The zero page, so a kernel access (a syscall-guard
+                        // pin) finds the page present. EAGAIN: left MISSING,
+                        // zero-filled on its next fault.
+                        struct uffdio_zeropage z{};
+                        z.range.start = c.dst;
+                        z.range.len = kPageSize;
+                        if (syscall(SYS_ioctl, ext_uffd_, UFFDIO_ZEROPAGE, &z) == 0)
+                            zpend_[ei].store(0, std::memory_order_seq_cst);  // observed empty
+                        return true;
+                    }
+                    if (syscall(SYS_ioctl, ext_uffd_, UFFDIO_COPY, &c) == 0) return true;
+                    if (errno != EAGAIN || gateNested()) break;
+                    c.copy = 0;
+                }
+                gateRelax(spin);
+            }
+        } else {
+            for (int tries = 0; tries < 64; ++tries) {
+                if (syscall(SYS_ioctl, fdForAddr(dst), UFFDIO_COPY, &c) == 0) return true;
+                if (errno != EAGAIN) break;
+                c.copy = 0;
+            }
         }
         if (exist_ok && errno == EEXIST) return true;
         const int err = errno;
@@ -687,13 +971,14 @@ class CompressorThread {
         struct uffdio_zeropage z{};
         z.range.start = reinterpret_cast<uintptr_t>(page);
         z.range.len = kPageSize;
-        if (syscall(SYS_ioctl, uffd_, UFFDIO_ZEROPAGE, &z) == 0) return true;
+        const int fd = fdForAddr(page);
+        if (syscall(SYS_ioctl, fd, UFFDIO_ZEROPAGE, &z) == 0) return true;
         if (errno == EEXIST && wp_scan_) {
             // Present page, or a uffd-wp marker left by a zap: clearing wp
             // removes the marker; then zero-fill if it is really empty.
             uffdWp(page, false);
             z.zeropage = 0;
-            if (syscall(SYS_ioctl, uffd_, UFFDIO_ZEROPAGE, &z) == 0) return true;
+            if (syscall(SYS_ioctl, fd, UFFDIO_ZEROPAGE, &z) == 0) return true;
         }
         return errno == EEXIST || errno == EAGAIN;
     }
@@ -702,7 +987,7 @@ class CompressorThread {
         w.range.start = reinterpret_cast<uintptr_t>(page);
         w.range.len = len;
         w.mode = on ? UFFDIO_WRITEPROTECT_MODE_WP : 0;
-        return syscall(SYS_ioctl, uffd_, UFFDIO_WRITEPROTECT, &w) == 0;
+        return syscall(SYS_ioctl, fdForAddr(page), UFFDIO_WRITEPROTECT, &w) == 0;
     }
     // Atomically move one frame src → dst (dst must be MISSING).
     bool uffdMove(void* dst, void* src) {
@@ -711,9 +996,40 @@ class CompressorThread {
         m.src = reinterpret_cast<uintptr_t>(src);
         m.len = kPageSize;
         m.mode = 0;
+        const int fd = fdForAddr(dst);  // the destination's uffd
+        const size_t src_ext = ext_remove_ ? extIdxForAddr(src) : 0;
+        const size_t dst_ext = ext_remove_ ? extIdxForAddr(dst) : 0;
+        if (src_ext || dst_ext) {
+            // See ext_uffd_: the flag check and the MOVE in one shared
+            // section. Out of an ext page (custody begins): refused while a
+            // discard may still zap it (zpend_) or has covered it (removed_;
+            // cleared: the caller drops the shadow). Back into one: a
+            // removed_ page gets nothing (ECANCELED; the caller drops the
+            // frame and the page stays MISSING, i.e. zero).
+            for (unsigned spin = 0;; ++spin) {
+                {
+                    GateGuard g(this, true);
+                    if (src_ext && (removedFlag(src_ext) || zpendFlag(src_ext))) {
+                        removed_[src_ext].store(0, std::memory_order_seq_cst);
+                        rm_refused_.fetch_add(1, std::memory_order_relaxed);
+                        errno = ECANCELED;
+                        return false;
+                    }
+                    if (dst_ext && removedFlag(dst_ext)) {
+                        rm_reclaim_drop_.fetch_add(1, std::memory_order_relaxed);
+                        errno = ECANCELED;
+                        return false;
+                    }
+                    m.move = 0;
+                    if (syscall(SYS_ioctl, fd, UFFDIO_MOVE, &m) == 0) return true;
+                    if (errno != EAGAIN || gateNested()) return false;
+                }
+                gateRelax(spin);
+            }
+        }
         for (int tries = 0; tries < 16; ++tries) {
             m.move = 0;
-            if (syscall(SYS_ioctl, uffd_, UFFDIO_MOVE, &m) == 0) return true;
+            if (syscall(SYS_ioctl, fd, UFFDIO_MOVE, &m) == 0) return true;
             if (errno != EAGAIN) return false;
         }
         return false;
@@ -876,9 +1192,140 @@ private:
         // map it to the zero page (present pages are skipped).
         vm::uffdZeroFill(vm_->base(), committed * kPageSize);
         vm::FaultHandler::ensureInstalledIfRunning();  // own SIGBUS now
+        extUffdInit(wp_scan_);
         uffdLog(wp_scan_ ? "[smash] userfaultfd mode on (MOVE reclaim, UFFDIO_COPY restore, PAGEMAP_SCAN writes)\n"
                          : "[smash] userfaultfd mode on (MOVE reclaim, UFFDIO_COPY restore)\n");
     }
+    // The external-page uffd (see ext_uffd_). Called at the end of a
+    // successful uffdInit, before any external range is registered.
+    void extUffdInit(bool wp) {
+#ifdef __linux__
+        if (!cfg_ext_uffd_) return;
+        const char* e = std::getenv("SMASH_EXT_REMOVE");
+        const bool want_remove = !(e && e[0] == '0');
+        if (!want_remove) return;  // negative tests: external pages on uffd_, no events
+        int fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+        if (fd < 0) fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK));
+        if (fd < 0) { ext_uffd_fallback(); return; }
+        struct uffdio_api api{};
+        api.api = UFFD_API;
+        api.features = UFFD_FEATURE_SIGBUS | UFFD_FEATURE_MOVE | UFFD_FEATURE_EVENT_REMOVE |
+                       (wp ? UFFD_FEATURE_WP_ASYNC : 0);
+        if (ioctlRaw(fd, UFFDIO_API, &api) != 0) { close(fd); ext_uffd_fallback(); return; }
+        removed_ = bootstrapArray<std::atomic<uint8_t>>(vm_->totalPages(), "pp_removed");
+        zpend_ = bootstrapArray<std::atomic<uint8_t>>(vm_->totalPages(), "pp_zpend");
+        if (!removed_ || !zpend_) { close(fd); ext_uffd_fallback(); return; }
+        ext_uffd_ = fd;
+        vm::g_uffd_ext_fd.store(fd, std::memory_order_seq_cst);
+        // The reader must run before the first registration: from then on
+        // every discard madvise of a registered range waits for it.
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 128 * 1024);
+        rm_wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        const bool ok = rm_wake_fd_ >= 0 &&
+                        pthread_create(&rm_thread_, &at, removeReaderEntry, this) == 0;
+        pthread_attr_destroy(&at);
+        if (!ok) {
+            vm::g_uffd_ext_fd.store(-1, std::memory_order_seq_cst);
+            ext_uffd_ = -1;
+            close(fd);
+            if (rm_wake_fd_ >= 0) { close(rm_wake_fd_); rm_wake_fd_ = -1; }
+            ext_uffd_fallback();
+            return;
+        }
+        rm_joinable_ = true;  // joined by ~CompressorThread (stopRemoveReader)
+        ext_remove_ = true;
+#else
+        (void)wp;
+#endif
+    }
+    // No REMOVE events: external pages must not use uffd reclaim (a raw
+    // discard of a compressed page would resurrect its old contents);
+    // registerExternalRun keeps them on the classic path, where the Go
+    // runtime's own mappings are not tracked at all (external_track.h).
+    void ext_uffd_fallback() {
+        cfg_ext_uffd_ = false;
+        uffdLog("[smash] SMASH_UFFD: no UFFD_EVENT_REMOVE for external pages; classic reclaim for them\n");
+    }
+    // Stop and join the REMOVE-event reader (see rm_wake_fd_). Only for an
+    // object being destroyed: a discard madvise of a registered range waits
+    // for a reader, so a live heap must keep its reader running.
+    void stopRemoveReader() {
+#ifdef __linux__
+        if (!rm_joinable_) return;
+        rm_stop_.store(true, std::memory_order_release);
+        const uint64_t one = 1;
+        (void)!write(rm_wake_fd_, &one, sizeof(one));
+        pthread_join(rm_thread_, nullptr);
+        rm_joinable_ = false;
+        close(rm_wake_fd_);
+        rm_wake_fd_ = -1;
+#endif
+    }
+public:
+    ~CompressorThread() { stopRemoveReader(); }
+private:
+#ifdef __linux__
+    static void* removeReaderEntry(void* arg) {
+        t_rm_reader_ = true;
+        prctl(PR_SET_NAME, "smash-rmevents", 0, 0, 0);  // ps / test_stop_no_drain find it by name
+        static_cast<CompressorThread*>(arg)->removeReaderLoop();
+        return nullptr;
+    }
+    void removeReaderLoop() {
+        constexpr int kMsgs = 32;
+        constexpr int kDefer = 512;
+        struct uffd_msg msgs[kMsgs];
+        size_t defer[kDefer];
+        for (;;) {
+            struct pollfd pfd[2] = {{ext_uffd_, POLLIN, 0}, {rm_wake_fd_, POLLIN, 0}};
+            const int pr = static_cast<int>(syscall(SYS_ppoll, pfd, 2, nullptr, nullptr, 0));
+            if (rm_stop_.load(std::memory_order_acquire)) return;
+            if (pr < 0 && errno != EINTR) return;
+            if (pr <= 0 || pfd[0].revents == 0) continue;  // only the wake fd: spurious
+            // Exclusive from before the read that releases the madvising
+            // thread until every page of the event is flagged: no effect on
+            // an ext page falls between the two (see ext_uffd_). No page lock
+            // is taken in here.
+            int nd = 0;
+            gateExclusive();
+            const ssize_t n = read(ext_uffd_, msgs, sizeof(msgs));
+            if (n > 0) {
+                const int cnt = static_cast<int>(static_cast<size_t>(n) / sizeof(struct uffd_msg));
+                for (int m = 0; m < cnt; ++m) {
+                    if (msgs[m].event != UFFD_EVENT_REMOVE) continue;
+                    rm_events_.fetch_add(1, std::memory_order_relaxed);
+                    const uintptr_t lo = msgs[m].arg.remove.start & ~(uintptr_t{kPageSize} - 1);
+                    const uintptr_t hi = msgs[m].arg.remove.end;
+                    for (uintptr_t p = lo; p < hi; p += kPageSize) {
+                        const size_t i = vm_->pageIndex(p);
+                        if (i == 0 || !extMiss(i)) continue;
+                        zpend_[i].store(1, std::memory_order_seq_cst);
+                        rm_pages_.fetch_add(1, std::memory_order_relaxed);
+                        if (states_->get(i) != PageState::ACTIVE) {
+                            removed_[i].store(1, std::memory_order_seq_cst);
+                            if (nd < kDefer) defer[nd++] = i;
+                        }
+                    }
+                }
+            }
+            gateRelease();
+            // Free the blobs early. A busy page is skipped: whoever holds its
+            // lock checks removed_ in the gate (and may be waiting on an
+            // EAGAIN only a later read() can end: never block here).
+            for (int k = 0; k < nd; ++k) {
+                const size_t i = defer[k];
+                if (!locks_->tryLock(i)) {
+                    rm_deferred_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (extMiss(i) && removedFlag(i)) zapSettleLocked(i, false);
+                locks_->unlock(i);
+            }
+        }
+    }
+#endif
     // Parent, compressor paused: protect every dropped (COMPRESSED) arena page
     // PROT_NONE so a fork child (which inherits no uffd registration and would
     // read them as zero) faults into the classic SIGSEGV path instead.
@@ -1136,6 +1583,12 @@ private:
     bool restoreScratchLocked(size_t i, void* page_addr, void* scratch) {
         if (moveBack(page_addr, scratch)) return true;
         const int move_err = errno;
+        if (move_err == ECANCELED) {
+            // A discard covered the page (uffdMove): its pre-discard frame is
+            // not put back; the caller drops it, the page stays MISSING (zero).
+            removed_[i].store(0, std::memory_order_seq_cst);
+            return false;
+        }
         int copy_err = 0;
         uffd_moveback_fail_.fetch_add(1, std::memory_order_relaxed);
         constexpr int kRounds = 50;  // ~50 ms with the 1 ms backoff: ride out a transient ENOMEM
@@ -2480,6 +2933,11 @@ public:
         // Child: the inherited uffd refers to the PARENT's mm; never use it.
         if (uffd_ >= 0) { close(uffd_); uffd_ = -1; }
         vm::g_uffd_fd.store(-1, std::memory_order_seq_cst);
+        if (ext_uffd_ >= 0) { close(ext_uffd_); ext_uffd_ = -1; }
+        vm::g_uffd_ext_fd.store(-1, std::memory_order_seq_cst);
+        ext_remove_ = false;  // no reader here, and no registration (no EVENT_FORK)
+        rm_joinable_ = false;  // the parent's reader thread does not exist here
+        if (rm_wake_fd_ >= 0) { close(rm_wake_fd_); rm_wake_fd_ = -1; }
         vm::g_uffd_off.store(true, std::memory_order_release);  // uffdInit never runs again here
         uffd_mode_ = false;
         wp_scan_ = false;  // child: no uffd-wp registration (soft-dirty again)
@@ -3792,6 +4250,12 @@ private:
         } else {
             locks_->lock(page_idx);
         }
+        // An ext page a raw discard may still zap stays out of smash's
+        // custody until its PTE is seen empty (see ext_uffd_).
+        if (!custodyAllowedLocked(page_idx)) {
+            locks_->unlock(page_idx);
+            return false;
+        }
 
         // Verify still eligible and claim the page. A CAS, not get+set:
         // releaseCompressedPages() retires untouched ACTIVE pages lock-free
@@ -4393,6 +4857,18 @@ private:
         }
 
         if (deferred) {
+            // The custody commit and its zpend_ check in one shared section:
+            // a discard read since the check above aborts it (see ext_uffd_).
+            GateGuard cg(this, extGated(page_idx));
+            if (cg.on && zpendFlag(page_idx)) {
+                releaseBlob(page_idx);
+                compressed_[page_idx] = {};
+                if (page_tier_) page_tier_[page_idx] = kTierNone;
+                rm_refused_.fetch_add(1, std::memory_order_relaxed);
+                states_->set(page_idx, restore_st);
+                locks_->unlock(page_idx);
+                return false;
+            }
             if (shadow_cap_on_) {
                 shadow_budget_.fetch_sub(static_cast<int64_t>(compressed_[page_idx].alloc_size),
                                          std::memory_order_relaxed);
@@ -4992,6 +5468,10 @@ private:
         if (!locks_->tryLock(adj)) return 0;
 
         int restored_n = 0;
+        if (zapPendingLocked(adj)) {  // discarded meanwhile: settled to zero
+            locks_->unlock(adj);
+            return 0;
+        }
         if (states_->get(adj) == PageState::COMPRESSED && compressed_[adj].data) {
             void* adj_addr = vm_->pageAddress(adj);
             CompressAlgo algo = compressed_[adj].algorithm();
@@ -5195,6 +5675,11 @@ private:
         if (wp_scan_) uffdWp(page_addr, false);
         bool moved = uffdMove(scratch, page_addr);
         if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr);
+        if (!moved && errno == ECANCELED) {  // a discard may zap it: drop the shadow
+            noteMoveRefused(i);
+            releaseFaultSlot(slot);
+            return false;
+        }
         if (!moved) {
             if (uffd_move_fail_.fetch_add(1, std::memory_order_relaxed) == 0) {
                 char b[96];
@@ -5206,6 +5691,15 @@ private:
             return false;
         }
         uffd_move_ok_.fetch_add(1, std::memory_order_relaxed);
+        if (removedFlag(i)) {
+            // A discard covered the page: the frame holds pre-discard
+            // contents. Drop it; the page stays MISSING (reads zero).
+            uffdDrop(scratch);
+            discardRemovedReclaimLocked(i);
+            releaseFaultSlot(slot);
+            locks_->unlock(i);
+            return true;
+        }
         // The arena page is MISSING now: a concurrent access faults into
         // handleFault and waits for this page's lock.
         CompressAlgo algo = compressed_[i].algorithm();
@@ -5233,6 +5727,21 @@ private:
         releaseFaultSlot(slot);
         locks_->unlock(i);
         return true;
+    }
+
+    // Reclaim MOVEd out a page a discard (read after the MOVE) covered: forget
+    // the shadow, keep the page ACTIVE and MISSING (zero on the next access).
+    // Custody ends: removed_ cleared (zpend_ stays until a fault zero-fills).
+    void discardRemovedReclaimLocked(size_t i) {
+        removed_[i].store(0, std::memory_order_seq_cst);
+        releaseBlob(i);
+        compressed_[i] = {};
+        shadow_tick_[i] = 0;
+        if (page_tier_) page_tier_[i] = kTierNone;
+        cold_count_[i] = 0;
+        pstats::onExit(i, pstats::kShadowDiscard);
+        states_->set(i, PageState::ACTIVE);
+        rm_reclaim_drop_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Batched uffd reclaim of verified-idle shadow pages (all locked by the
@@ -5282,6 +5791,12 @@ private:
             }
             bool moved = uffdMove(scratch, page_addr);
             if (!moved && errno == EBUSY && unshareForMove(page_addr)) moved = uffdMove(scratch, page_addr);
+            if (!moved && errno == ECANCELED) {  // a discard may zap it: drop the shadow
+                noteMoveRefused(i);
+                if (wp_scan_) uffdWp(page_addr, true);
+                locks_->unlock(i);
+                continue;
+            }
             if (!moved) {
                 if (uffd_move_fail_.fetch_add(1, std::memory_order_relaxed) == 0) {
                     char b[96];
@@ -5295,6 +5810,11 @@ private:
             }
             used = k + 1;
             uffd_move_ok_.fetch_add(1, std::memory_order_relaxed);
+            if (removedFlag(i)) {  // see uffdReclaim; the batch madvise drops the frame
+                discardRemovedReclaimLocked(i);
+                locks_->unlock(i);
+                continue;
+            }
             engine_->decompressWithDCtx(slotDCtx(slot), compressed_[i].data,
                                         fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                         kPageSize, compressed_[i].algorithm(), lookupSizeClass(i));
@@ -5583,6 +6103,20 @@ private:
                     // Lock held; reclaimBatch() releases it.
                     rb[rbn++] = i;
                     if (rbn == kReclaimBatch) { reclaimBatch(rb, rbn); rbn = 0; }
+                    continue;
+                }
+                if (ext_remove_ && extMiss(i)) {
+                    // smash must never madvise a page on ext_uffd_ (its REMOVE
+                    // event would read as an app discard): no classic drop.
+                    removed_[i].store(0, std::memory_order_seq_cst);  // custody ends
+                    releaseBlob(i);
+                    compressed_[i] = {};
+                    shadow_tick_[i] = 0;
+                    if (page_tier_) page_tier_[i] = kTierNone;
+                    cold_count_[i] = 0;
+                    pstats::onExit(i, pstats::kShadowDiscard);
+                    states_->set(i, PageState::ACTIVE);
+                    locks_->unlock(i);
                     continue;
                 }
                 const bool uf = false;
@@ -6741,7 +7275,8 @@ private:
             reg.range.start = a0;
             reg.range.len = len;
             reg.mode = UFFDIO_REGISTER_MODE_MISSING | (wp_scan_ ? UFFDIO_REGISTER_MODE_WP : 0);
-            const bool reg_ok = syscall(SYS_ioctl, uffd_, UFFDIO_REGISTER, &reg) == 0;
+            const int rfd = ext_uffd_ >= 0 ? ext_uffd_ : uffd_;
+            const bool reg_ok = syscall(SYS_ioctl, rfd, UFFDIO_REGISTER, &reg) == 0;
             const int err = errno;
             if (reg_ok) {
                 f = kExtMiss | (wp_scan_ ? kExtWp : 0);
@@ -6751,7 +7286,10 @@ private:
             } else {
                 // EBUSY: another uffd owns it. Otherwise, without uffd-wp to
                 // fall back on, settle on the classic path for good.
-                const uint8_t g = err == EBUSY ? kExtForeign : (wp_scan_ ? 0 : kExtClassic);
+                // A Go runtime page must not fall back to classic reclaim
+                // (its raw discards would go unseen): never compress it.
+                const uint8_t g = (err == EBUSY || vm::g_go_tracked.load(std::memory_order_relaxed))
+                                      ? kExtForeign : (wp_scan_ ? 0 : kExtClassic);
                 for (size_t k = i; k < j; ++k) ext_wp_[k] = g;
             }
             vm_->unlockTracking();
@@ -6764,6 +7302,7 @@ private:
                 return kExtForeign;
             }
             ext_reg_fail_.fetch_add(1, std::memory_order_relaxed);
+            if (vm::g_go_tracked.load(std::memory_order_relaxed)) return kExtForeign;  // see above
         }
         // Classic reclaim; uffd-wp write tracking only (as before).
         if (wp_scan_) {
@@ -6793,7 +7332,8 @@ private:
     // fully resident range costs one ioctl, not one EEXIST per page.
     void zeroFillExternal(uintptr_t lo, uintptr_t hi) {
 #ifdef __linux__
-        if (pagemap_fd_ < 0) { vm::uffdZeroFillRange(lo, hi); return; }
+        const int zfd = ext_uffd_ >= 0 ? ext_uffd_ : uffd_;
+        if (pagemap_fd_ < 0) { vm::uffdZeroFillRange(lo, hi, zfd); return; }
         constexpr size_t kVec = 128;
         struct page_region vec[kVec];
         uint64_t start = lo;
@@ -6808,8 +7348,8 @@ private:
             a.category_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
             a.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
             const long n = ioctlRaw(pagemap_fd_, PAGEMAP_SCAN, &a);
-            if (n < 0) { vm::uffdZeroFillRange(start, hi); return; }
-            for (long r = 0; r < n; ++r) vm::uffdZeroFillRange(vec[r].start, vec[r].end);
+            if (n < 0) { vm::uffdZeroFillRange(start, hi, zfd); return; }
+            for (long r = 0; r < n; ++r) vm::uffdZeroFillRange(vec[r].start, vec[r].end, zfd);
             if (a.walk_end <= start) break;
             start = a.walk_end;
         }
@@ -7841,6 +8381,7 @@ private:
     // Decompress one COMPRESSED page in place (lock held). False: could not
     // make it accessible (VMA cap / busy neighbor); it stays COMPRESSED.
     bool restoreCompressedLocked(size_t i, void* page_addr) {
+        if (zapPendingLocked(i)) return true;  // discarded: zero, not the blob
         CompressAlgo algo = compressed_[i].algorithm();
         uint8_t sc = lookupSizeClass(i);
         int slot;
@@ -9412,6 +9953,15 @@ public:
             (void)!write(2, msg, sizeof(msg) - 1);
         }
         uffdInit();
+        // Go runtime mappings were tracked on the expectation of REMOVE
+        // events (external_track.h trackCaller), which did not materialize:
+        // their raw discards would go unseen. Untrack every external page
+        // (restoring none: nothing was compressed yet) and track no more of
+        // them.
+        if (vm::g_go_tracked.load(std::memory_order_acquire) && !ext_remove_) {
+            vm::g_go_unsafe.store(true, std::memory_order_release);
+            (void)detachAllExternal();
+        }
         // Auto-enabled external tracking stays on if uffd init failed after
         // the probe succeeded (pages may already be tracked; the classic path
         // handles them as with SMASH_TRACK_EXTERNAL=1); record why.
@@ -9684,6 +10234,22 @@ public:
                                      (unsigned long long)self->uffd_moveback_fail_.load(std::memory_order_relaxed),
                                      (unsigned long long)self->uffd_restore_fallback_.load(std::memory_order_relaxed));
             if (n > 0) (void)!write(2, buf, (size_t)n);
+            // Discards smash did not interpose (UFFD_EVENT_REMOVE): events,
+            // pages flagged, compressed pages zeroed instead of restored,
+            // settles skipped (page busy), frames dropped after a MOVE,
+            // zap-pending flags cleared on an empty PTE, custody refused.
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                                     "[smash stats] remove_events %s events=%llu pages=%llu zeroed=%llu deferred=%llu "
+                                     "reclaim_drop=%llu cleared=%llu refused=%llu\n",
+                                     self->ext_remove_ ? "on" : "off",
+                                     (unsigned long long)self->rm_events_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_pages_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_zeroed_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_deferred_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_reclaim_drop_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_cleared_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_refused_.load(std::memory_order_relaxed));
+            if (n > 0) (void)!write(2, buf, (size_t)n);
         }
 #endif
         {
@@ -9845,6 +10411,7 @@ public:
             // told to stop; the coordinator will exit and we'll re-walk
             // those after the join.
             if (!locks_->tryLock(i)) continue;
+            if (zapPendingLocked(i)) { locks_->unlock(i); continue; }  // discarded: zero
             PageState st = states_->get(i);
             void* page_addr = vm_->pageAddress(i);
             if (st == PageState::COMPRESSED_SHADOW && uffdPage(i)) {
@@ -11512,12 +12079,20 @@ public:
         struct uffdio_zeropage z{};
         z.range.start = reinterpret_cast<uintptr_t>(page);
         z.range.len = kPageSize;
-        if (syscall(SYS_ioctl, uffd_, UFFDIO_ZEROPAGE, &z) == 0) return true;
-        if (errno == EAGAIN) return true;  // retry the access
-        if (errno == EEXIST && wp_scan_) {  // a wp marker left by a zap
-            uffdWp(page, false);
+        for (const int fd : {ext_uffd_, uffd_}) {
+            if (fd < 0) continue;
             z.zeropage = 0;
-            return syscall(SYS_ioctl, uffd_, UFFDIO_ZEROPAGE, &z) == 0 || errno == EEXIST;
+            if (syscall(SYS_ioctl, fd, UFFDIO_ZEROPAGE, &z) == 0) return true;
+            if (errno == EAGAIN) return true;  // retry the access
+            if (errno == EEXIST && wp_scan_) {  // a wp marker left by a zap
+                struct uffdio_writeprotect w{};
+                w.range.start = reinterpret_cast<uintptr_t>(page);
+                w.range.len = kPageSize;
+                (void)syscall(SYS_ioctl, fd, UFFDIO_WRITEPROTECT, &w);
+                z.zeropage = 0;
+                return syscall(SYS_ioctl, fd, UFFDIO_ZEROPAGE, &z) == 0 || errno == EEXIST;
+            }
+            if (errno == EEXIST) return false;
         }
         return false;
 #else
@@ -11886,6 +12461,12 @@ public:
         const uint64_t rs_t0 = rstats::monoNs();
         locks_->lock(page_idx);
 
+        // A discard the app made with a raw madvise (REMOVE event): zero,
+        // never the old contents.
+        if (zapPendingLocked(page_idx, uffdFault(page_idx))) {
+            locks_->unlock(page_idx);
+            return true;
+        }
         PageState st = states_->get(page_idx);
 
         switch (st) {
@@ -12284,26 +12865,28 @@ public:
     struct UnregRun {
         CompressorThread* t;
         uintptr_t lo = 0, hi = 0;
-        void add(uintptr_t a) {
-            if (hi == a) { hi += kPageSize; return; }
+        bool ext = false;  // run registered on ext_uffd_ (kExtMiss)
+        void add(uintptr_t a, bool on_ext = false) {
+            if (hi == a && on_ext == ext) { hi += kPageSize; return; }
             flush();
-            lo = a; hi = a + kPageSize;
+            lo = a; hi = a + kPageSize; ext = on_ext;
         }
         void flush() {
-            if (hi > lo) t->uffdUnregister(lo, hi - lo);
+            if (hi > lo) t->uffdUnregister(lo, hi - lo, ext);
             lo = hi = 0;
         }
         ~UnregRun() { flush(); }
     };
-    void uffdUnregister(uintptr_t lo, size_t len) {
+    void uffdUnregister(uintptr_t lo, size_t len, bool ext = false) {
 #ifdef __linux__
-        if (uffd_ < 0) return;
+        const int fd = (ext && ext_uffd_ >= 0) ? ext_uffd_ : uffd_;
+        if (fd < 0) return;
         struct uffdio_range r{};
         r.start = lo;
         r.len = len;
-        (void)syscall(SYS_ioctl, uffd_, UFFDIO_UNREGISTER, &r);
+        (void)syscall(SYS_ioctl, fd, UFFDIO_UNREGISTER, &r);
 #else
-        (void)lo; (void)len;
+        (void)lo; (void)len; (void)ext;
 #endif
     }
 
@@ -12318,7 +12901,7 @@ public:
             if (idx == 0 || idx < contig) continue;  // not an external page
             uint8_t reg = 0;
             if (detachExternalPage(p, idx, mode, &reg)) ++n;
-            if (mode == ExtDetach::kRestore && (reg & (kExtMiss | kExtWp))) ur.add(p);
+            if (mode == ExtDetach::kRestore && (reg & (kExtMiss | kExtWp))) ur.add(p, (reg & kExtMiss) != 0);
         }
         return n;
     }
@@ -12334,7 +12917,7 @@ public:
             const uintptr_t a = reinterpret_cast<uintptr_t>(vm_->pageAddress(idx));
             uint8_t reg = 0;
             if (a && detachExternalPage(a, idx, ExtDetach::kRestore, &reg)) ++n;
-            if (reg & (kExtMiss | kExtWp)) ur.add(a);
+            if (reg & (kExtMiss | kExtWp)) ur.add(a, (reg & kExtMiss) != 0);
         }
         return n;
     }
@@ -12348,16 +12931,76 @@ public:
 #ifdef __linux__
         if (!vm_ || uffd_ < 0 || !ext_wp_ || ext_uffd_pages_.load(std::memory_order_relaxed) == 0) return;
         const size_t contig = vm_->contigPages();
+        const int zfd = ext_uffd_ >= 0 ? ext_uffd_ : uffd_;
+        // The app's madvise has returned: the kernel has zapped the range.
+        // Pages observed empty now (mincore) need no zpend_ any more; the
+        // observation and the clear in one shared section (see ext_uffd_).
+        // The libc detach (kPurge) before the madvise already ended smash's
+        // custody of every page here.
+        if (ext_remove_) {
+            constexpr size_t kChunk = 256;
+            unsigned char vec[kChunk];
+            for (uintptr_t c = start; c < end; c += kChunk * kPageSize) {
+                const uintptr_t ce = (end - c > kChunk * kPageSize) ? c + kChunk * kPageSize : end;
+                GateGuard g(this, true);
+                if (syscall(SYS_mincore, reinterpret_cast<void*>(c), ce - c, vec) != 0) continue;
+                for (uintptr_t p = c; p < ce; p += kPageSize) {
+                    const size_t idx = vm_->pageIndex(p);
+                    if (idx == 0 || !extMiss(idx) || !zpendFlag(idx)) continue;
+                    if (vec[(p - c) / kPageSize] & 1) continue;
+                    zpend_[idx].store(0, std::memory_order_seq_cst);
+                    rm_cleared_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!ext_remove_) {
+            uintptr_t lo = 0, hi = 0;
+            for (uintptr_t p = start; p < end; p += kPageSize) {
+                const size_t idx = vm_->pageIndex(p);
+                const bool miss = idx >= contig && idx != 0 && (ext_wp_[idx] & kExtMiss);
+                if (miss && hi == p) { hi += kPageSize; continue; }
+                if (hi > lo) vm::uffdZeroFillRange(lo, hi, zfd);
+                lo = hi = 0;
+                if (miss) { lo = p; hi = p + kPageSize; }
+            }
+            if (hi > lo) vm::uffdZeroFillRange(lo, hi, zfd);
+            return;
+        }
+        // Only ACTIVE pages, checked under their locks held across the fill:
+        // a page the compressor took custody of during the madvise (MISSING
+        // because smash holds its contents) must not get the zero page over
+        // it. Locks are taken with tryLock while others are held, so this
+        // never waits holding a lock; runs of up to kRun pages share one
+        // ZEROPAGE (#177).
+        constexpr int kRun = 64;
+        size_t held[kRun];
+        int nh = 0;
         uintptr_t lo = 0, hi = 0;
+        auto flush = [&] {
+            if (hi > lo) vm::uffdZeroFillRange(lo, hi, zfd);
+            for (int k = 0; k < nh; ++k) locks_->unlock(held[k]);
+            nh = 0;
+            lo = hi = 0;
+        };
         for (uintptr_t p = start; p < end; p += kPageSize) {
             const size_t idx = vm_->pageIndex(p);
             const bool miss = idx >= contig && idx != 0 && (ext_wp_[idx] & kExtMiss);
-            if (miss && hi == p) { hi += kPageSize; continue; }
-            if (hi > lo) vm::uffdZeroFillRange(lo, hi);
-            lo = hi = 0;
-            if (miss) { lo = p; hi = p + kPageSize; }
+            if (!miss) { flush(); continue; }
+            if (hi != p || nh == kRun) flush();
+            if (!locks_->tryLock(idx)) {
+                flush();
+                locks_->lock(idx);
+            }
+            if (vm_->pageIndex(p) != idx || states_->get(idx) != PageState::ACTIVE) {
+                locks_->unlock(idx);
+                flush();
+                continue;
+            }
+            if (nh == 0) lo = p;
+            held[nh++] = idx;
+            hi = p + kPageSize;
         }
-        if (hi > lo) vm::uffdZeroFillRange(lo, hi);
+        flush();
 #else
         (void)start; (void)end;
 #endif
@@ -12423,6 +13066,7 @@ public:
                 ext_wp_[idx] = 0;
             }
             if (prot_none_) prot_none_[idx] = 0;
+            if (zpend_) zpend_[idx].store(0, std::memory_order_seq_cst);  // the slot leaves tracking
             vm_->recycleExternalSlot(idx);
             locks_->unlock(idx);
             return true;
@@ -12435,6 +13079,7 @@ public:
     // registration flags, ext_wp_, describe the mapping, not the contents:
     // a purge keeps them; the untrack path clears them.)
     void resetExternalPageMeta(size_t i) {
+        if (removed_) removed_[i].store(0, std::memory_order_seq_cst);
         if (page_tier_) page_tier_[i] = kTierNone;
         if (shadow_tick_) shadow_tick_[i] = 0;
         cold_count_[i] = 0;

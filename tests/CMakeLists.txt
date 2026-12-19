@@ -336,6 +336,56 @@ if(NOT APPLE)
   set_tests_properties(test_handler_mask_fault_classic_nofix_samask_fails PROPERTIES WILL_FAIL TRUE)
 endif()
 
+# Raw madvise(DONTNEED) syscalls (the Go runtime's scavenger) on compressed
+# external pages must read zero, not the old contents (Linux: uffd REMOVE
+# events; classic reclaim: Go-executable mappings are not tracked).
+if(NOT APPLE)
+  add_executable(raw_discard_test raw_discard_test.cpp)
+  set_target_properties(raw_discard_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(raw_discard_test PRIVATE ${CMAKE_DL_LIBS})
+  add_executable(raw_discard_go_test raw_discard_test.cpp)
+  set_target_properties(raw_discard_go_test PROPERTIES CXX_STANDARD 20)
+  target_compile_definitions(raw_discard_go_test PRIVATE RAW_DISCARD_FAKE_GO=1)
+  target_link_libraries(raw_discard_go_test PRIVATE ${CMAKE_DL_LIBS})
+  function(add_raw_discard_test test_name exe mode)
+    add_test(NAME ${test_name}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" ${ARGN}
+        $<TARGET_FILE:${exe}> ${mode})
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+  endfunction()
+  add_raw_discard_test(test_raw_discard raw_discard_test uffd)
+  add_raw_discard_test(test_raw_discard_nofix_fails raw_discard_test uffd "SMASH_EXT_REMOVE=0")
+  add_raw_discard_test(test_raw_discard_go_uffd raw_discard_go_test uffd)
+  add_raw_discard_test(test_raw_discard_go_classic raw_discard_go_test untracked "SMASH_UFFD=0")
+  add_raw_discard_test(test_raw_discard_go_classic_nofix_fails raw_discard_go_test untracked
+                       "SMASH_UFFD=0" "SMASH_GO_GUARD=0")
+  set_tests_properties(test_raw_discard_nofix_fails test_raw_discard_go_classic_nofix_fails
+                       PROPERTIES WILL_FAIL TRUE)
+  # The same with a real Go program (cgo; the runtime's scavenger), if a Go
+  # toolchain is installed.
+  find_program(SMASH_GO_EXE go)
+  if(SMASH_GO_EXE)
+    set(_gosrc ${CMAKE_CURRENT_SOURCE_DIR}/go_scavenge)
+    set(_gobin ${CMAKE_CURRENT_BINARY_DIR}/go_scavenge_test)
+    add_test(NAME test_go_scavenge_build
+      COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 GOFLAGS=-mod=mod
+        GOCACHE=${CMAKE_CURRENT_BINARY_DIR}/gocache
+        ${SMASH_GO_EXE} -C ${_gosrc} build -o ${_gobin} .)
+    set_tests_properties(test_go_scavenge_build PROPERTIES FIXTURES_SETUP go_scavenge TIMEOUT 300)
+    function(add_go_scavenge_test test_name)
+      add_test(NAME ${test_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>"
+          "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" ${ARGN} ${_gobin})
+      set_tests_properties(${test_name} PROPERTIES FIXTURES_REQUIRED go_scavenge TIMEOUT 120)
+    endfunction()
+    add_go_scavenge_test(test_go_scavenge)
+    add_go_scavenge_test(test_go_scavenge_classic "SMASH_UFFD=0" "SMASH_TRACK_EXTERNAL=1")
+    add_go_scavenge_test(test_go_scavenge_nofix_fails "SMASH_EXT_REMOVE=0" "SMASH_GO_GUARD=0")
+    set_tests_properties(test_go_scavenge_nofix_fails PROPERTIES WILL_FAIL TRUE)
+  endif()
+endif()
+
 # stdio first-fill EFAULT: the lazily malloc'd stdio buffer can land on a
 # compressed page; libc's internal read() into it must not fail the stream.
 add_executable(stdio_first_fill_test stdio_first_fill_test.cpp)

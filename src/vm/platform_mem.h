@@ -119,6 +119,13 @@ inline bool uffdMoveSupported() {
 // start), checks under commit_lock_, which uffdInit holds while it publishes
 // and reads the watermark the pass covers (model/SmashUffdPublish.tla).
 inline std::atomic<int> g_uffd_fd{-1};
+// The second userfaultfd, for external pages reclaimed through uffd (opened
+// with UFFD_FEATURE_EVENT_REMOVE; CompressorThread::ext_uffd_). -1 if none.
+inline std::atomic<int> g_uffd_ext_fd{-1};
+// Go runtime mappings (external_track.h trackCaller): one was tracked; and
+// raw discards turned out not to be seen (no REMOVE events), so none may be.
+inline std::atomic<bool> g_go_tracked{false};
+inline std::atomic<bool> g_go_unsafe{false};
 inline bool g_uffd_wp = false;  // arena also registered for (async) uffd-wp
 inline uintptr_t g_uffd_lo = 0, g_uffd_hi = 0;
 inline int uffdFd() { return g_uffd_fd.load(std::memory_order_acquire); }
@@ -225,13 +232,13 @@ inline void zeroFill(int fd, uintptr_t lo, uintptr_t hi, bool stop_unregistered)
 // swap entries) are skipped. Stops at the first page that is not registered
 // with smash's uffd (ENOENT / EINVAL): the caller passes ranges it knows are
 // registered, so that only happens when the app unmapped them meanwhile.
-inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi) {
+inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi, int fd_override = -1) {
 #if defined(__linux__)
-    const int fd = uffdFd();
+    const int fd = fd_override >= 0 ? fd_override : uffdFd();
     if (fd < 0 || hi <= lo) return;
     uffd_detail::zeroFill(fd, lo, hi, true);
 #else
-    (void)lo; (void)hi;
+    (void)lo; (void)hi; (void)fd_override;
 #endif
 }
 

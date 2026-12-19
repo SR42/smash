@@ -2252,7 +2252,7 @@ SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, of
         smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
     void* ret = mmap_fn(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
-    if (vm && smash::ext::eligibleMapping(prot, flags))
+    if (vm && smash::ext::eligibleMapping(prot, flags) && smash::ext::trackCaller(__builtin_return_address(0)))
         smash::ext::registerRange(vm, ret, len);
     return ret;
 }
@@ -2267,7 +2267,7 @@ SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, 
         smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
     void* ret = mmap64_fn(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
-    if (vm && smash::ext::eligibleMapping(prot, flags))
+    if (vm && smash::ext::eligibleMapping(prot, flags) && smash::ext::trackCaller(__builtin_return_address(0)))
         smash::ext::registerRange(vm, ret, len);
     return ret;
 }
@@ -2571,7 +2571,8 @@ SMASH_VISIBLE int ioctl(int fd, unsigned long req, ...) {
     va_start(ap, req);
     void* arg = va_arg(ap, void*);
     va_end(ap);
-    if (req == UFFDIO_REGISTER && arg && fd != smash::vm::uffdFd()) {
+    if (req == UFFDIO_REGISTER && arg && fd != smash::vm::uffdFd() &&
+        fd != smash::vm::g_uffd_ext_fd.load(std::memory_order_acquire)) {
         auto* vm = smash::g_smash_vm_region;
         const auto* r = static_cast<const uffdio_register*>(arg);
         if (vm && r->range.len)

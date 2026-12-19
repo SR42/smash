@@ -21,8 +21,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <unistd.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 
 using namespace smash;
 
@@ -30,6 +34,30 @@ static CompressorThread* g_compressor = nullptr;
 
 static bool faultCallback(uintptr_t addr, void*) {
     return g_compressor && g_compressor->handleFault(addr);
+}
+
+// Threads of this process named "smash-rmevents" (the uffd REMOVE-event
+// reader; Linux: /proc/self/task/*/comm). By name, not a total count: TSan
+// starts a background thread of its own.
+static int readerThreads() {
+#ifdef __linux__
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return -1;
+    int n = 0;
+    while (struct dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char path[64], comm[32] = {};
+        snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
+        if (FILE* f = fopen(path, "r")) {
+            if (fgets(comm, sizeof(comm), f) && strncmp(comm, "smash-rmevents", 14) == 0) ++n;
+            fclose(f);
+        }
+    }
+    closedir(d);
+    return n;
+#else
+    return 0;
+#endif
 }
 
 static uint8_t pattern(size_t page, size_t off) {
@@ -81,6 +109,7 @@ int main() {
         return 1;
     }
 
+    const int readers_live = readerThreads();  // 1 where uffd REMOVE events are available
     ct.stop();
 
     int failures = 0;
@@ -110,8 +139,20 @@ int main() {
 
     fault_handler.stop();
     g_compressor = nullptr;
+    // Destroying the CompressorThread must leave none of its threads behind:
+    // the uffd REMOVE-event reader used to be detached and kept polling the
+    // freed object (TSan: a read of ext_uffd_ in removeReaderLoop racing the
+    // delete).
+    owner.reset();
+    const int readers_after = readerThreads();
+    if (readers_after != 0) {
+        fprintf(stderr, "FAIL: %d REMOVE-event reader thread(s) left after the CompressorThread was destroyed\n",
+                readers_after);
+        ++failures;
+    }
     if (failures) { fprintf(stderr, "stop_no_drain: %d failures\n", failures); return 1; }
-    fprintf(stderr, "stop_no_drain: %zu/%zu pages compressed, intact after stop() OK\n",
-            compressed, kPages);
+    fprintf(stderr, "stop_no_drain: %zu/%zu pages compressed, intact after stop() OK "
+                    "(REMOVE-event readers: %d while running, 0 after destruction)\n",
+            compressed, kPages, readers_live);
     return 0;
 }
