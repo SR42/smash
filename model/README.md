@@ -319,6 +319,54 @@ the page, as `KernelGuard` does), stacks larger than 16 pages (only the top
 `test_altstack_heap_pin_nofix_fails` (`SMASH_ALTSTACK_PIN=0`, must be
 killed).
 
+### Where the fault handler's frame lands (SmashSmallStackFault)
+A fault on a compressed page makes the kernel push a signal frame, and
+smash's handler runs on top of it: on the thread's alternate stack iff the
+handler was installed `SA_ONSTACK` and the thread has one, otherwise on the
+stack the thread is running on. A coroutine, fiber or goroutine stack is
+small and has no guard page, so a frame there overwrites the memory below
+it. On master `altStackWanted()` (src/vm/fault_handler.h) gave threads a
+64 KiB alternate stack and the handler `SA_ONSTACK` only if external tracking
+might be on: on Linux `SMASH_TRACK_EXTERNAL` != 0, on macOS only
+`SMASH_TRACK_EXTERNAL=1`. go-ycsb (Go + SQLite) at `SMASH_TRACK_EXTERNAL=0`
+died of Go heap corruption in 9 of 10 runs (0 of 4 with `SMASH_ALTSTACK=1`).
+The fix: always, unless `SMASH_ALTSTACK=0` (negative tests only).
+
+`SmashSmallStackFault.tla`: the environment (platform,
+`SMASH_TRACK_EXTERNAL`, `SMASH_ALTSTACK`) is chosen in `Init` from the cfg's
+sets; each thread runs `threadInit` (`installThreadAltStack`: a smash stack
+iff wanted and the thread has none), then in any order registers its own
+alternate stack (the sigaltstack interposers keep it), disables it (only with
+`AppMayDisable`), switches between its own stack and a small one, and faults.
+Invariants: `NoFrameOnSmallStack`, `RunningHasAltStack`, `TypeOK`.
+- `_fixed` (3 threads, both platforms, TE unset/0/1, `SMASH_ALTSTACK`
+  unset/1): no error, 8,748 distinct states, depth 13.
+- `_master_te0_linux_buggy` (go-ycsb's config): `NoFrameOnSmallStack`
+  violated (5-state trace: the thread has an alternate stack of its own, but
+  the handler is not `SA_ONSTACK`).
+- `_master_macos_buggy` (macOS default): `NoFrameOnSmallStack` violated.
+- `_master_linux_te_on_fixed` (master, TE unset or 1, 3 threads): no error,
+  2,916 distinct states (why only the TE=0 runs corrupted on Linux).
+- `_nofix_buggy` (`SMASH_ALTSTACK=0`): `NoFrameOnSmallStack` violated.
+- `_appdisable_residual_buggy`: the fix, but the app disables its thread's
+  alternate stack (`SS_DISABLE`) and then faults on a small stack:
+  `NoFrameOnSmallStack` violated. Not fixed (the app chose to have no
+  alternate stack; the interposers pass `SS_DISABLE` through).
+
+`SmashSmallStackFault.lean`, for any thread type and every interleaving (a
+step lets any set of threads take one local step each), every platform and
+TE value: `fixed_safe` (fixed `altStackWanted`, `SMASH_ALTSTACK` not 0, no app
+`SS_DISABLE`: no handler frame on a small stack; every started thread has an
+alternate stack and the handler is `SA_ONSTACK`); `master_te0_linux_corrupts`,
+`master_macos_corrupts`, `nofix_corrupts`, `appdisable_corrupts` (concrete
+traces). No axioms. Not modeled: a thread that runs app code before
+`threadInit` (one not created through alloc8's `pthread_create` interposer),
+an `mmap` or `sigaltstack` failure in `installThreadAltStack` (that thread
+then has no alternate stack), an app alternate stack too small for smash's
+handler, nested faults. Regression test: `test_small_stack_fault` (and
+`_classic` on Linux), with `test_small_stack_fault_nofix_fails`
+(`SMASH_ALTSTACK=0`, must fail).
+
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
 - `SmashShadowReclaim` — the DEFAULT deferred-reclaim lifecycle with data
@@ -570,6 +618,7 @@ stated.
 | SmashExternalRace / SmashFreePoolRace / SmashThreadCreate / SmashDeferredProtNone | unchanged code paths | ✔ |
 | SmashStackBaseQuery: prime, then the app's `pthread_getattr_np` | `SmashHeap::threadInit` → `threadStackBase()` (Linux) before the trampoline runs app code; `computeThreadStackBase`'s `computing` guard; glibc `pthread_getattr_np` holds `thread->lock` across `realloc` | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread via the priority-201 constructor; a thread created any other way still resolves lazily) |
 | SmashAltStackPin: pin new, register, unpin old | `sigaltstackPinned` (smash_heap.h) from both sigaltstack interposers; pins are `pinWaitPage` / `unpinWaitPage`; `releaseAltStackPins` in `threadCleanup` | ✔ (top 16 pages only; a thread that exits without `threadCleanup` keeps its pins: never compressed, no fault) |
+| SmashSmallStackFault: alternate stack + `SA_ONSTACK` always, unless `SMASH_ALTSTACK=0` | `altStackWanted` / `installThreadAltStack` (vm/fault_handler.h:172, 190), `SA_ONSTACK` in both sigactions (781, 878), `SmashHeap::threadInit` (smash_heap.h:2530) | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread; an app `SS_DISABLE` is a residual: `_appdisable_residual_buggy`) |
 
 ## Ranked gaps, and what covers them now
 

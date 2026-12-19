@@ -276,6 +276,33 @@ endfunction()
 add_external_patterns_test(test_external_patterns 0)             # full mode
 add_external_patterns_test(test_external_patterns_large_only 1)  # large-only
 
+# A fault on a small coroutine stack must not run smash's handler there (the
+# frame used to overwrite the memory below a goroutine stack: go-ycsb, TE=0).
+add_executable(small_stack_fault_test small_stack_fault_test.cpp)
+set_target_properties(small_stack_fault_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(small_stack_fault_test PRIVATE ${CMAKE_DL_LIBS})
+function(add_small_stack_test test_name)
+  if(APPLE)
+    set(_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  else()
+    set(_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  endif()
+  add_test(NAME ${test_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_pre}
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" ${ARGN}
+      $<TARGET_FILE:small_stack_fault_test>)
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endfunction()
+add_small_stack_test(test_small_stack_fault "SMASH_TRACK_EXTERNAL=0")
+add_small_stack_test(test_small_stack_fault_nofix_fails "SMASH_TRACK_EXTERNAL=0" "SMASH_ALTSTACK=0")
+set_tests_properties(test_small_stack_fault_nofix_fails PROPERTIES WILL_FAIL TRUE)
+if(NOT APPLE)
+  add_small_stack_test(test_small_stack_fault_classic "SMASH_TRACK_EXTERNAL=0" "SMASH_UFFD=0")
+  add_small_stack_test(test_small_stack_fault_classic_nofix_fails
+                       "SMASH_TRACK_EXTERNAL=0" "SMASH_UFFD=0" "SMASH_ALTSTACK=0")
+  set_tests_properties(test_small_stack_fault_classic_nofix_fails PROPERTIES WILL_FAIL TRUE)
+endif()
+
 # stdio first-fill EFAULT: the lazily malloc'd stdio buffer can land on a
 # compressed page; libc's internal read() into it must not fail the stream.
 add_executable(stdio_first_fill_test stdio_first_fill_test.cpp)

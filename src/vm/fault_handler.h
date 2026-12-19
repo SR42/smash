@@ -142,7 +142,21 @@ inline int aarch64FaultIsWrite(const unsigned char* p, size_t len) {
 }
 #endif
 
-// ── Per-thread alternate signal stacks (SMASH_TRACK_EXTERNAL) ───────────────
+// ── Per-thread alternate signal stacks ──────────────────────────────────────
+// Always on (SMASH_ALTSTACK=0 turns them off, for the negative test only).
+//
+// Without one, the kernel pushes the signal frame on the faulting thread's
+// current stack and smash's handler runs below it. A coroutine, fiber or Go
+// goroutine stack is small and has no guard page under it, so a fault on ANY
+// compressed page (smash's own heap included) silently overwrote the memory
+// below that stack. go-ycsb (Go + SQLite) under SMASH_TRACK_EXTERNAL=0 died of
+// Go heap corruption ("traceback did not unwind completely", "found pointer
+// to free object") in 9 of 10 runs, and in 0 of 4 with SMASH_ALTSTACK=1: a
+// goroutine touching a compressed page (e.g. Go code copying a SQLite row out
+// of C memory) ran smash's handler on its stack
+// (tests/small_stack_fault_test.cpp). The alternate stack used to be
+// installed only when external tracking might be on (below).
+//
 // With external tracking, a plain RW mmap can be a coroutine / fiber stack
 // (makecontext, boost.context, folly fibers: no MAP_STACK). While the
 // coroutine is suspended its stack is cold and gets compressed; on resume the
@@ -154,19 +168,11 @@ inline int aarch64FaultIsWrite(const unsigned char* p, size_t len) {
 // with SA_ONSTACK. Threads without an alternate stack are unaffected by
 // SA_ONSTACK; a thread whose app installs its own keeps the app's (see the
 // sigaltstack interposers, which also untrack it).
-// SMASH_ALTSTACK=0/1 decides; otherwise on iff external tracking may be on:
-// SMASH_TRACK_EXTERNAL=1, or unset on Linux (auto, decided later, possibly
-// after the first threads started; an unused 64 KiB alternate stack costs
-// address space, not RSS).
+// An unused 64 KiB alternate stack costs address space, not RSS.
 inline bool altStackWanted() {
     static const bool on = [] {
         const char* as = std::getenv("SMASH_ALTSTACK");
-        if (as) return as[0] == '1';
-#if defined(__linux__)
-        return teEnv() != 0;
-#else
-        return teEnv() == 1;
-#endif
+        return !(as && as[0] == '0');
     }();
     return on;
 }

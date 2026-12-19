@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
 extern "C" void replace_init(void* table, void** bridge) __attribute__((weak));
 
@@ -56,6 +57,13 @@ struct Table {
 };
 
 std::atomic<long> host_allocs{0}, host_frees{0};
+// Host allocations made on the main thread (the one that runs the test's
+// loops). smash's background threads also reach the host: each primes its
+// stack base at birth (SmashHeap::threadInit -> pthread_getattr_np, whose
+// small allocations the host serves in large-only mode), concurrently with
+// the loop, so the process-wide count cannot attribute an allocation to the
+// test's own malloc call.
+std::atomic<long> main_host_allocs{0};
 
 void die(const char* m) {
     (void)!write(2, m, strlen(m));
@@ -80,6 +88,7 @@ void* h_alloc(size_t align, size_t n) {
     h[2] = reinterpret_cast<uint64_t>(base);
     h[3] = len;
     host_allocs.fetch_add(1, std::memory_order_relaxed);
+    if (syscall(SYS_gettid) == getpid()) main_host_allocs.fetch_add(1, std::memory_order_relaxed);
     return user;
 }
 uint64_t* hdr(void* p) {
@@ -212,10 +221,10 @@ int main() {
     void* ptrs[kRounds][sizeof(sizes) / sizeof(sizes[0])];
     for (int r = 0; r < kRounds; ++r) {
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
-            long before = host_allocs.load();
+            long before = main_host_allocs.load();
             void* p = (r & 1) ? calloc(1, sizes[i]) : malloc(sizes[i]);
             CHECK(p != nullptr, "alloc %zu", sizes[i]);
-            if (host_allocs.load() != before) (sizes[i] <= 16384 ? small_host : large_host)++;
+            if (main_host_allocs.load() != before) (sizes[i] <= 16384 ? small_host : large_host)++;
             fill(p, sizes[i] < 4096 ? sizes[i] : 4096, static_cast<unsigned>(r * 31 + i));
             ptrs[r][i] = p;
         }
