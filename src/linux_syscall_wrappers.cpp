@@ -2377,13 +2377,15 @@ SMASH_VISIBLE int sigprocmask(int how, const sigset_t* set, sigset_t* old) {
 }
 
 // sigaltstack: signal handlers (smash's included, SA_ONSTACK) run on the
-// alternate stack, so it must never be compressed: untrack it (restoring
-// any compressed page) before the kernel starts using it.
+// alternate stack, so it must never be compressed: untrack it if it is an
+// external mapping (restoring any compressed page), and pin it while it is
+// registered if it is smash heap memory (an app's malloc'd stack: see
+// AltStackPins in smash_heap.h), before the kernel starts using it.
 SMASH_VISIBLE int sigaltstack(const stack_t* ss, stack_t* old) {
     auto* vm = smash::g_smash_vm_region;
     if (vm && ss && !(ss->ss_flags & SS_DISABLE) && ss->ss_sp && ss->ss_size)
         smash::ext::detachRange(vm, ss->ss_sp, ss->ss_size, smash::ext::kRestore);
-    return smash::vm::rawSigaltstack(ss, old);
+    return smash::sigaltstackPinned(ss, old, smash::vm::rawSigaltstack);
 }
 
 // mlock / mlock2 / mlockall: locked memory must stay resident (and may hold

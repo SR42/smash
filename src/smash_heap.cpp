@@ -1728,7 +1728,8 @@ extern "C" int smash_sigaltstack(const stack_t* ss, stack_t* old) {
     auto* vm = smash::g_smash_vm_region;
     if (vm && ss && !(ss->ss_flags & SS_DISABLE) && ss->ss_sp && ss->ss_size)
         smash::ext::detachRange(vm, ss->ss_sp, ss->ss_size, smash::ext::kRestore);
-    return reinterpret_cast<sigaltstack_fn>(smash_interpose_smash_sigaltstack.original)(ss, old);
+    return smash::sigaltstackPinned(
+        ss, old, reinterpret_cast<sigaltstack_fn>(smash_interpose_smash_sigaltstack.original));
 }
 
 // mlock / mlockall: never compress locked memory (see the Linux wrappers).

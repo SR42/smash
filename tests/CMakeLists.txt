@@ -322,6 +322,40 @@ foreach(_lo 0 1)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
 endforeach()
 
+# An alternate signal stack the app mallocs (Ruby: one per thread) went cold
+# and was compressed; the kernel then could not write smash's next fault
+# signal frame onto it and killed the process (SI_KERNEL SIGSEGV: Puma /
+# Rails 7.2). Full mode (a 16 KiB malloc is system memory in large-only
+# mode); uffd reclaim on and off on Linux. SMASH_ALTSTACK_PIN=0 is the
+# negative control (must be killed). Under libsmash_testhooks for
+# smash_test_page_state (macOS's mincore does not show a reclaimed page).
+add_executable(altstack_heap_pin_test altstack_heap_pin_test.cpp)
+set_target_properties(altstack_heap_pin_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(altstack_heap_pin_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(APPLE)
+  set(_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  set(_uffd_modes 0)
+else()
+  set(_preload "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  set(_uffd_modes 1 0)
+endif()
+foreach(_uffd ${_uffd_modes})
+  set(_name test_altstack_heap_pin)
+  if(NOT APPLE AND _uffd STREQUAL "0")
+    string(APPEND _name "_nouffd")
+  endif()
+  add_test(NAME ${_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_preload} "SMASH_UFFD=${_uffd}"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:altstack_heap_pin_test>)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 180)
+endforeach()
+add_test(NAME test_altstack_heap_pin_nofix_fails
+  COMMAND ${CMAKE_COMMAND} -E env ${_preload} "SMASH_ALTSTACK_PIN=0"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+    $<TARGET_FILE:altstack_heap_pin_test>)
+set_tests_properties(test_altstack_heap_pin_nofix_fails PROPERTIES TIMEOUT 180 WILL_FAIL TRUE)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # A thread exit that frees cached thread stacks whose DTVs (ld.so's
   # allocations) went cold: glibc reads them with every signal blocked, so a
@@ -348,6 +382,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "SMASH_RTLD_SYSTEM_ALLOC=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
       $<TARGET_FILE:thread_exit_tls_test>)
   set_tests_properties(test_thread_exit_tls_nofix_fails PROPERTIES TIMEOUT 180 WILL_FAIL TRUE)
+
+  # A thread whose first allocation happens inside glibc's own
+  # pthread_getattr_np (a Ruby thread's first act): smash's lazy stack-base
+  # query nested a second pthread_getattr_np and self-deadlocked on the
+  # thread's descriptor lock (every Puma / Rails thread hung). Watchdog: 20 s.
+  add_executable(thread_getattr_first_alloc_test thread_getattr_first_alloc_test.cpp)
+  target_link_libraries(thread_getattr_first_alloc_test PRIVATE Threads::Threads)
+  foreach(_lo 0 1)
+    add_test(NAME test_thread_getattr_first_alloc_lo${_lo}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${_lo}"
+        $<TARGET_FILE:thread_getattr_first_alloc_test>)
+    set_tests_properties(test_thread_getattr_first_alloc_lo${_lo} PROPERTIES TIMEOUT 60)
+  endforeach()
 endif()
 
 # Futex waiters outside the pthread / sem wrappers (#147): raw

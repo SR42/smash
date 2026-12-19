@@ -104,6 +104,102 @@ using WaitUnpinFn = void (*)(size_t idx);
 extern std::atomic<WaitPinFn> g_smash_wait_pin;
 extern std::atomic<WaitUnpinFn> g_smash_wait_unpin;
 
+// ── Alternate signal stack pins ─────────────────────────────────────────────
+// The kernel writes each signal frame for an SA_ONSTACK handler (smash's
+// fault handler included) onto the thread's alternate stack. That write is a
+// kernel-mode access: on a page smash compressed (uffd MISSING, or PROT_NONE
+// in the classic path) it fails, and the kernel kills the process (SIGSEGV,
+// si_code SI_KERNEL, si_addr 0) instead of running the handler, i.e. on the
+// thread's next touch of ANY compressed page. An alternate stack the app
+// mallocs lives in smash's heap, and is cold until a signal arrives: Ruby
+// mallocs one per thread (16 KiB), so every Puma / Rails process died about
+// one cold timeout after boot. The sigaltstack interposers pin the stack's
+// pages (the futex / kernel-write pin: settled resident and writable, never
+// compressed or protected while pinned) for as long as it is registered:
+// pin the new stack, register it, then unpin the previous one, so a signal
+// never finds the registered stack unpinned. At most kMax pages are pinned,
+// from the top down (frames are pushed from the top). Thread exit unpins
+// (threadCleanup). External pages are untracked instead (ext::detachRange).
+struct AltStackPins {
+    static constexpr int kMax = 16;  // 64 KiB with 4 KiB pages: smash's own alternate stack size
+    size_t idx[kMax];
+    int n;
+};
+#if defined(__linux__)
+inline __thread __attribute__((tls_model("initial-exec"))) AltStackPins t_altstack_pins;
+#else
+inline thread_local AltStackPins t_altstack_pins{};
+#endif
+// Set once any thread holds an alternate-stack pin, so thread exit touches
+// t_altstack_pins only in processes that use them (a Mach-O thread_local's
+// first access on a thread allocates).
+inline std::atomic<bool> g_altstack_pins_used{false};
+// SMASH_ALTSTACK_PIN=0 turns the pins off (the regression test's negative
+// control).
+inline bool altStackPinEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("SMASH_ALTSTACK_PIN");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+// Pin the smash pages of [sp, sp + size) into *out (out->n = 0 on entry).
+inline void pinAltStack(const void* sp, size_t size, AltStackPins* out) {
+    out->n = 0;
+    if (!altStackPinEnabled()) return;
+    VmRegion* vm = g_smash_vm_region;
+    WaitPinFn pin = g_smash_wait_pin.load(std::memory_order_acquire);
+    if (!vm || !pin || !sp || !size) return;
+    const auto lo = reinterpret_cast<uintptr_t>(sp);
+    if (lo + size < lo) return;
+    constexpr uintptr_t kMask = ~(uintptr_t{kPageSize} - 1);
+    const uintptr_t first = lo & kMask;
+    for (uintptr_t pg = (lo + size - 1) & kMask; out->n < AltStackPins::kMax; pg -= kPageSize) {
+        const uintptr_t at = pg < lo ? lo : pg;  // a byte of the stack on this page
+        if (vm->contains(at)) {
+            size_t idx = 0;
+            if (pin(at, &idx)) out->idx[out->n++] = idx;
+            // A settle can fail (VMA cap) and leave the page protected: fault
+            // it in now, in user mode (as KernelGuard does).
+            __atomic_fetch_or(reinterpret_cast<unsigned char*>(at), static_cast<unsigned char>(0),
+                              __ATOMIC_RELAXED);
+        }
+        if (pg == first) break;
+    }
+}
+inline void unpinAltStack(AltStackPins* p) {
+    WaitUnpinFn unpin = g_smash_wait_unpin.load(std::memory_order_acquire);
+    if (unpin)
+        for (int k = 0; k < p->n; ++k) unpin(p->idx[k]);
+    p->n = 0;
+}
+// The interposers' body: the caller's (already detached) stack is pinned
+// before the real sigaltstack, the previous one unpinned only once it is no
+// longer registered.
+template <typename Real>
+inline int sigaltstackPinned(const stack_t* ss, stack_t* old, Real real) {
+    const bool reg = ss && !(ss->ss_flags & SS_DISABLE) && ss->ss_sp && ss->ss_size;
+    AltStackPins fresh;
+    fresh.n = 0;
+    if (reg) pinAltStack(ss->ss_sp, ss->ss_size, &fresh);
+    const int rc = real(ss, old);
+    if (!ss) return rc;  // a query changes nothing
+    if (rc != 0) {
+        unpinAltStack(&fresh);
+        return rc;
+    }
+    if (fresh.n) g_altstack_pins_used.store(true, std::memory_order_relaxed);
+    if (fresh.n || g_altstack_pins_used.load(std::memory_order_relaxed)) {
+        unpinAltStack(&t_altstack_pins);
+        t_altstack_pins = fresh;
+    }
+    return rc;
+}
+// Thread exit: the thread's alternate stack goes away with it.
+inline void releaseAltStackPins() {
+    if (g_altstack_pins_used.load(std::memory_order_relaxed)) unpinAltStack(&t_altstack_pins);
+}
+
 // Profile-driven skip flag for external page tracking. Set by the
 // compressor when loading a profile that marks external pages as hot.
 // When true, mmap interposers skip the per-page tracking loop entirely,
@@ -2528,6 +2624,18 @@ public:
 
     void threadInit() {
         vm::installThreadAltStack();
+#if defined(__linux__)
+        // Resolve the thread's stack base now, before the thread runs any app
+        // code. Otherwise the first malloc on the thread resolves it, with
+        // pthread_getattr_np(self), and if that first malloc is the realloc
+        // glibc's own pthread_getattr_np makes for the affinity mask while it
+        // holds the thread's descriptor lock (a Ruby thread's first act,
+        // native_thread_init_stack), smash's nested pthread_getattr_np waits
+        // for that lock forever: every Puma / Rails thread hung at birth. Here
+        // the nested realloc (glibc's, inside this call) finds the
+        // reentrancy guard set and takes the no-query path.
+        (void)threadStackBase();
+#endif
         if (noThreadHooks()) return;
         if (!isCompressOnlyMode()) {
             getOrCreateThreadCache();
@@ -2549,6 +2657,7 @@ public:
     }
     void threadCleanup() {
         vm::releaseThreadAltStack();
+        releaseAltStackPins();
         if (noThreadHooks()) return;
         if (isCompressOnlyMode()) return;
         ThreadCache*& tc = currentThreadCache();

@@ -258,6 +258,67 @@ Whether `dead_bits` matches "no live slot on the page" is the page_live
 accounting, assumed here (the model's snapshot takes any subset of the pages
 with no live slot).
 
+### Stack-base query vs. glibc's pthread_getattr_np (SmashStackBaseQuery)
+`callsiteArena()` needs the thread's stack base, which smash resolved on the
+thread's first allocation with `pthread_getattr_np(pthread_self())`
+(smash_heap.h `computeThreadStackBase`). glibc's `pthread_getattr_np(u)`
+holds u's descriptor lock (`lll_lock`, not recursive) while it `realloc()`s
+the affinity mask. When that realloc is the calling thread's first
+allocation (a Ruby thread's first act: `native_thread_init_stack`), smash's
+query nests inside it and waits for the lock its own caller holds: every
+Puma / Rails 7.2 thread hung at birth. The fix resolves the base in
+`SmashHeap::threadInit` (before app code runs, holding no lock); the realloc
+glibc makes inside that query finds smash's reentrancy guard set.
+
+`SmashStackBaseQuery.tla`: two threads, their descriptor locks, the cached
+base and the guard; each thread primes (fix only) and then makes one app
+`pthread_getattr_np(u)` for any u (or, `CrossOnly`, only the other thread).
+Deadlock checking on (`CHECK-DEADLOCK`; the only terminal state is all
+done). Invariants: `NoSelfWait`, `NoHoldAndWait`, `TypeOK`.
+- `_prime_fixed`, `_prime_cross_fixed`: no error, no deadlock.
+- `_lazy_buggy`: `NoSelfWait` violated (5 states).
+- `_lazy_cross_buggy`: deadlock (each thread holds the other's lock and
+  waits for its own).
+
+`SmashStackBaseQuery.lean`, for any thread type: `reachable_inv` (with
+priming, smash's nested query is unreachable and each lock is held exactly
+by a thread at a holding step) and `progress` (every reachable state with a
+thread not done has an enabled step), propext only; `lazy_deadlock` (one
+thread, no priming, reaches a state with no enabled step; no axioms).
+Regression test: `test_thread_getattr_first_alloc_lo{0,1}` (hangs against
+master; a watchdog fails it after 20 s).
+
+### Alternate signal stacks in smash's heap (SmashAltStackPin)
+The kernel writes the frame of every `SA_ONSTACK` signal (smash's fault
+handler is installed `SA_ONSTACK`) onto the registered alternate stack; on a
+page smash compressed that kernel-mode write fails and the process is killed
+(SIGSEGV, `si_code` `SI_KERNEL`, `si_addr` 0) on the thread's next touch of
+any compressed page. An app's malloc'd alternate stack (Ruby: 16 KiB per
+thread) is smash heap memory and cold until a signal arrives; the
+sigaltstack interposers only untracked EXTERNAL ranges. They now pin the
+stack's pages (`AltStackPins`, `sigaltstackPinned` in smash_heap.h): pin the
+new stack, register it, then unpin the previous one; thread exit unpins.
+
+`SmashAltStackPin.tla`: one thread registers A, replaces it by B, disables
+it; the compressor compresses any unpinned stack at any time (malloc'd
+memory may start cold); a signal may arrive at any time.
+- `_fixed`: no error (`NoFatalSignal`, `RegisteredPinned`, `PinsReleased`).
+- `_nopin_buggy` (master): `NoFatalSignal` violated (register, compress,
+  signal).
+- `_unpinfirst_buggy` (unpin the old stack before registering the new one):
+  `NoFatalSignal` violated.
+
+`SmashAltStackPin.lean`: `reachable_safe` (fixed program: no fatal signal,
+the registered stack pinned and not compressed, all pins released at the
+end; propext only), `nopin_reaches_fatal`, `unpinfirst_reaches_fatal`
+(concrete traces, no axioms). Not modeled: more than one thread (pins are
+per-thread state; the per-page pin count is shared and saturating, as for
+futex pins), a settle that fails (VMA cap; the interposer then write-touches
+the page, as `KernelGuard` does), stacks larger than 16 pages (only the top
+16 pages are pinned). Regression test: `test_altstack_heap_pin{,_nouffd}`, with
+`test_altstack_heap_pin_nofix_fails` (`SMASH_ALTSTACK_PIN=0`, must be
+killed).
+
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
 - `SmashShadowReclaim` — the DEFAULT deferred-reclaim lifecycle with data
@@ -507,6 +568,8 @@ stated.
 | #153 one-word page lock across fork (macOS Mach port token) | vm/page_state.h:147-191 (`fork_token_`, `noteForkPrepare`) | ✔ fixed: `SmashLockToken` `_record_forker_fixed` |
 | large-block free path | `releaseCompressedPages` (12065) from core/large_alloc.h:304 `deallocate` (no lock the fork prepare takes before the store locks) | ✔ `SmashForkRestore` actor F (fork mid-free only leaks the block in the child) |
 | SmashExternalRace / SmashFreePoolRace / SmashThreadCreate / SmashDeferredProtNone | unchanged code paths | ✔ |
+| SmashStackBaseQuery: prime, then the app's `pthread_getattr_np` | `SmashHeap::threadInit` → `threadStackBase()` (Linux) before the trampoline runs app code; `computeThreadStackBase`'s `computing` guard; glibc `pthread_getattr_np` holds `thread->lock` across `realloc` | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread via the priority-201 constructor; a thread created any other way still resolves lazily) |
+| SmashAltStackPin: pin new, register, unpin old | `sigaltstackPinned` (smash_heap.h) from both sigaltstack interposers; pins are `pinWaitPage` / `unpinWaitPage`; `releaseAltStackPins` in `threadCleanup` | ✔ (top 16 pages only; a thread that exits without `threadCleanup` keeps its pins: never compressed, no fault) |
 
 ## Ranked gaps, and what covers them now
 
