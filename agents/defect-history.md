@@ -2610,6 +2610,26 @@ x86-64 VM with OpenFOAM v2606 (glibc 2.43): `blockMesh -help` under
 `SMASH_LARGE_ONLY=1` exit 139 before and 0 with the fix; a damBreak
 `interFoam` run (501 steps) ends in both modes, the system `malloc` glibc's.
 
+**What OpenFOAM's wrapper is for, and what a program loses.** It is
+OpenFOAM's `setNaN` debugging switch (`setNaN` in its `etc/controlDict`, or
+`FOAM_SETNAN` in the environment; off by default). `malloc` calls
+`__libc_malloc` and, while `Foam::sigFpe::nanActive_` is set, fills the
+block with signalling NaNs (`0x7FF4000000000000`, one for each 8 bytes of
+the size asked for), so that arithmetic on memory nobody initialised raises
+the exception `trapFpe` catches. Read from the disassembly of
+`libOpenFOAM.so` (v2606; the VM has no OpenFOAM source). **Under smash the
+switch fills nothing.** The program's own calls of `malloc` bind to
+libsmash, which comes before `libOpenFOAM.so` in the lookup order, so the
+wrapper only ever ran where smash called it as its system allocator, and
+with the fix smash does not call it. `blockMesh` on the damBreak case with
+`FOAM_SETNAN=1`: without smash the blocks the wrapper returns hold the NaN;
+with the fixed library, in both modes, `nanActive_` is 1 and the wrapper is
+not entered once between `sigFpe::set` and the program's exit. Before the
+fix it filled only what smash handed to the system allocator (by the lookup
+order; not measured). `Foam::sigFpe::fillNan`, which fills a list without
+`malloc`, is exported too; where OpenFOAM calls it was not looked at. No
+run of this branch had the switch on.
+
 **Not changed.** A library that wraps all four functions around the
 `__libc_` names is still taken for an allocator. `posix_memalign` and
 `malloc_usable_size` are asked for by their plain names, and so is
