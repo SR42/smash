@@ -2633,8 +2633,13 @@ run of this branch had the switch on.
 **Not changed.** A library that wraps all four functions around the
 `__libc_` names is still taken for an allocator. `posix_memalign` and
 `malloc_usable_size` are asked for by their plain names, and so is
-everything in the compress-only library. The OpenFOAM cases of
-[benchmarks.md](benchmarks.md) were not measured again with the fix.
+everything in the compress-only library.
+
+**What it costs.** Nothing that shows: the OpenFOAM cases of
+[benchmarks.md](benchmarks.md) were run again with the fix beside the
+library before it, in full mode, and wall time and RSS are the same.
+Large-only mode, which the fix makes possible there, is measured in the
+same place.
 
 **Why nothing caught it.** No test put a library that defines `malloc`
 between libsmash and libc, and the OpenFOAM runs of this branch were in full

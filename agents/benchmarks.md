@@ -267,7 +267,7 @@ Cases, all from OpenFOAM's tutorials:
 
 Two things about upstream master decide how its columns read:
 
-- **Master as it stands dies at the start of every OpenFOAM program** (SIGSEGV, stack overflow). `libOpenFOAM.so` defines `malloc` as a wrapper around `__libc_malloc`. `SystemAllocFns::resolve()` takes `dlsym(RTLD_NEXT, "malloc")`, which is that wrapper; libsmash exports `__libc_malloc` too, so the wrapper calls back into smash, and master routes the call to the system allocator again (the caller on record is still glibc's stdio site): `systemCallerMalloc` -> OpenFOAM's `malloc` -> libsmash's `__libc_malloc` -> `systemCallerMalloc`. The "master" runs are master with one change, `resolve()` asking for `__libc_malloc`, `__libc_free`, `__libc_calloc` and `__libc_realloc` first. **This branch had the same defect when these runs were made** (`c2f1a7c`; fixed since, [defect-history.md](defect-history.md), `test_malloc_wrapper*`). On that VM it died under `SMASH_LARGE_ONLY=1` (every small allocation goes to the system allocator there) and ran in full mode, which is the mode of every figure here. In full mode the wrapper took the system allocator's blocks back into the arena instead: with a test program linked to such a wrapper, a stream's buffer under that library was in smash's arena, and glibc's with the fix (not looked at in the OpenFOAM runs themselves, and the cases were not run again with the fix). The same fix for upstream master is on the branch `fix/system-malloc-wrapper`, cut from it.
+- **Master as it stands dies at the start of every OpenFOAM program** (SIGSEGV, stack overflow). `libOpenFOAM.so` defines `malloc` as a wrapper around `__libc_malloc`. `SystemAllocFns::resolve()` takes `dlsym(RTLD_NEXT, "malloc")`, which is that wrapper; libsmash exports `__libc_malloc` too, so the wrapper calls back into smash, and master routes the call to the system allocator again (the caller on record is still glibc's stdio site): `systemCallerMalloc` -> OpenFOAM's `malloc` -> libsmash's `__libc_malloc` -> `systemCallerMalloc`. The "master" runs are master with one change, `resolve()` asking for `__libc_malloc`, `__libc_free`, `__libc_calloc` and `__libc_realloc` first. **This branch had the same defect when these runs were made** (`c2f1a7c`; fixed since, [defect-history.md](defect-history.md), `test_malloc_wrapper*`). On that VM it died under `SMASH_LARGE_ONLY=1` (every small allocation goes to the system allocator there) and ran in full mode, which is the mode of every figure here. In full mode the wrapper took the system allocator's blocks back into the arena instead: the buffer OpenFOAM's `blockMesh` gets for its standard output was in smash's arena under that library and is glibc's with the fix (`smash_in_arena` asked in the debugger: 1 and 0). The cases were run again with the fix on 2026-12-19, below: in full mode nothing moves. The same fix for upstream master is on the branch `fix/system-malloc-wrapper`, cut from it.
 - **Under master part of the solver's memory is glibc's.** Its versioned `operator new` entries do not record their caller (this branch's do, `ALLOC8_SET_CALLER_RA`; [defect-history.md](defect-history.md)), so a `new[]` that follows an `fopen` is routed as a stdio allocation: in the debugger a 17.7 MB `new[]` from `polyMesh`'s constructor sits in `systemCallerMalloc` with `fopen64+31` as its caller. Resident in glibc's `[heap]` after a minute of the solver: 357 of 648 MiB on motorBike and 612 of 3,495 MiB on rotorDisk under master, nothing under this branch. Master was not rerun with that corrected.
 
 Medians; percentages against stock glibc. "THP + 40 s" is `SMASH_THP=1 SMASH_COLD_TIMEOUT_SEC=40` (master has no `SMASH_THP`); "glibc THP" is `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`; "run cache" is `SMASH_RUN_CACHE_MIB=128`.
@@ -331,6 +331,65 @@ What they say:
 - **The mesher** costs the same time under both libraries; master holds 24 % more memory than glibc there and the branch 24 % less.
 
 Not measured: more than two runs of the three long cases; master with its `operator new` entries corrected; a parallel (MPI) run, which that VM's CPU cannot start; arm64. From the second mesher round on, another user's job held one of the four CPUs (the damBreak table, the run-cache rows and the last motorBike row were measured beside it); glibc's third motorBike run is from that period.
+
+### The cases again with the malloc-wrapper fix, and large-only mode (2026-12-19)
+
+The same VM, cases, runner and build type, a day later. "Branch" and "master" are now the two with the fix ([defect-history.md](defect-history.md); for master the branch `fix/system-malloc-wrapper`, which for OpenFOAM resolves the same four functions as the change the master rows above were measured with). "Branch before the fix" is `c2f1a7c` again, the library of the tables above, as the control for the day. Large-only is `SMASH_LARGE_ONLY=1`, which started no OpenFOAM program before the fix. All 96 runs ended with status 0 and each case printed the same last residuals in every run. Another user's job held one of the four CPUs when the queue started and was gone when it ended, four hours later; when it stopped was not recorded. The order was rotated within each round, so the rows of a table met the same conditions.
+
+rotorDisk, 2 runs each:
+
+| Run | Wall s | | s / iteration | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|---|
+| glibc | 479.6 | | 15.77 | 63 | 69 | 3835 | | 4837 | |
+| branch before the fix | 579.1 | +20.7 % | 19.09 | 202 | 182 | 2892 | -24.6 % | 3877 | -19.8 % |
+| branch | 583.4 | +21.6 % | 19.21 | 209 | 181 | 2897 | -24.5 % | 3887 | -19.6 % |
+| branch, large-only | 585.8 | +22.1 % | 19.30 | 212 | 180 | 3163 | -17.5 % | 4129 | -14.6 % |
+| master | 620.8 | +29.4 % | 20.54 | 217 | 153 | 3508 | -8.5 % | 4381 | -9.4 % |
+| master, large-only | 622.6 | +29.8 % | 20.63 | 215 | 153 | 3515 | -8.3 % | 4465 | -7.7 % |
+
+motorBike solver, 2 runs each:
+
+| Run | Wall s | | s / iteration | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|---|
+| glibc | 419.6 | | 0.833 | 20 | 18 | 796 | | 911 | |
+| branch before the fix | 589.9 | +40.6 % | 1.175 | 237 | 199 | 570 | -28.3 % | 796 | -12.6 % |
+| branch | 586.0 | +39.7 % | 1.166 | 230 | 199 | 572 | -28.1 % | 801 | -12.1 % |
+| branch, large-only | 582.8 | +38.9 % | 1.160 | 224 | 198 | 653 | -17.9 % | 793 | -12.9 % |
+| master | 424.4 | +1.1 % | 0.842 | 25 | 21 | 763 | -4.1 % | 877 | -3.8 % |
+| master, large-only | 424.4 | +1.1 % | 0.843 | 24 | 21 | 779 | -2.1 % | 894 | -1.8 % |
+
+Every configuration's second run was 4 to 5 % slower than its first here (glibc 412 and 427 s, the branch 579 and 593 s).
+
+motorBike mesher, 2 runs each:
+
+| Run | Wall s | | sys s | Faults (M) | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|---|---|
+| glibc | 122.5 | | 1.4 | 1.3 | 531 | | 843 | |
+| branch before the fix | 147.2 | +20.2 % | 21 | 17 | 413 | -22.1 % | 703 | -16.7 % |
+| branch | 146.3 | +19.5 % | 21 | 17 | 415 | -21.8 % | 701 | -16.8 % |
+| branch, large-only | 145.0 | +18.4 % | 19 | 17 | 444 | -16.4 % | 756 | -10.3 % |
+| master | 146.3 | +19.5 % | 19 | 10 | 666 | +25.6 % | 967 | +14.8 % |
+| master, large-only | 145.8 | +19.1 % | 16 | 9.1 | 623 | +17.4 % | 886 | +5.1 % |
+
+damBreak, 10 runs each:
+
+| Run | Wall s | | Mean RSS MiB | | Peak RSS MiB | |
+|---|---|---|---|---|---|---|
+| glibc | 3.1 | | 60 | | 66 | |
+| branch before the fix | 3.0 | -0.7 % | 63 | +5.3 % | 69 | +4.6 % |
+| branch | 3.0 | -0.5 % | 63 | +5.2 % | 69 | +4.5 % |
+| branch, large-only | 3.2 | +3.4 % | 63 | +4.1 % | 68 | +3.3 % |
+| master | 3.2 | +3.6 % | 66 | +10.3 % | 70 | +6.6 % |
+| master, large-only | 3.1 | +2.5 % | 65 | +8.4 % | 69 | +5.6 % |
+
+What they say:
+
+- **The fix changes no figure in full mode.** Beside the library before it, wall time is within 0.8 % and mean RSS within 0.5 % on every case, inside what two runs of one configuration differ by. What it moves there is the stream buffers and the loader's blocks.
+- **Large-only mode costs the branch the same time as full mode and saves a quarter to a third less**: mean RSS 17.5 % under glibc against 24.5 % on rotorDisk, 17.9 against 28.1 on the motorBike solver, 16.4 against 21.8 on the mesher. The page faults are the same in both modes (180 M and 181 M on rotorDisk, 198 M and 199 M on motorBike).
+- **Master reads the same in both modes**, and as it did a day earlier: 29 % over glibc on rotorDisk for 8 % less memory, level with glibc on the motorBike solver, and more memory than glibc on the mesher (25.6 % more in full mode, 17.4 % in large-only).
+- **The percentages are against the day's glibc**, which was faster than the day before on the motorBike solver (420 s against 437) and the mesher (122.5 against 133.8), slower on rotorDisk (480 against 466). The libraries' own times moved less: the branch before the fix took 566, 573 and 153 s then and 579, 590 and 147 s now. So the branch's 40 % over glibc on the motorBike solver and the table above's 31 % are one library on two days.
+
+Not measured with the fix: the rows with huge pages, a 40 s cold floor or the run cache; more than two runs of the long cases.
 
 ## Benchmark Result Provenance
 
