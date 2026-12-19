@@ -2376,6 +2376,52 @@ SMASH_VISIBLE int sigprocmask(int how, const sigset_t* set, sigset_t* old) {
     return real_sigprocmask(how, set, old);
 }
 
+// sigaction: the same rule for the mask a handler runs with. The kernel adds
+// sa_mask to the thread's mask while the handler runs, so a handler installed
+// with SIGSEGV / SIGBUS in sa_mask that touches a compressed page is killed
+// exactly like a thread that blocked them: Go installs every handler with a
+// full sa_mask (through cgo's _cgo_sigaction -> sigaction), and its SIGURG
+// preemption handler reads the M struct, which lives in the Go heap. go-ycsb
+// (SQLite through cgo) died of SIGBUS (uffd, exit 135) or SIGSEGV (classic)
+// there. Only sa_mask is changed; the kernel still blocks the handled signal
+// itself unless SA_NODEFER. signal(), sigset() and bsd_signal() call glibc's
+// internal __sigaction with a mask of at most the signal itself, so they need
+// no wrapper (measured on glibc 2.34: no call reaches an interposed
+// sigaction; signal()/bsd_signal() install {sig}, sigset() {}). glibc exports sigaction as a weak alias of __sigaction, which
+// is the fallback while dlsym can't be called.
+extern "C" int __sigaction(int, const struct sigaction*, struct sigaction*) __attribute__((weak));
+namespace smash::sigwrap {
+// SMASH_SIGACTION_MASK=0 keeps the app's sa_mask as given (negative test only).
+inline bool sigactionMaskEnabled() {
+    static const bool on = [] {
+        const char* e = getenv("SMASH_SIGACTION_MASK");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+inline const struct sigaction* keepFaultSignalsInMask(const struct sigaction* act,
+                                                      struct sigaction* copy) {
+    if (!act || !sigactionMaskEnabled()) return act;
+    if (sigismember(&act->sa_mask, SIGSEGV) != 1 && sigismember(&act->sa_mask, SIGBUS) != 1)
+        return act;
+    *copy = *act;
+    sigdelset(&copy->sa_mask, SIGSEGV);
+    sigdelset(&copy->sa_mask, SIGBUS);
+    return copy;
+}
+}  // namespace smash::sigwrap
+
+SMASH_VISIBLE int sigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    using fn_t = int(*)(int, const struct sigaction*, struct sigaction*);
+    SMASH_LAZY_RESOLVE(fn_t, sigaction);
+    struct sigaction copy;
+    act = smash::sigwrap::keepFaultSignalsInMask(act, &copy);
+    if (real_sigaction) return real_sigaction(sig, act, old);
+    if (__sigaction) return __sigaction(sig, act, old);
+    errno = ENOSYS;
+    return -1;
+}
+
 // sigaltstack: signal handlers (smash's included, SA_ONSTACK) run on the
 // alternate stack, so it must never be compressed: untrack it if it is an
 // external mapping (restoring any compressed page), and pin it while it is

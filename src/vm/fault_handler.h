@@ -267,6 +267,73 @@ class FaultHandler {
     // once in start()/ensureInstalled() and consult the cached bools only.
     static inline bool sigtrace_enabled_ = false;
     static inline bool dump_crash_bt_enabled_ = false;
+    // SMASH_FAULT_MASK=0: run the handler with an empty sa_mask as before
+    // (negative test only). Cached in start().
+    static inline bool fault_mask_enabled_ = true;
+
+    // Signals that may interrupt smash's handler: the synchronous ones
+    // (smash's own handler relies on SA_NODEFER re-entry for SIGSEGV/SIGBUS
+    // raised by a decompression; the rest must keep their default fatal
+    // behaviour) and glibc's internal SIGCANCEL / SIGSETXID, which glibc
+    // never lets anyone block.
+    static void addUnblockable(sigset_t* s) {
+        sigdelset(s, SIGSEGV);
+        sigdelset(s, SIGBUS);
+        sigdelset(s, SIGILL);
+        sigdelset(s, SIGFPE);
+        sigdelset(s, SIGTRAP);
+        sigdelset(s, SIGABRT);
+#ifdef SIGSYS
+        sigdelset(s, SIGSYS);
+#endif
+#ifdef __linux__
+        sigdelset(s, 32);
+        sigdelset(s, 33);
+#endif
+    }
+    // sa_mask for smash's SIGSEGV/SIGBUS handler: every asynchronous signal
+    // is held off while smash services a fault. With an empty mask an app
+    // handler ran nested inside smash's: Go's SIGURG (preemption) handler,
+    // which runs with every signal blocked, interrupted restorePageContents
+    // and touched another compressed page, and the kernel killed the process
+    // (go-ycsb, classic reclaim, core in runtime.adjustSignalStack above
+    // smash::Spinlock::lockSlow). A nested handler could also re-enter smash
+    // while it holds a lock that the nested fault needs. Held-off signals
+    // are delivered when smash's handler returns.
+    static void handlerMask(sigset_t* s) {
+        if (!fault_mask_enabled_) {
+            sigemptyset(s);
+            return;
+        }
+        sigfillset(s);
+        addUnblockable(s);
+    }
+    // Before calling a chained app handler: give it the mask the kernel
+    // would have (the interrupted context's mask plus the handler's
+    // sa_mask), not smash's, so that an app handler that leaves by longjmp
+    // does not leave every asynchronous signal blocked. The fault signals
+    // stay unblocked (see the sigprocmask wrappers).
+    static void enterChainedMask(const struct sigaction* old, void* ucontext) {
+        if (!fault_mask_enabled_) return;
+        sigset_t m = old->sa_mask;
+        if (ucontext) {
+            const sigset_t& uc = static_cast<ucontext_t*>(ucontext)->uc_sigmask;
+#if defined(__linux__)
+            sigorset(&m, &m, &uc);
+#else
+            m |= uc;
+#endif
+        }
+        sigdelset(&m, SIGSEGV);
+        sigdelset(&m, SIGBUS);
+#ifdef __linux__
+        sigdelset(&m, 32);
+        sigdelset(&m, 33);
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &m, nullptr, _NSIG / 8);
+#else
+        pthread_sigmask(SIG_SETMASK, &m, nullptr);
+#endif
+    }
 
     // Detect signals that were synthesized by user-space (raise(),
     // pthread_kill(), kill(), tgkill()) rather than from a real memory
@@ -449,8 +516,8 @@ class FaultHandler {
         // the app's handler or SIG_DFL.
         if (!isKernelFault(info)) {
             switch (kind) {
-            case kChainInfo: old->sa_sigaction(sig, info, ucontext); break;
-            case kChainPlain: old->sa_handler(sig); break;
+            case kChainInfo: enterChainedMask(old, ucontext); old->sa_sigaction(sig, info, ucontext); break;
+            case kChainPlain: enterChainedMask(old, ucontext); old->sa_handler(sig); break;
             case kChainIgn: break;  // ignored, as it would have been without smash
             case kChainDfl: terminateWithSignal(sig);  // the sender asked for termination
             }
@@ -490,8 +557,8 @@ class FaultHandler {
         }
 
         switch (kind) {
-        case kChainInfo: old->sa_sigaction(sig, info, ucontext); break;
-        case kChainPlain: old->sa_handler(sig); break;
+        case kChainInfo: enterChainedMask(old, ucontext); old->sa_sigaction(sig, info, ucontext); break;
+        case kChainPlain: enterChainedMask(old, ucontext); old->sa_handler(sig); break;
         // SIG_IGN on a synchronous fault would re-execute the faulting
         // instruction forever; the kernel kills in that case too.
         case kChainIgn:
@@ -764,6 +831,8 @@ public:
         sigtrace_enabled_ = st && st[0] == '1';
         const char* bt = std::getenv("SMASH_DUMP_CRASH_BT");
         dump_crash_bt_enabled_ = bt && bt[0] == '1';
+        const char* fm = std::getenv("SMASH_FAULT_MASK");
+        fault_mask_enabled_ = !(fm && fm[0] == '0');
 
 #ifdef __APPLE__
         const char* mach_env = std::getenv("SMASH_USE_MACH_EXCEPTIONS");
@@ -779,7 +848,7 @@ public:
         struct sigaction sa{};
         sa.sa_sigaction = signalHandler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | (altStackWanted() ? SA_ONSTACK : 0);
-        sigemptyset(&sa.sa_mask);
+        handlerMask(&sa.sa_mask);
 
         // A fork child restarting its compressor calls start() again with
         // our handler still installed (inherited): keep the saved previous
@@ -876,7 +945,7 @@ public:
         struct sigaction sa{};
         sa.sa_sigaction = signalHandler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | (altStackWanted() ? SA_ONSTACK : 0);
-        sigemptyset(&sa.sa_mask);
+        handlerMask(&sa.sa_mask);
         if (need_reinstall) sigaction(SIGSEGV, &sa, &old_sigsegv_);
         if (bus_reinstall) sigaction(SIGBUS, &sa, &old_sigbus_);
     }

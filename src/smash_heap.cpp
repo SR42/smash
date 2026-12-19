@@ -1719,6 +1719,31 @@ extern "C" int smash_sigprocmask(int how, const sigset_t* set, sigset_t* old) {
         how, keepFaultSignals(how, set, &copy), old);
 }
 
+// sigaction: never let a handler's sa_mask block SIGSEGV/SIGBUS either (a
+// handler that touches a compressed page would be killed). Same as the
+// Linux wrapper (linux_syscall_wrappers.cpp); SMASH_SIGACTION_MASK=0 keeps
+// the mask as given (negative test only). libSystem's signal() and sigset()
+// do not call through this interposer (measured on macOS 26: a
+// DYLD_INSERT_LIBRARIES interposer of sigaction sees no call from them), but
+// they install an empty sa_mask, so they need no wrapper.
+using sigaction_fn = int(*)(int, const struct sigaction*, struct sigaction*);
+extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct sigaction* old);
+SMASH_INTERPOSE(smash_sigaction, sigaction);
+extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    static const bool on = [] {
+        const char* e = getenv("SMASH_SIGACTION_MASK");
+        return !(e && e[0] == '0');
+    }();
+    struct sigaction copy;
+    if (on && act && (sigismember(&act->sa_mask, SIGSEGV) || sigismember(&act->sa_mask, SIGBUS))) {
+        copy = *act;
+        sigdelset(&copy.sa_mask, SIGSEGV);
+        sigdelset(&copy.sa_mask, SIGBUS);
+        act = &copy;
+    }
+    return reinterpret_cast<sigaction_fn>(smash_interpose_smash_sigaction.original)(sig, act, old);
+}
+
 // sigaltstack: never compress an alternate signal stack (handlers, smash's
 // SA_ONSTACK one included, run on it). Same as the Linux wrapper.
 using sigaltstack_fn = int(*)(const stack_t*, stack_t*);

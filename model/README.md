@@ -619,6 +619,7 @@ stated.
 | SmashStackBaseQuery: prime, then the app's `pthread_getattr_np` | `SmashHeap::threadInit` → `threadStackBase()` (Linux) before the trampoline runs app code; `computeThreadStackBase`'s `computing` guard; glibc `pthread_getattr_np` holds `thread->lock` across `realloc` | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread via the priority-201 constructor; a thread created any other way still resolves lazily) |
 | SmashAltStackPin: pin new, register, unpin old | `sigaltstackPinned` (smash_heap.h) from both sigaltstack interposers; pins are `pinWaitPage` / `unpinWaitPage`; `releaseAltStackPins` in `threadCleanup` | ✔ (top 16 pages only; a thread that exits without `threadCleanup` keeps its pins: never compressed, no fault) |
 | SmashSmallStackFault: alternate stack + `SA_ONSTACK` always, unless `SMASH_ALTSTACK=0` | `altStackWanted` / `installThreadAltStack` (vm/fault_handler.h:172, 190), `SA_ONSTACK` in both sigactions (781, 878), `SmashHeap::threadInit` (smash_heap.h:2530) | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread; an app `SS_DISABLE` is a residual: `_appdisable_residual_buggy`) |
+| SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
 
 ## Ranked gaps, and what covers them now
 
@@ -977,3 +978,36 @@ Regression test: `tests/guard_settle_retry_test.cpp`, `test_guard_settle_retry_{
 | `window` (full, large-only, classic) | FAIL: private frame 1 | PASS: 0 |
 | `own_buffer` (the caller's own PROT_READ page, settle failing; `read` from `/dev/zero` into it) | PASS | PASS (no EFAULT) |
 | `window_write_touch` (`SMASH_SYSGUARD_RESETTLE=0`, the old write; must find the frame) | n/a | PASS (frame 1) |
+
+## Signal handler masks vs. compressed pages (SmashHandlerMask)
+
+A synchronous fault on a thread that has SIGSEGV/SIGBUS blocked cannot be handled: the kernel forces the default action and kills the process. smash already strips the fault signals from `sigprocmask` / `pthread_sigmask`, but the kernel also adds a handler's `sa_mask` to the thread mask while the handler runs (and the signal itself, unless `SA_NODEFER`). Found with go-ycsb (Go + SQLite through cgo): Go installs every handler through `_cgo_sigaction` -> `sigaction` with `sa_mask` = all signals, and its SIGURG preemption handler reads the M struct in the (externally tracked) Go heap.
+- uffd: SIGBUS while blocked, exit 135 (core: SIGBUS BUS_ADRERR at a Go heap address).
+- classic (`SMASH_EXT_UFFD=0`): 2 of 3 runs rc=139. The core has SIGURG nested inside smash's own SIGSEGV handler (`restorePageContents` -> `Spinlock::lockSlow`): smash's handler ran with an empty `sa_mask` and `SA_NODEFER`, and Go's handler then touched a PROT_NONE M struct.
+
+The fix has three parts, each a flag of the model:
+- `SigactionFix`: the `sigaction` wrapper (Linux, exported through the version script) / `smash_sigaction` (macOS interposer) removes SIGSEGV/SIGBUS from an application's `sa_mask`. `SMASH_SIGACTION_MASK=0` turns it off (negative tests). `signal()`, `sigset()` and `bsd_signal()` need no wrapper: measured, they do not call through an interposed `sigaction` (glibc 2.34; macOS 26), and they install `{sig}` or `{}`.
+- `FaultMaskFix`: smash's own handler runs with every asynchronous signal blocked (`handlerMask`: full set minus SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS and glibc's 32/33). `SMASH_FAULT_MASK=0` restores the empty mask.
+- `ChainMask`: before calling a chained application handler, the mask is set to the kernel's (`uc_sigmask | old->sa_mask`) minus SIGSEGV/SIGBUS (`enterChainedMask`), so an application handler that leaves by `longjmp` does not leave every signal blocked.
+
+`SmashHandlerMask.tla`: one application thread (masks are per thread), pages `{p1, p2}`, the compressor reclaims any page whose lock is free, SIGSEGV/SIGBUS are one signal `SEGV`, every asynchronous signal is `URG` (at most `MaxURG` sent). The thread's handler frames are a stack: the app's URG handler, smash's handler for a page (`lock`, then `restore`: lock held, page still PROT_NONE, the gap the test hook widens), smash chaining a foreign fault, the app's SIGSEGV handler (returns or longjmps). Invariants: `Alive` (no fault with SEGV blocked), `NoSelfDeadlock` (smash never waits for a page lock its own thread holds), `NoAsyncInsideRestore` (no URG handler above a smash frame that takes or holds a page lock; what the test's `nested` subtest checks), `ChainedAsKernel`.
+
+| cfg | flags (sigaction / fault mask / chain mask) | TLC (macOS, 4 workers, deadlock checking on) |
+|---|---|---|
+| `_samask_buggy` | off / on / on | `Alive` violated (73 distinct states at stop, 4-state trace: compress, send URG, deliver with Go's full mask, fault) |
+| `_master_buggy` | off / off / off (master 8b7c7371) | `Alive` violated (58 at stop, 4-state trace) |
+| `_nested_buggy` | on / off / off | `NoSelfDeadlock` violated (466 at stop, 8-state trace: fault on p1, lock, URG delivered in the restore gap, its handler touches the half-restored p1, smash spins on its own lock) |
+| `_nested_inside_buggy` | on / off / off | `NoAsyncInsideRestore` violated (126 at stop, 5-state trace) |
+| `_nochain_buggy` | on / on / off | `ChainedAsKernel` violated (74 at stop, 3-state trace: the chained handler runs with URG blocked) |
+| `_fixed` | on / on / on, Go's `sa_mask` | no error, 400 distinct states, depth 14 |
+| `_nodefer_fixed` | on / on / on, `SA_NODEFER` with `sa_mask` = {SEGV} (handlers nest), app SIGSEGV handler with a full mask, `MaxURG` = 3 | no error, 896 distinct states, depth 18 |
+
+`SmashHandlerMask.lean`: any page type, any number of signals, unbounded handler nesting, and every application choice (`sa_mask` with or without SEGV/URG, `SA_NODEFER` or not, any SIGSEGV handler mask).
+- `fixed_safe`: with all three parts of the fix, every reachable state is alive, never self-deadlocked, and satisfies `NoAsyncInsideRestore`. Inductive invariant: smash's frame is only ever the innermost one, URG is blocked while it runs, a held page lock belongs to it, and no saved mask has SEGV.
+- `chain_entry_kernel`: a chained handler starts with the kernel's mask minus SEGV.
+- Witnesses: `samask_dies`, `master_nested_dies` (URG inside smash's restore, then a fault with SEGV blocked: the classic core), `nested_hangs`, `nested_inside`, `nochain_mask`.
+- Axioms: `fixed_safe` and `chain_entry_kernel` use `propext`; the witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.37.1).
+
+Not modeled: the temporary masks of `sigsuspend` / `ppoll` / `pselect` / `epoll_pwait` (a handler delivered during the call runs with that mask plus its `sa_mask`; a mask with SIGSEGV in it would kill a handler that touches a compressed page; not wrapped, not observed). Raw `rt_sigprocmask` / `rt_sigaction` syscalls (Go's runtime blocks signals with the raw syscall in some paths, e.g. `needm`) bypass every wrapper. Both are hypotheses, not observed failures.
+
+Regression test: `tests/handler_mask_fault_test.cpp` (subtests `samask`: a full-`sa_mask` handler, `SA_NODEFER` with `{SIGSEGV, SIGBUS}`, `signal()` (its mask is checked to have no fault signal); `nested`: the testhooks restore-gap callback raises SIGUSR2 inside smash's restore, whose handler (full `sa_mask`) reads another compressed region). A watchdog fails a hang at 150 s (on macOS a fault with SIGSEGV blocked spins instead of killing).

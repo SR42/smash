@@ -303,6 +303,39 @@ if(NOT APPLE)
   set_tests_properties(test_small_stack_fault_classic_nofix_fails PROPERTIES WILL_FAIL TRUE)
 endif()
 
+# Signal handlers vs compressed pages: a handler whose sa_mask blocks
+# SIGSEGV/SIGBUS (Go installs every handler with a full mask) must still be
+# able to touch compressed memory, and an asynchronous signal must never run
+# nested inside smash's fault handler. Linux: uffd and classic reclaim.
+# The _nofix tests turn each half of the fix off and must fail.
+add_executable(handler_mask_fault_test handler_mask_fault_test.cpp)
+set_target_properties(handler_mask_fault_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(handler_mask_fault_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+function(add_handler_mask_test test_name mode)
+  if(APPLE)
+    set(_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  else()
+    set(_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  endif()
+  add_test(NAME ${test_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${_pre}
+      "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      "SMASH_TEST_RESTORE_GAP_US=1000" ${ARGN}
+      $<TARGET_FILE:handler_mask_fault_test> ${mode})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
+endfunction()
+add_handler_mask_test(test_handler_mask_fault all)
+add_handler_mask_test(test_handler_mask_fault_nofix_samask_fails samask "SMASH_SIGACTION_MASK=0")
+add_handler_mask_test(test_handler_mask_fault_nofix_nested_fails nested "SMASH_FAULT_MASK=0")
+set_tests_properties(test_handler_mask_fault_nofix_samask_fails
+                     test_handler_mask_fault_nofix_nested_fails PROPERTIES WILL_FAIL TRUE)
+if(NOT APPLE)
+  add_handler_mask_test(test_handler_mask_fault_classic all "SMASH_UFFD=0")
+  add_handler_mask_test(test_handler_mask_fault_classic_nofix_samask_fails samask
+                        "SMASH_UFFD=0" "SMASH_SIGACTION_MASK=0")
+  set_tests_properties(test_handler_mask_fault_classic_nofix_samask_fails PROPERTIES WILL_FAIL TRUE)
+endif()
+
 # stdio first-fill EFAULT: the lazily malloc'd stdio buffer can land on a
 # compressed page; libc's internal read() into it must not fail the stream.
 add_executable(stdio_first_fill_test stdio_first_fill_test.cpp)

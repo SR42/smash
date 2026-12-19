@@ -186,6 +186,8 @@
     sem_wait;
     sem_timedwait;
     sigprocmask;
+    # A handler's sa_mask must not block SIGSEGV/SIGBUS either.
+    sigaction;
     sigaltstack;
     mlock;
     mlock2;
