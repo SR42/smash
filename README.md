@@ -77,9 +77,12 @@ How to read it:
 - **Programs that touch all their memory constantly:** nothing is ever cold.
 - **Databases whose data lives in files and the OS cache,** such as SQLite with its default small page cache: the data isn't on the heap, so there is nothing for smash to compress.
 - **Hard memory caps at peak:** smash lowers steady-state memory, not the peak.
-- **Garbage-collected runtimes** (the JVM, Go, Node): not supported.
 
-On Linux 6.8+, smash also compresses memory in programs that bundle their own allocator (jemalloc, mimalloc, tcmalloc) and CPython's object arenas. [docs/MEMORY.md](docs/MEMORY.md) lists exactly what it compresses.
+On Linux 6.8+, smash also compresses memory in programs that bundle their own allocator (jemalloc, mimalloc, tcmalloc) and CPython's object arenas.
+
+**Java and Go programs run correctly under smash.** That includes HotSpot (JDK 21 and 25) with its five production collectors, DaCapo and Renaissance, and a Go benchmark (go-ycsb). A JVM crash still writes its `hs_err` report. How much they save is not yet measured: a garbage collector touches live objects on every cycle, so less goes cold. Node is untested.
+
+[docs/MEMORY.md](docs/MEMORY.md) lists exactly what smash compresses, including in Java and Go.
 
 ## Safe to roll out
 
