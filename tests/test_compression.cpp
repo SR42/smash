@@ -931,6 +931,185 @@ static void testWaitPins() {
     close(g_wp_pipe[1]);
 }
 
+// An allocation's hold (CompressorThread::settleAllocPage, from upstream
+// #201): the page under a block malloc has just handed out is memory the
+// kernel can write, and stays so for three ticks. The hold is ticks in the
+// page's hold word, so every path that passes over a waiter's pin passes
+// over it: what is checked here is that it is set, counted down and
+// honoured, and that a page that is compressed or armed comes back in the
+// settle, with no fault counted.
+static void testAllocHolds() {
+    setenv("SMASH_REARM_BACKOFF_MAX", "0", 1);
+    VmRegion vm;
+    vm.init(512 * kPageSize);
+    PageStateTable states;
+    states.init(vm.totalPages());
+    PageLockTable locks;
+    locks.init(vm.totalPages());
+    CompressStore store;
+    store.init();
+    CompressEngine engine;
+    engine.init();
+    CompressorThread compressor;
+    compressor.init(&vm, &states, &locks, &store, &engine);
+    unsetenv("SMASH_REARM_BACKOFF_MAX");
+    compressor.setRestoreGranulePages(1);
+    g_wp_comp = &compressor;
+    struct sigaction sa{}, old{};
+    sa.sa_sigaction = wpSegv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &old);
+    CHECK(pipe(g_wp_pipe) == 0, "alloc holds: pipe");
+
+    constexpr size_t kN = 32;
+    auto* mem = static_cast<uint8_t*>(vm.allocatePages(kN));
+    CHECK(mem != nullptr, "alloc holds: alloc failed");
+    const size_t first = vm.pageIndex(reinterpret_cast<uintptr_t>(mem));
+    auto addr = [&](size_t k) { return reinterpret_cast<uintptr_t>(mem + k * kPageSize) + 100; };
+    for (size_t k = 0; k < kN; ++k) states.set(first + k, PageState::ACTIVE);
+    for (size_t k = 0; k < kN; ++k) memset(mem + k * kPageSize, static_cast<int>(0x21 + k), kPageSize);
+    auto intact = [&](const char* what) {
+        for (size_t k = 0; k < kN; ++k)
+            CHECK(mem[k * kPageSize] == static_cast<uint8_t>(0x21 + k) &&
+                  mem[k * kPageSize + kPageSize - 1] == static_cast<uint8_t>(0x21 + k),
+                  "alloc holds: %s: page %zu data mismatch", what, k);
+    };
+    auto wake = [&] {
+        for (size_t k = 0; k < kN; ++k) {
+            __atomic_fetch_add(mem + k * kPageSize + 50, 0, __ATOMIC_RELAXED);
+            CHECK(states.get(first + k) == PageState::ACTIVE, "alloc holds: page %zu not ACTIVE after a write", k);
+        }
+    };
+    auto compressedCount = [&] {
+        int n = 0;
+        for (size_t k = 0; k < kN; ++k) {
+            const PageState st = states.get(first + k);
+            n += st == PageState::COMPRESSED_SHADOW || st == PageState::COMPRESSED;
+        }
+        return n;
+    };
+
+    // Three ticks, one taken by each Phase 1.
+    int on_stack = 0;
+    compressor.settleAllocPage(reinterpret_cast<uintptr_t>(&on_stack));   // not smash's: nothing
+    CHECK(compressor.allocHoldTicks(first + 5) == 0, "alloc holds: a hold before any settle");
+    compressor.settleAllocPage(addr(5));
+    CHECK(compressor.allocHoldTicks(first + 5) == 3, "alloc holds: %u ticks after a settle, not 3",
+          compressor.allocHoldTicks(first + 5));
+    for (uint32_t want = 2;; --want) {
+        compressor.compressTick();
+        CHECK(compressor.allocHoldTicks(first + 5) == want, "alloc holds: %u ticks, not %u",
+              compressor.allocHoldTicks(first + 5), want);
+        if (want == 0) break;   // (any page again: Phase 3 may watch it in this very tick)
+        CHECK(states.get(first + 5) == PageState::ACTIVE && wpKernelWrites(mem + 5 * kPageSize + 200),
+              "alloc holds: the held page is out of the kernel's reach with %u ticks left (state %d)", want,
+              static_cast<int>(states.get(first + 5)));
+    }
+    // The page's cold wait went on under the hold, so where nothing saw
+    // the writes above (the PROT_READ watch: the page was never watched) it
+    // is compressed already, with the rest. All back.
+    wake();
+    // A page that keeps being handed out from stays, while every other
+    // page is compressed. (The kernel's write above is a write for the
+    // soft-dirty bit too: from here on the page is only read.)
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN) - 1; ++t) {
+        compressor.settleAllocPage(addr(5));
+        compressor.compressTick();
+        CHECK(wpKernelReads(mem + 5 * kPageSize + 200), "alloc holds: tick %d: the held page is protected", t);
+    }
+    CHECK(compressedCount() == static_cast<int>(kN) - 1, "alloc holds: %d of %zu pages compressed around the hold",
+          compressedCount(), kN - 1);
+    CHECK(states.get(first + 5) == PageState::ACTIVE && wpKernelWrites(mem + 5 * kPageSize + 200),
+          "alloc holds: the held page left ACTIVE (state %d)", static_cast<int>(states.get(first + 5)));
+    // Left alone it is any page.
+    for (int t = 0; t < 40 && compressedCount() < static_cast<int>(kN); ++t) compressor.compressTick();
+    CHECK(compressedCount() == static_cast<int>(kN), "alloc holds: the page is not compressed once its hold is over");
+    CHECK(compressor.allocHoldTicks(first + 5) == 0, "alloc holds: ticks left on a compressed page");
+
+    // A settle on a page that is compressed, and reclaimed: back in the
+    // settle, by a fault that is the allocator's (one fault for the
+    // counters, none for the page's back-off), and held.
+    compressor.reclaimShadowRangeForTest(first, first + kN);
+    CHECK(states.get(first + 7) == PageState::COMPRESSED && !wpKernelReads(mem + 7 * kPageSize),
+          "alloc holds: page 7 was not reclaimed (state %d)", static_cast<int>(states.get(first + 7)));
+    const uint64_t faults_before = compressor.apiStats().decompress_faults;
+    const int rc_before = compressor.recompressCounts()[first + 7].load();
+    compressor.settleAllocPage(addr(7));
+    CHECK(compressor.apiStats().decompress_faults == faults_before + 1,
+          "alloc holds: the settle of a compressed page counted as %llu fault(s), not 1",
+          static_cast<unsigned long long>(compressor.apiStats().decompress_faults - faults_before));
+    CHECK(compressor.recompressCounts()[first + 7].load() == rc_before,
+          "alloc holds: the allocator's settle took a page's recompress count from %d to %d", rc_before,
+          int(compressor.recompressCounts()[first + 7].load()));
+    CHECK(states.get(first + 7) == PageState::ACTIVE && wpKernelWrites(mem + 7 * kPageSize + 200) &&
+          compressor.allocHoldTicks(first + 7) == 3,
+          "alloc holds: a compressed page is not back and held after its settle (state %d, %u ticks)",
+          static_cast<int>(states.get(first + 7)), compressor.allocHoldTicks(first + 7));
+    wake();
+    intact("after compression");
+
+    size_t all[kN];
+    for (size_t k = 0; k < kN; ++k) all[k] = first + k;
+    // Every hold gone, for the paths below.
+    for (int t = 0; t < 3; ++t) {
+        compressor.compressTick();
+        wake();
+    }
+
+    // The read check's arm (PROT_NONE): not on a held page, and a page
+    // armed before its settle is taken out of the watch by the settle.
+    if (compressor.readCheckArraysForTest()) {
+        compressor.settleAllocPage(addr(3));
+        compressor.armReadBatchForTest(all, kN);
+        for (size_t k = 0; k < kN; ++k) {
+            if (k == 3) continue;
+            CHECK(states.get(first + k) == PageState::ACTIVE_MONITORING && !wpKernelReads(mem + k * kPageSize),
+                  "alloc holds: read arm: page %zu not armed", k);
+        }
+        CHECK(states.get(first + 3) == PageState::ACTIVE && wpKernelWrites(mem + 3 * kPageSize + 200),
+              "alloc holds: read arm: the held page was armed (state %d)", static_cast<int>(states.get(first + 3)));
+        compressor.settleAllocPage(addr(9));
+        CHECK(states.get(first + 9) == PageState::ACTIVE && wpKernelWrites(mem + 9 * kPageSize + 200),
+              "alloc holds: a page armed before its settle is still out of the kernel's reach (state %d)",
+              static_cast<int>(states.get(first + 9)));
+        wake();
+    } else {
+        CHECK(getenv("SMASH_READ_CHECK") != nullptr, "alloc holds: no read check arrays");
+        fprintf(stderr, "alloc holds: read check off, its arm not run\n");
+    }
+
+    // Phase 3's flush (PROT_READ) over a run whose pages it has claimed.
+    compressor.settleAllocPage(addr(11));
+    for (size_t k = 0; k < kN; ++k)
+        if (states.get(first + k) == PageState::ACTIVE)
+            (void)states.transition(first + k, PageState::ACTIVE, PageState::ACTIVE_MONITORING);
+    compressor.flushPhase3RunForTest(first, first + kN);
+    CHECK(states.get(first + 12) == PageState::ACTIVE_MONITORING && !wpKernelWrites(mem + 12 * kPageSize + 200),
+          "alloc holds: flush: page 12 not watched");
+    CHECK(states.get(first + 11) == PageState::ACTIVE && wpKernelWrites(mem + 11 * kPageSize + 200),
+          "alloc holds: flush: the held page was made read-only (state %d)",
+          static_cast<int>(states.get(first + 11)));
+    // The escalations to PROT_NONE, on a held page that is watched all the
+    // same (as when its settle and Phase 3's claim crossed): by hand.
+    CHECK(states.transition(first + 11, PageState::ACTIVE, PageState::ACTIVE_MONITORING), "alloc holds: escalate setup");
+    compressor.escalateForTest(first + 11);
+    compressor.escalateForTest(first + 12);
+    CHECK(wpKernelReads(mem + 11 * kPageSize), "alloc holds: escalation made a held page PROT_NONE");
+    CHECK(!wpKernelReads(mem + 12 * kPageSize), "alloc holds: escalation did not reach a page with no hold");
+    compressor.escalateBatchForTest(all, kN);
+    CHECK(wpKernelReads(mem + 11 * kPageSize), "alloc holds: batched escalation made a held page PROT_NONE");
+    CHECK(!wpKernelReads(mem + 14 * kPageSize), "alloc holds: batched escalation did not reach a page with no hold");
+    CHECK(states.transition(first + 11, PageState::ACTIVE_MONITORING, PageState::ACTIVE),
+          "alloc holds: a held page left the watch by itself");
+    wake();
+    intact("at the end");
+
+    sigaction(SIGSEGV, &old, nullptr);
+    g_wp_comp = nullptr;
+    close(g_wp_pipe[0]);
+    close(g_wp_pipe[1]);
+}
+
 // A pin taken while the non-deferred compressPage has let the page's lock go
 // for its snapshot's mprotect (SMASH_DEFERRED_RECLAIM=0). The pin finds the
 // page COMPRESSING and the lock free, so its settle waits for nothing; the
@@ -1684,6 +1863,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && strcmp(argv[1], "waitpins_gap") == 0) {
         testWaitPinsSnapshotGap();
+        fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "allocholds") == 0) {
+        testAllocHolds();
         fprintf(stderr, failures ? "compression: %d failures\n" : "compression: all tests passed\n", failures);
         return failures ? 1 : 0;
     }

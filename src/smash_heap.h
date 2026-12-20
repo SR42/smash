@@ -2066,6 +2066,11 @@ public:
                     },
                     std::memory_order_release);
             }
+            // A block malloc hands out is memory the kernel can write (from
+            // upstream #201; CompressorThread::settleAllocPage). Off with
+            // SMASH_ALLOC_SETTLE=0.
+            if (compressor_.allocSettleOn())
+                g_alloc_settle_page = +[](uintptr_t b) { s_external_self_->compressor_.settleAllocPage(b); };
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -2387,17 +2392,36 @@ public:
     // recompression thrash (PageStateTable::markAllocReopened). One relaxed
     // byte load per page once anything has been compressed; a stale state
     // only misses a mark, or leaves one that a later restore takes.
+    //
+    // Since the port of upstream #201 the look does more: a page that is not
+    // ACTIVE is settled (CompressorThread::settleAllocPage), so that the
+    // block is memory the kernel can write when malloc returns, and the
+    // restore is the allocator's own and no fault at all. The mark is what
+    // is left with SMASH_ALLOC_SETTLE=0. The gate is "a page may have left
+    // ACTIVE" (g_alloc_settle_armed), which is set before the first claim
+    // or arm, so before anything is compressed.
     [[gnu::always_inline]] void noteBlockOnHeldPages(void* p, size_t size) {
-        if (!g_any_page_compressed.load(std::memory_order_relaxed)) return;
+        if (!g_alloc_settle_armed.load(std::memory_order_relaxed)) return;
         const auto a = reinterpret_cast<uintptr_t>(p);
         if (!vm_region_.inContigArena(a)) return;
+        const size_t first = vm_region_.contigPageIndex(a);
         const size_t last = vm_region_.contigPageIndex(a + size - 1);
-        for (size_t i = vm_region_.contigPageIndex(a); i <= last; ++i) {
+        for (size_t i = first; i <= last; ++i) {
             const PageState st = page_states_.getRelaxed(i);
-            if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW ||
-                st == PageState::COMPRESSING) [[unlikely]]
-                page_states_.markAllocReopened(i);
+            if (st != PageState::ACTIVE) [[unlikely]]
+                blockOnHeldPage(page_states_, i == first ? a : (a & ~(uintptr_t{kPageSize} - 1)) + ((i - first) << kPageShift), i, st);
         }
+    }
+    // Page i is not ACTIVE; b is a byte of the block on it. Out of line:
+    // the lean malloc's noteHeld comes here too.
+    [[gnu::noinline, gnu::cold]] static void blockOnHeldPage(PageStateTable& states, uintptr_t b, size_t i,
+                                                             PageState st) {
+        if (auto settle = g_alloc_settle_page) {
+            settle(b);
+            return;
+        }
+        if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW || st == PageState::COMPRESSING)
+            states.markAllocReopened(i);
     }
 
     // Hot path.  size in [1, kMaxSmallSize] AND thread cache already

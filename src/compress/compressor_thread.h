@@ -25,6 +25,7 @@
 #include "../vm/platform_mem.h"
 #include "../core/bootstrap_alloc.h"
 #include "../core/page_map.h"
+#include "../core/thread_cache.h"   // the scan of cached slots, g_alloc_settle_armed
 #include "../util/spinlock.h"
 #include "../util/relaxed.h"
 #include <climits>
@@ -338,7 +339,12 @@ inline constexpr uint8_t kStdio = 32;      // a stream's buffer (setvbuf), until
 // then how many threads are blocked on a pthread or semaphore object on
 // the page (pinWaitPage), and in the top byte the fork generation that
 // count was taken in.
-inline constexpr uint32_t kReasons = 0xff;
+inline constexpr uint32_t kReasons = 0x3f;
+// Above the reasons, the ticks an allocation's hold has left
+// (settleAllocPage): Phase 1 takes one a tick.
+inline constexpr uint32_t kAllocOne = 0x40;
+inline constexpr uint32_t kAllocMask = 0xc0;
+inline constexpr uint32_t kLow = kReasons | kAllocMask;   // all but the waiters and their generation
 inline constexpr uint32_t kWaitOne = 1u << 8;
 inline constexpr uint32_t kWaitMask = 0xffffu << 8;
 inline constexpr unsigned kGenShift = 24;
@@ -454,11 +460,12 @@ class CompressorThread {
     // have looked at hold_on_.
     bool held(size_t i) const {
         const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
-        return w != 0 && ((w & hold::kReasons) != 0 || waitPinnedWord(w));
+        return w != 0 && ((w & hold::kLow) != 0 || waitPinnedWord(w));
     }
     // Must page i stay writable, not only uncompressed? The kernel writes
     // to it through the program's mapping with nothing of smash's in
-    // between: a blocked thread's futex word (a waiter's pin), or a
+    // between: a blocked thread's futex word (a waiter's pin), a block
+    // malloc has just handed out (an allocation's hold), or a
     // stream's buffer that glibc's own read() fills (hold::kStdio). A page
     // held for another reason may be watched PROT_READ: a store by the
     // program is a fault the handler answers. What Phase 3 and the
@@ -467,7 +474,7 @@ class CompressorThread {
     // failed a blocked getline with EFAULT (test_stdio_blocked_read_protread).
     bool keptWritable(size_t i) const {
         const uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
-        return w != 0 && ((w & hold::kStdio) != 0 || waitPinnedWord(w));
+        return w != 0 && ((w & (hold::kStdio | hold::kAllocMask)) != 0 || waitPinnedWord(w));
     }
     // Ticks left in which page i counts as just restored (set by a restore,
     // counted down by Phase 1). SMASH_RESTORE_MARK_TICKS, default 3; read in
@@ -3385,6 +3392,13 @@ private:
         const bool fill_eager = eager_on_.load(std::memory_order_relaxed);
         const uint8_t eager_to = static_cast<uint8_t>(cold_floor > 254 ? 254 : cold_floor);
         uint64_t n_raised = 0;
+        // An allocation's hold (settleAllocPage): a tick of it is used up
+        // here. The page's cold wait goes on meanwhile (upstream starts it
+        // again at every tick of a hold, and a page a block was handed out
+        // on is compressed three ticks later for it: fresh pages at a 3 s
+        // floor after 7 s, not 5, test_thrash_backoff's control). The hold
+        // alone keeps the page; a write to the block starts the wait.
+        const bool alloc_holds = cfg_alloc_settle_ && hold_on_.load(std::memory_order_relaxed);
         size_t grp = ~size_t{0};
         size_t gbuf[kMaxWatchGroup];
         size_t gn = 0;
@@ -3402,6 +3416,7 @@ private:
                 grp = i / wg;
             }
             PageState st = states_->get(i);
+            if (alloc_holds) allocHoldTick(i);
             if (mig) [[unlikely]] {
                 uint8_t rm = restore_mark_[i];
                 if (rm) restore_mark_[i] = --rm;
@@ -3960,6 +3975,7 @@ private:
     // tick budget) rolls the unit back; the unit's pages were never
     // protected, so it stays one huge page.
     bool compressUnit(size_t b, CompressWorker& worker) {
+        armAllocSettle();
         if (cfg_tick_page_budget_ &&
             tick_reserved_.load(std::memory_order_relaxed) + kUnitPages > cfg_tick_page_budget_) {
             budget_turned_away_.fetch_add(kUnitPages, std::memory_order_relaxed);
@@ -4674,6 +4690,7 @@ private:
     // refuses goes back to ACTIVE and is tried again next tick.
     void armReadBatch(const size_t* pages, size_t n) {
         if (n == 0 || observe_) return;   // observe mode never makes a page PROT_NONE
+        armAllocSettle();
         for (size_t k = 0; k < n; ++k) locks_->lock(pages[k]);
         // The claims, one barrier, then the holds: a page that became held
         // since Phase 2 looked is given back (a waiter's pin: pinWaitPage
@@ -4923,6 +4940,7 @@ private:
         // CAS to ACTIVE_MONITORING; accumulate a run of consecutive
         // successes and flush via a single mprotect when the run breaks
         // (non-contiguous page index, CAS failure, or chunk size cap).
+        armAllocSettle();
         size_t run_start = ~size_t{0};
         size_t run_end = 0;
         uint64_t n_pages = 0, n_calls = 0, n_backoff = 0;
@@ -5147,6 +5165,7 @@ private:
         // the gates. The blob is then dropped and the page is as it was.
         const bool observe = observe_;
         const bool deferred = isDeferredReclaimMode() || observe;
+        armAllocSettle();
 
         // Shadow cap: see shadow_budget_. Every path to here is a tick's.
         if (!worker.unit_mode && shadowCapSpent()) [[unlikely]] {
@@ -11281,6 +11300,10 @@ private:
         scanFutexWaiters();
         dispatch(1);  // Phase 1: access tracking
         probeMigration();
+        // After Phase 1, which took a tick off every hold, and before any
+        // phase that can protect a page: the pages under the slots the
+        // thread caches hold are held for this tick.
+        if (!defer_phases) scanThreadCaches();
 
         const bool phase_b = !defer_phases && isDeferredReclaimMode();
         if (phase_b) {
@@ -12344,6 +12367,11 @@ public:
         v = std::getenv("SMASH_SHADOW_CAP_DIV");
         cfg_shadow_cap_div_ = (v && v[0]) ? std::max(0, std::atoi(v)) : 8;
 #ifdef __linux__
+        // 0: off. 2: armed from the start, for measuring what it costs (a
+        // short benchmark ends before a page has reached its floor).
+        v = std::getenv("SMASH_ALLOC_SETTLE");
+        cfg_alloc_settle_ = !(v && v[0] == '0');
+        if (v && v[0] == '2') armAllocSettle();
         // The scan of blocked threads (scanFutexWaiters) is pins too.
         v = std::getenv("SMASH_WAIT_SCAN");
         cfg_wait_scan_ = !(v && v[0] == '0');
@@ -16374,7 +16402,7 @@ public:
         for (;;) {
             const uint32_t n = waitPinnedWord(w) ? (w & hold::kWaitMask) : 0;
             if (n == hold::kWaitMask) return false;   // 65535 waiters: theirs keep the page
-            const uint32_t nw = (w & hold::kReasons) | (n + hold::kWaitOne) | (hold_gen_ << hold::kGenShift);
+            const uint32_t nw = (w & hold::kLow) | (n + hold::kWaitOne) | (hold_gen_ << hold::kGenShift);
             if (__atomic_compare_exchange_n(&hold_[i], &w, nw, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
                 break;
         }
@@ -16404,7 +16432,7 @@ public:
         uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
         while (waitPinnedWord(w)) {
             uint32_t nw = w - hold::kWaitOne;
-            if (!(nw & hold::kWaitMask)) nw &= hold::kReasons;
+            if (!(nw & hold::kWaitMask)) nw &= hold::kLow;
             if (__atomic_compare_exchange_n(&hold_[i], &w, nw, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
                 break;
         }
@@ -17057,6 +17085,149 @@ private:
     std::atomic<uint32_t> be_buckets_{0};        // buckets with a window
     std::atomic<uint64_t> be_updates_{0};        // window changes, all buckets
     std::atomic<uint64_t> be_stamped_{0};        // compressions that took a window
+
+    // ── Blocks the kernel can write (from upstream #201) ────────────────
+    // malloc handed out blocks on pages that were not plain memory: a slot
+    // that had been in a thread's cache while its page went cold and was
+    // compressed, a slot freed onto a compressed page and handed out again,
+    // and a refill taking a slot on a compressed or armed page when its span
+    // had no warm one. The program's first store to such a block is a fault
+    // and smash answers it. A first write by the kernel, from inside libc
+    // (glibc's pthread_getattr_np: realloc(NULL, 32), then sched_getaffinity
+    // into it), fails with EFAULT: "pthread_getattr_np failed with error =
+    // 14" at every HotSpot thread start once the heap had gone cold.
+    //
+    // An allocation's hold is three ticks in the page's hold word, above the
+    // reasons (hold::kAllocMask): held() and keptWritable() answer for it,
+    // so every path that claims, arms or watches a page passes it over by
+    // the protocol the waiters' pins have, with nothing added to any of
+    // them. Phase 1 takes a tick off (allocHoldTick), and nothing else: the
+    // page's cold wait goes on under the hold. Upstream keeps a second array
+    // of a byte per page and a second look at every such place, and starts
+    // the cold wait again at every tick of a hold.
+    //
+    // Who settles a page:
+    //  - a refill, every page of its batch (ThreadCache::refill);
+    //  - the hand-out itself, a page it finds other than ACTIVE
+    //    (SmashHeap::noteBlockOnHeldPages and the lean malloc's noteHeld:
+    //    the look they made already, to mark such a page for the fault
+    //    handler). This is what covers a slot freed onto a compressed page
+    //    and popped again, which is the common case here: upstream's frees
+    //    onto a cold page go past the thread cache, by its default placement;
+    //  - the owner of a stack the scan has marked stale, its slots;
+    //  - the scan itself (scanThreadCaches, the coordinator after Phase 1)
+    //    holds the pages under cached slots for the tick.
+    //
+    // What is left: a slot pushed after a tick's scan onto a page that is
+    // ACTIVE, popped while that tick's phases run, and armed or claimed
+    // between the pop and the kernel's write (microseconds). The pop sees
+    // ACTIVE and holds nothing; a hold there would be a locked instruction
+    // on every malloc.
+    bool cfg_alloc_settle_ = true;
+    std::atomic<uint64_t> alloc_settles_{0};        // pages a settle found other than ACTIVE
+    std::atomic<uint64_t> alloc_scan_slots_{0};     // slots the scans have held
+
+    // Before the first claim or arm of the process: from here on a page may
+    // be other than plain memory.
+    void armAllocSettle() {
+        if (!g_alloc_settle_armed.load(std::memory_order_relaxed)) [[unlikely]]
+            g_alloc_settle_armed.store(true, std::memory_order_seq_cst);
+    }
+    // Phase 1: one tick of page i's hold is used up. True while it had one.
+    bool allocHoldTick(size_t i) {
+        uint32_t w = __atomic_load_n(&hold_[i], __ATOMIC_RELAXED);
+        if (!(w & hold::kAllocMask)) [[likely]] return false;
+        while ((w & hold::kAllocMask) &&
+               !__atomic_compare_exchange_n(&hold_[i], &w, w - hold::kAllocOne, true, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED)) {}
+        return true;
+    }
+    // The coordinator, after Phase 1: [lo, hi) is a slot some thread's cache
+    // holds. Its pages are held for this tick, never less than a hold they
+    // have. A page that is compressed already stays so (upstream brings it
+    // back here): whoever is handed the slot looks at its page, and a slot
+    // that is not handed out costs no restore.
+    void holdCachedRange(uintptr_t lo, uintptr_t hi) {
+        for (uintptr_t pg = lo & ~(uintptr_t{kPageSize} - 1); pg < hi; pg += kPageSize) {
+            const uintptr_t b = pg < lo ? lo : pg;
+            if (!vm_->contains(b)) continue;
+            const size_t i = vm_->pageIndex(b);
+            if (i >= vm_->totalPages()) continue;
+            if (!(__atomic_load_n(&hold_[i], __ATOMIC_RELAXED) & hold::kAllocMask))
+                __atomic_fetch_or(&hold_[i], hold::kAllocOne, __ATOMIC_RELAXED);
+        }
+    }
+    void scanThreadCaches() {
+        if (!cfg_alloc_settle_ || !vm_ || !states_ || !hold_ || ks_disabled_.load(std::memory_order_relaxed)) return;
+        if (!hold_on_.load(std::memory_order_relaxed)) hold_on_.store(true, std::memory_order_seq_cst);
+        uint64_t slots = 0;
+        ThreadCache::markCachedLanes([&](uintptr_t p, size_t sz) {
+            ++slots;
+            holdCachedRange(p, p + sz);
+        });
+        // Before a phase of this tick looks at a hold.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (slots) alloc_scan_slots_.fetch_add(slots, std::memory_order_relaxed);
+    }
+
+public:
+    bool allocSettleOn() const { return cfg_alloc_settle_; }
+    // The page under byte b of a block this thread has just been handed (or
+    // holds in its cache): held for three ticks, and writable when this
+    // returns. An application thread with no lock of smash's held, never a
+    // signal handler.
+    void settleAllocPage(uintptr_t b) {
+        if (!cfg_alloc_settle_ || !vm_ || !states_ || !hold_ || !vm_->contains(b)) return;
+        const size_t i = vm_->pageIndex(b);
+        if (i >= vm_->totalPages()) return;
+        if (!hold_on_.load(std::memory_order_relaxed)) [[unlikely]] hold_on_.store(true, std::memory_order_seq_cst);
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            // The hold, a full barrier, then the state: the other half is in
+            // compressPage, armReadBatch and flushPhase3Run (see pinWaitPage).
+            __atomic_fetch_or(&hold_[i], hold::kAllocMask, __ATOMIC_SEQ_CST);
+#if !defined(__x86_64__)
+            std::atomic_thread_fence(std::memory_order_seq_cst);   // (x86: the locked OR is one)
+#endif
+            const PageState st = states_->get(i);
+            if (st != PageState::ACTIVE && st != PageState::EMPTY) [[unlikely]] {
+                alloc_settles_.fetch_add(1, std::memory_order_relaxed);
+                locks_->lock(i);                  // whoever is changing the page has finished
+                const PageState now = states_->get(i);
+                locks_->unlock(i);
+                // A compressed page comes back as it did before there was a
+                // settle, by the fault of the store below, only sooner: a
+                // fault for the counters and for the placement policies (a
+                // page a fault restored counts as cooling, and TAP fills it
+                // to its sparse share only: test_placement_tap_sparse), and
+                // the allocator's for the back-off (test_alloc_reopen).
+                // Brought back quietly it was a warm page, and filled.
+                if (now == PageState::COMPRESSED || now == PageState::COMPRESSED_SHADOW ||
+                    now == PageState::COMPRESSING)
+                    states_->markAllocReopened(i);
+            }
+            // A store in user mode: a compressed page, or a protection left
+            // on the page (an arm, or one a batched mprotect put back over
+            // a restore: a page's state is not proof of its protection) is
+            // a fault here, which the handler answers, and not an EFAULT in
+            // the kernel later.
+            vm::touchByteWritable(b);
+            // At most one Phase 1 has passed since the hold was stored: it
+            // lasts through the next whole tick. Otherwise (the thread was
+            // off the CPU meanwhile) once more.
+            if ((__atomic_load_n(&hold_[i], __ATOMIC_RELAXED) & hold::kAllocMask) >= 2 * hold::kAllocOne) return;
+        }
+    }
+    // Test hooks: the ticks page i's hold has left, and the counters.
+    uint32_t allocHoldTicks(size_t i) const {
+        if (!hold_ || i >= vm_->totalPages()) return 0;
+        return (__atomic_load_n(&hold_[i], __ATOMIC_RELAXED) & hold::kAllocMask) / hold::kAllocOne;
+    }
+    void allocSettleInfo(uint64_t* settles, uint64_t* scan_slots) const {
+        *settles = alloc_settles_.load(std::memory_order_relaxed);
+        *scan_slots = alloc_scan_slots_.load(std::memory_order_relaxed);
+    }
+    void scanThreadCachesForTest() { scanThreadCaches(); }
 };
 
 } // namespace smash
+

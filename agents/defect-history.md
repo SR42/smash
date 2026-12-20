@@ -2644,3 +2644,90 @@ same place.
 **Why nothing caught it.** No test put a library that defines `malloc`
 between libsmash and libc, and the OpenFOAM runs of this branch were in full
 mode, where the programs finish.
+
+## malloc handed out blocks the kernel could not write (fixed 2026-12-20, from upstream #201)
+
+Upstream's find: every HotSpot JVM under the preload died at a thread start
+with "pthread_getattr_np failed with error = 14" once its heap had gone
+cold. The branch had the defect too (upstream's test against the library
+before the port: cache 128 of 128 kernel writes refused, refill 96 of 576,
+`pthread_getattr_np` 9 of 64).
+
+**Symptom.** Full mode. A system call made inside libc on a block `malloc`
+has just returned fails with `EFAULT`. glibc's `pthread_getattr_np` is the
+one that was met: `realloc(NULL, 32)` for the affinity mask, then
+`sched_getaffinity` into it, with no wrapper of smash's in between.
+
+**Cause.** A small block can be handed out on a page that is not plain
+memory: compressed, in shadow, or armed (`PROT_NONE` for the read check,
+`PROT_READ` for the watch). The program's first store there is a fault
+smash answers, and that was the design: `test_alloc_reopen` is about what
+such a restore counts as. The kernel's store is refused. Three ways onto
+such a page: a slot that sat in a thread's cache while its page went cold;
+a refill that takes a slot on a cold page because the span has no warm one;
+and a slot freed onto a compressed page and popped again (the lean free
+pushes it whatever its page is).
+
+**Fix (upstream's two halves, and a third).**
+
+- *A hold.* `CompressorThread::settleAllocPage` holds the page of a byte
+  against the compressor for three ticks and makes it writable: the hold,
+  a full barrier, the state, then a store in user mode, which a compressed
+  or protected page answers through the fault handler. Here the hold is
+  two bits of the page's hold word (`hold::kAllocMask`), so `held()` and
+  `keptWritable()` answer for it and every path that honours a waiter's pin
+  honours it, with no line added to any of them; upstream has a second byte
+  array and a second look at each such place. Phase 1 takes a tick off.
+- *The refill* settles every page of its batch (`ThreadCache::refill`).
+- *The scan.* After Phase 1 the coordinator walks every thread cache
+  (`ThreadCache::markCachedLanes`, a registry of caches), holds the pages
+  under the slots it finds for the tick and marks each stack stale
+  (`kStaleBit` in its count). A stale count fails the compare the lean
+  `malloc` and `free` make anyway, and the owner's slow path settles the
+  stack's slots and clears the bit. Every access to a stack is a relaxed
+  atomic one for that.
+- *The hand-out (this branch's).* The lean `malloc` and the full path
+  already looked at the state of the page under each small block they hand
+  out, to mark a compressed one for the fault handler. A page that is not
+  ACTIVE is settled there now (`SmashHeap::blockOnHeldPage`). Without it
+  the third way above stays open: `recycle`, 64 of 64 writes refused with
+  upstream's two halves alone. Upstream does not meet it because its
+  default placement (TAP) sends a free onto a cold page past the thread
+  cache.
+
+Nothing is settled and no hand-out looks at a page before the first claim
+or arm of the process (`g_alloc_settle_armed`, set at the entry of
+`compressPage`, `compressUnit`, `armReadBatch` and `phase3Range`).
+`SMASH_ALLOC_SETTLE=0` is the control.
+
+**Three differences from upstream, each from a test that failed.**
+
+- *The cold wait goes on under a hold.* Upstream starts a page's cold count
+  again at every tick of a hold, so a page a block was handed out on is
+  compressed three ticks later: fresh pages at a 3 s floor after 7.0 s
+  where they took 5.0 (`test_thrash_backoff`'s control compares them with
+  restored pages, which have no hold). The hold alone keeps the page.
+- *A compressed page comes back by a fault that is the allocator's*
+  (`markAllocReopened`, then the store), as it did before at the first
+  write, only sooner: one fault for the counters, the restore mark for the
+  placement policies, no back-off. Brought back quietly it would be a warm
+  page to the slab.
+- *The scan holds and restores nothing.* Upstream brings a compressed page
+  under a cached slot back; here whoever is handed the slot looks at its
+  page, and a slot that is never handed out costs no restore.
+
+**What the mutants say** (`malloc_kernel_write_test`, soft-dirty and
+`SMASH_SOFTDIRTY=0`): the hand-out's settle removed, `recycle` 64 of 64
+refused, the rest clean; the refill's settle removed, or the scan, or both:
+nothing refused in any case. On this branch the hand-out's look covers what
+the tests can produce, and the other two are a second line.
+
+**Not covered.** A slot pushed onto an ACTIVE page after a tick's scan,
+popped while that tick's phases run, and its page claimed or armed between
+the pop and the kernel's write (microseconds: the pop sees ACTIVE and holds
+nothing). Large blocks were never exposed (`large` passes on every
+library), nor the mid-size bins (a free block's pages are dropped, not
+compressed: 0 of 62 refused with the settle off).
+
+Tests: `test_malloc_kernel_write*`, `test_compression_alloc_holds*`,
+`test_cache_scan_race`, `test_alloc_reopen*` (see [tests.md](tests.md)).

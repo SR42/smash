@@ -241,7 +241,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
         run: >
           setarch -R ctest --test-dir build-tsan --output-on-failure --timeout 900 -j8 -FA '.*'
-          -R '^(test_size_classes|test_bootstrap|test_span|test_slab|test_vm_region|test_spill_store|test_integration|test_compression|test_dictionary|test_prefetch|test_compression_ratio|test_profile_(unset|balanced|latency|memory|explicit_wins|cold_ticks_wins|dict_persistence)|test_safety|test_contention|test_stop_no_drain|test_start_stop_race|test_cgroup_monitor|test_page_run_map|test_spinlock_park|test_worker_scaling)$'
+          -R '^(test_size_classes|test_bootstrap|test_span|test_slab|test_vm_region|test_spill_store|test_integration|test_compression|test_dictionary|test_prefetch|test_compression_ratio|test_profile_(unset|balanced|latency|memory|explicit_wins|cold_ticks_wins|dict_persistence)|test_safety|test_contention|test_cache_scan_race|test_stop_no_drain|test_start_stop_race|test_cgroup_monitor|test_page_run_map|test_spinlock_park|test_worker_scaling)$'
 
   # ── SMASH_TRACK_EXTERNAL=1 forced (from upstream #141) ────────────────
   # The whole suite with SMASH_TRACK_EXTERNAL=1 in every test's environment

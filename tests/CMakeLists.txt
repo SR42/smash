@@ -156,6 +156,16 @@ set_tests_properties(test_compression_wait_pins PROPERTIES
 add_test(NAME test_compression_wait_pins_protread COMMAND test_compression waitpins)
 set_tests_properties(test_compression_wait_pins_protread PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
+# An allocation's hold (from upstream #201): set, counted down by Phase 1 and
+# honoured by the claim, the read check's arm, Phase 3's watch and its
+# escalations; a compressed or armed page comes back in the settle
+# (testAllocHolds). Under both kinds of tracker.
+add_test(NAME test_compression_alloc_holds COMMAND test_compression allocholds)
+set_tests_properties(test_compression_alloc_holds PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_FIXAV=0")
+add_test(NAME test_compression_alloc_holds_protread COMMAND test_compression allocholds)
+set_tests_properties(test_compression_alloc_holds_protread PROPERTIES
+  ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
 # A pin taken while the non-deferred compressPage has its page's lock down
 # for the snapshot's mprotect: the compression must leave the page
 # (testWaitPinsSnapshotGap; from upstream #176's model of its pins). With the
@@ -250,6 +260,23 @@ if(APPLE)
   target_compile_options(test_contention PRIVATE -ftls-model=initial-exec)
 endif()
 add_test(NAME test_contention COMMAND test_contention)
+
+# From upstream #201. The compressor's scan of cached slots reads the thread
+# caches while their owners push and pop (ThreadCache::markCachedLanes):
+# every access on both sides atomic (the CI stress job runs this under
+# ThreadSanitizer), a slot value read by the scan never anything but a block's
+# address, a block's first write by the kernel never refused.
+add_executable(test_cache_scan_race
+  test_cache_scan_race.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/smash_heap.cpp
+  ${printf_SOURCE_DIR}/printf.cpp
+)
+target_include_directories(test_cache_scan_race PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_cache_scan_race PRIVATE alloc8::headers lz4_static libzstd_static ${CMAKE_DL_LIBS})
+if(APPLE)
+  target_compile_options(test_cache_scan_race PRIVATE -ftls-model=initial-exec)
+endif()
+add_test(NAME test_cache_scan_race COMMAND test_cache_scan_race)
 
 # Exit path: stop() keeps compressed pages compressed and the fault handler
 # installed; a read after stop() decompresses on demand (needs LZ4 + zstd).
@@ -2491,6 +2518,38 @@ if(NOT APPLE)
   add_test(NAME test_thread_getattr_large_only COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" $<TARGET_FILE:thread_getattr_test>)
   set_tests_properties(test_thread_getattr test_thread_getattr_large_only PROPERTIES TIMEOUT 120)
+  # From upstream #201: a block malloc hands out must be memory the kernel
+  # can write. glibc's pthread_getattr_np fills a fresh realloc(NULL, 32)
+  # with an internal sched_getaffinity, and every HotSpot JVM died of
+  # "error = 14" when the block was on a compressed page. The test writes
+  # each fresh block first with an inline getrandom (no wrapper can settle
+  # it): slots that sat in the thread cache while their pages were
+  # compressed (cache), a fresh thread's refill from spans whose free slots
+  # are all on compressed pages, through six allocating entries (refill),
+  # blocks freed onto compressed pages and handed out again at once
+  # (recycle, this branch's), pthread_getattr_np itself, and large blocks.
+  # Under each write tracker; the controls (SMASH_ALLOC_SETTLE=0) pass when
+  # the write is refused.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+    add_executable(malloc_kernel_write_test malloc_kernel_write_test.cpp)
+    set_target_properties(malloc_kernel_write_test PROPERTIES CXX_STANDARD 20)
+    target_link_libraries(malloc_kernel_write_test PRIVATE Threads::Threads)
+    set(_mkw_env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0"
+        "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_PHASES_MS=0")
+    add_test(NAME test_malloc_kernel_write COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
+      $<TARGET_FILE:malloc_kernel_write_test> all)
+    add_test(NAME test_malloc_kernel_write_protread COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
+      "SMASH_SOFTDIRTY=0" $<TARGET_FILE:malloc_kernel_write_test> all)
+    add_test(NAME test_malloc_kernel_write_uffd COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
+      "SMASH_WRITE_TRACK=uffd" $<TARGET_FILE:malloc_kernel_write_test> all)
+    set_tests_properties(test_malloc_kernel_write test_malloc_kernel_write_protread
+      test_malloc_kernel_write_uffd PROPERTIES TIMEOUT 300)
+    foreach(_case cache refill recycle)
+      add_test(NAME test_malloc_kernel_write_${_case}_control COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
+        "SMASH_ALLOC_SETTLE=0" $<TARGET_FILE:malloc_kernel_write_test> ${_case} control)
+      set_tests_properties(test_malloc_kernel_write_${_case}_control PROPERTIES TIMEOUT 300)
+    endforeach()
+  endif()
   # The most locks a process can have: the fork lock set must still hold them.
   add_test(NAME test_fork_many_arenas COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_SUBARENAS=1" "SMASH_NUM_ARENAS=128"
@@ -2715,8 +2774,17 @@ if(NOT APPLE)
       "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> tap)
     add_test(NAME test_placement_tap_control COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
       "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> off)
+    # SMASH_ALLOC_SETTLE=0: the test never writes what it allocates, so its
+    # compressed pages stay compressed between refills, and the slab's rule
+    # (a compressed page is filled to its sparse share and no further) is
+    # all it sees. A page that has come back is a cooling page, and one slot
+    # taken there makes it a warm one: a program that writes its objects
+    # fills about one such page a span (219 of 2048, 15 on one page, on the
+    # library before the settle too), and the settle brings the page back
+    # where the first write did.
     add_test(NAME test_placement_tap_sparse COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
-      "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:placement_test> sparse)
+      "SMASH_AGE_ORDER=3" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_ALLOC_SETTLE=0"
+      $<TARGET_FILE:placement_test> sparse)
     add_test(NAME test_placement_age COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
       "SMASH_AGE_ORDER=1" "SMASH_COLD_TIMEOUT_SEC=100" $<TARGET_FILE:placement_test> age)
     add_test(NAME test_placement_age_hot_reuse COMMAND ${CMAKE_COMMAND} -E env ${_placement_env}
@@ -3411,7 +3479,14 @@ if(NOT APPLE)
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_PREFETCH_WINDOW=0"
     "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=3"
     $<TARGET_FILE:alloc_reopen_test>)
-  set_tests_properties(test_alloc_reopen PROPERTIES TIMEOUT 120)
+  # With the allocator's own restore off (SMASH_ALLOC_SETTLE=0) the page comes
+  # back at the first write, and the mark the allocator leaves is what keeps
+  # that fault from counting: the path the test was written for.
+  add_test(NAME test_alloc_reopen_mark COMMAND ${CMAKE_COMMAND} -E env
+    "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_PREFETCH_WINDOW=0"
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=3" "SMASH_ALLOC_SETTLE=0"
+    $<TARGET_FILE:alloc_reopen_test>)
+  set_tests_properties(test_alloc_reopen test_alloc_reopen_mark PROPERTIES TIMEOUT 120)
 
   # Many threads keep data in smash memory while the compressor compresses,
   # reclaims and restores it; every byte must read back as last written

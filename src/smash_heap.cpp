@@ -101,28 +101,68 @@ static void smash_print_banner() {
 
 namespace smash {
 
+namespace {
+// Settle every page under the n slots of obj_size bytes at ptrs[], so that
+// each is memory the kernel can write when the caller returns (see
+// g_alloc_settle_page). With no slab lock held: a settle can restore a page
+// and takes page locks. Slots that follow each other on one page settle it
+// once; a page that comes up again later is settled again (upstream measured
+// a full dedupe slower).
+[[gnu::noinline]] void settleSlots(void* const* ptrs, size_t n, size_t obj_size, void (*settle)(uintptr_t)) {
+    uintptr_t last = ~uintptr_t{0};
+    for (size_t k = 0; k < n; ++k) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(ptrs[k]);
+        const uintptr_t end = a + obj_size;
+        for (uintptr_t pg = a & ~(uintptr_t{kPageSize} - 1); pg < end; pg += kPageSize) {
+            if (pg == last) continue;
+            last = pg;
+            settle(pg < a ? a : pg);   // a byte of this slot on page pg
+        }
+    }
+}
+}  // namespace
+
+uint16_t ThreadCache::settleStaleLane(Lane c, uint8_t sc) {
+    const uint16_t n = getCount(c.count) & kCountMask;
+    if (auto settle = g_alloc_settle_page)
+        if (n && g_alloc_settle_armed.load(std::memory_order_relaxed)) settleSlots(c.ptrs, n, classSize(sc), settle);
+    // The bit goes with this store (the scan leaves a stack that has the
+    // bit alone, so nothing of its is written over).
+    putCount(c.count, n);
+    return n;
+}
+
 void* ThreadCache::refill(uint8_t sc, uint8_t arena, Slab* slab) {
     // Batch-allocate from slab into the arena-specific lane
     auto c = lane(idx(arena, sc));
+    // A stale stack still holds slots: settle them and hand one out.
+    if (getCount(c.count) & kStaleBit) [[unlikely]] {
+        if (const uint16_t n = settleStaleLane(c, sc)) {
+            putCount(c.count, static_cast<uint16_t>(n - 1));
+            return c.ptrs[n - 1];
+        }
+    }
     size_t batch = kThreadCacheBatchSize;
     if (batch > kLaneDepth) batch = kLaneDepth;
 
+    // The batch is collected here and put into the stack by atomic stores
+    // (putSlot): the scan may be reading the stack's slots under a count it
+    // loaded before the stack emptied.
+    void* buf[kLaneDepth];
+    size_t got = 0;
     // Magazine fast path: try to satisfy the refill from the lock-free depot
     // (a batch a peer thread freed). No slab lock_, no bitmap scan.
-    if (Slab::magazineEnabled()) {
-        size_t got = slab->allocateBatchMag(c.ptrs);
-        if (got > 0) {
-            c.count = static_cast<uint16_t>(got - 1);
-            return c.ptrs[got - 1];
-        }
+    if (Slab::magazineEnabled()) got = slab->allocateBatchMag(buf);
+    if (got == 0) got = slab->allocateBatch(buf, batch);
+    if (got == 0) return nullptr;
+    if (g_alloc_settle_armed.load(std::memory_order_relaxed)) [[unlikely]] {
+        if (auto settle = g_alloc_settle_page) settleSlots(buf, got, classSize(sc), settle);
     }
 
-    size_t got = slab->allocateBatch(c.ptrs, batch);
-    if (got == 0) return nullptr;
-
     // Return one, keep the rest in cache
-    c.count = static_cast<uint16_t>(got - 1);
-    return c.ptrs[got - 1];
+    for (size_t k = 0; k + 1 < got; ++k) putSlot(&c.ptrs[k], buf[k]);
+    putCount(c.count, static_cast<uint16_t>(got - 1));
+    return buf[got - 1];
 }
 
 namespace {
@@ -216,12 +256,20 @@ void drainRangeToSlabs(void** ptrs, size_t start, size_t n,
 
 void ThreadCache::drain(uint8_t sc, uint8_t arena, Slab* all_slabs, PageMap* page_map) {
     auto c = lane(idx(arena, sc));
+    // A stale stack: its slots are settled and the bit cleared, and it is
+    // drained only if it is full as well. Every count below is this one
+    // load (see getCount).
+    uint16_t n = getCount(c.count);
+    if (n & kStaleBit) [[unlikely]] {
+        n = settleStaleLane(c, sc);
+        if (n < kLaneDepth) return;
+    }
     // Drain half the lane
-    size_t to_drain = c.count / 2;
-    if (to_drain == 0) to_drain = c.count;
-    const size_t start = c.count - to_drain;
+    size_t to_drain = n / 2;
+    if (to_drain == 0) to_drain = n;
+    const size_t start = n - to_drain;
     drainRangeToSlabs(c.ptrs, start, to_drain, sc, all_slabs, page_map);
-    c.count = static_cast<uint16_t>(start);
+    putCount(c.count, static_cast<uint16_t>(start));
 }
 
 void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
@@ -232,10 +280,10 @@ void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
     // routing back to the slabs.
     for (uint32_t i = 0; i < num_stacks_; ++i) {
         auto c = this->lane(i);
-        if (c.count > 0) {
-            drainRangeToSlabs(c.ptrs, 0, c.count, static_cast<uint8_t>(i & (kLaneStride - 1)), all_slabs, page_map);
-            c.count = 0;
-        }
+        // (A stale stack drains like any other.)
+        const uint16_t n = getCount(c.count) & kCountMask;
+        if (n > 0) drainRangeToSlabs(c.ptrs, 0, n, static_cast<uint8_t>(i & (kLaneStride - 1)), all_slabs, page_map);
+        if (getCount(c.count)) putCount(c.count, 0);
     }
 }
 
@@ -1526,19 +1574,23 @@ struct SmashFastRedirect : SmashRedirect {
     // SmashHeap::noteBlockOnHeldPages for a block the lean malloc handed out:
     // a recycled slot on a page the compressor holds is marked, so the
     // restore its first write causes is not counted as recompression thrash
-    // (test_alloc_reopen). Reached by a tail call once anything has been
-    // compressed, so the fast path itself still saves no registers.
+    // (test_alloc_reopen), and since the port of upstream #201 a page that
+    // is not ACTIVE is settled, so that the kernel can write the block.
+    // Reached by a tail call once a page may have left ACTIVE
+    // (g_alloc_settle_armed), so the fast path itself still saves no
+    // registers.
     [[gnu::noinline]] static void* noteHeld(void* p, uint8_t sc) {
         using namespace smash;
         PageStateTable* states = g_fast_span_table.states;
         const uintptr_t off = reinterpret_cast<uintptr_t>(p) - g_fast_span_table.base;
         if (!states || off >= g_fast_span_table.size) return p;
+        const size_t first = off >> kPageShift;
         const size_t last = (off + classSize(sc) - 1) >> kPageShift;
-        for (size_t i = off >> kPageShift; i <= last; ++i) {
+        for (size_t i = first; i <= last; ++i) {
             const PageState st = states->getRelaxed(i);
-            if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW ||
-                st == PageState::COMPRESSING) [[unlikely]]
-                states->markAllocReopened(i);
+            if (st != PageState::ACTIVE) [[unlikely]]
+                SmashHeap::blockOnHeldPage(*states, i == first ? reinterpret_cast<uintptr_t>(p)
+                                                               : g_fast_span_table.base + (i << kPageShift), i, st);
         }
         return p;
     }
@@ -1561,7 +1613,7 @@ struct SmashFastRedirect : SmashRedirect {
             // to the system allocator.
             if (ra && m.valid && m.key == key && m.base != kStdioArena) [[likely]] {
                 if (void* p = tc->allocate(sc, m.base)) [[likely]] {
-                    if (g_any_page_compressed.load(std::memory_order_relaxed))
+                    if (g_alloc_settle_armed.load(std::memory_order_relaxed))
                         return noteHeld(p, sc);
                     return p;
                 }

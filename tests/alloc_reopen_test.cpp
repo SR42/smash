@@ -18,8 +18,11 @@
 //      of each page stays live, the rest are freed. Wait until 90% of those
 //      pages are compressed.
 //   2. Allocate 2048 objects from C and write each. The first ~1900 land on
-//      the compressed pages ("reopened": compressed when malloc returned the
-//      slot), the rest on new pages. Then at once 2048 "C fresh" objects from
+//      the compressed pages ("reopened": compressed when step 2 began; since
+//      the port of upstream #201 the allocator brings such a page back
+//      itself before malloc returns, so it is no longer compressed then, and
+//      with SMASH_ALLOC_SETTLE=0, test_alloc_reopen_mark, the first write
+//      faults it back as before), the rest on new pages. Then at once 2048 "C fresh" objects from
 //      C (new pages) and 2048 "R fresh" from call site R, routed to another
 //      arena.
 //   3. Poll smash_page_info every 100 ms and note when each page is first
@@ -131,12 +134,14 @@ int main() {
     // reason test_thrash_backoff gives: a probe freed early leaves a slot that
     // would itself be reopened.
     const int c_arena = arena_for(survivor_pages.empty() ? nullptr : reinterpret_cast<void*>(survivor_pages[0]));
-    std::set<uintptr_t> reopened_set;
+    std::set<uintptr_t> reopened_set, compressed_before;
+    for (uintptr_t pg : survivor_pages)
+        if (state(pg) == kCompressed) compressed_before.insert(pg);
     std::vector<unsigned char*> c2(kCount);
     for (size_t k = 0; k < kCount; ++k) {
         c2[k] = static_cast<unsigned char*>(kSites[0]());
         const uintptr_t pg = pageOf(c2[k]);
-        if (state(pg) == kCompressed) reopened_set.insert(pg);
+        if (compressed_before.count(pg)) reopened_set.insert(pg);
         fill(c2[k], 2, k);
     }
     SiteFn r_site = nullptr;
