@@ -625,6 +625,7 @@ stated.
 | raw mremap / munmap of an external uffd page smash holds (UFFD_EVENT_REMAP / _UNMAP) | the remap note at `ext_uffd_`; the reader's re-key (`rekeyExternalRange`) and UNMAP drop; `extTarget` and the in-section `pageAddress` of `uffdCopy` / `uffdResolve` / `uffdMove` / `restoreScratchLocked`; the ext MOVE out into the twin scratch `ext_twin_`; `snapRead` (`vm::SnapGuard`); `vm::extChangeWait` in `ext::registerRange` / `ext::detachRange` | ✔ `SmashRawRemap` (protocol as encoded there; see its section) |
 | SmashAllocSettle: refill settle, alloc hold, stale lanes | `settleRefillBatch` (smash_heap.cpp) from `ThreadCache::refill` → `settleAllocPage`; `ThreadCache::markCachedLanes` → `holdCachedRange` (`scanThreadCaches`, after `scanFutexWaiters` in the tick); the stale bit in `ThreadCache::allocate` / `deallocate` (core/thread_cache.h) and `settleStaleLane` from `refill` / `drain`; `allocHeld` in `phase1Range` (uses the hold), `phase2Range`, `compressPage` (after the CAS, fenced), `armReadCheck`, `escalateToDeepMonitoring`, `flushPhase3Run` (compressor_thread.h) | ✔ refill path proven (Lean, every floor, Phase 3 on or off); cache path TLC only, with the residual windows below |
 | SmashAllocScan: the scan against the owner, step by step | `ThreadCache::markCachedLanes` (count load, OR, slot loads) against `allocate` / `deallocate` / `refill` / `drain` / `drainAll` / `reset` (core/thread_cache.h, smash_heap.cpp), every lane access atomic (`putSlot` / `putCount`) | ✔ TLC (2 blocks, weak and sc reads) and Lean (unbounded ticks, one tracked block) with untorn reads; a torn read violates; non-TAP age orders violate (not covered) |
+| SmashSigChain: the app's SIGSEGV/SIGBUS handler is chained to, never told smash's is the old one; re-entry from smash's own chained call takes the default action | `FaultHandler::appSigaction`, `AppDisposition`, `ChainScope` / `inChainCycle` (vm/fault_handler.h); the `sigaction` interposers (linux_syscall_wrappers.cpp, smash_heap.cpp); `ensureInstalled` / `takeBack` | ✔ `_fixed`, `_bypass_fixed`; Lean `fixed_safe`, `cb_noCycle` (signal(), sigset() and raw rt_sigaction bypass the interposer: breaker only) |
 
 ## Ranked gaps, and what covers them now
 
@@ -1405,3 +1406,34 @@ Release builds pass 5 of 5 both before and after the fix: 0 bad slot values and 
 **Cost** (same host, 3 interleaved runs × 4 rounds, load 3.7 → 2.6, `mbench` as above):
 - Lean malloc/free pair: 6.8–7.6 ns both before and after.
 - Refill-heavy loop, steady rounds: 23.2–23.5 ns per pair both before and after.
+
+## Chaining to an application's SIGSEGV/SIGBUS handler (SmashSigChain)
+
+smash's fault handler chains every fault it does not own to the application's handler. HotSpot (signals_posix.cpp) installs its SIGSEGV/SIGBUS handlers after smash, saves the old handler sigaction reports as its chained handler (UseSignalChaining), calls it for a fault the VM does not recognize, and treats a return as "handled"; SIG_DFL there means "unexpected": the VM's crash reporter runs (hs_err). On master the old handler is smash's, and smash's compressor tick then takes SIGSEGV back (`FaultHandler::ensureInstalled`), recording HotSpot's handler as the one it chains to. A genuine JVM crash then goes smash -> HotSpot -> smash -> HotSpot ... (measured on the x86-64 test host, OpenJDK 25, with the Java fixes of #196/#197/#200 merged: 2.1 M chain lines in 60 s, no hs_err, killed; measured on macOS, Temurin 26: 1948 nested chains, then SIGILL, no hs_err). A crash before the take-back goes HotSpot -> smash -> SIG_DFL: SIGSEGV, no hs_err.
+
+The fix (src/vm/fault_handler.h `AppDisposition`, `appSigaction`, `ChainScope`; the sigaction interposers in src/linux_syscall_wrappers.cpp and src/smash_heap.cpp):
+- While smash's handler runs, sigaction for SIGSEGV/SIGBUS is served from a virtual disposition: the application's handler is recorded as the one smash chains to, not installed, and the old disposition reported is the one the application would have had without smash (SIG_DFL, or the handler before smash), never smash's. The kernel keeps running smash first.
+- Chain-cycle breaker, for handlers installed behind the interposer (raw rt_sigaction as Go does without cgo, signal()): smash's handler entered again from inside its own chained call with the same siginfo takes the default action instead of chaining again.
+
+`SmashSigChain.tla`: the application installs once (through sigaction, or behind the interposer with `Bypass`), the take-back can happen at any time, and one fault (smash's, the application's own, or neither's) is handled as a stack of handler frames with re-execution on return. Linux's dieOfFault (block the signal and return) and macOS's (terminate) are both modeled, and a HotSpot-like application (returns after a chained call) as well as one that goes to its fatal path after it (`Fallthrough`). Invariants: `Faithful` (every fault ends as without smash: smash and application faults served, an unowned fault reaches the application's fatal path if it installed a handler, else the process dies of the signal), `NoCycle` (no more than MaxDepth = 6 nested handler calls or MaxRefault = 2 re-executions), `TypeOK`.
+
+| cfg | Virtual | CycleBreak | Bypass | TLC (`-deadlock`, 4 workers) |
+|---|---|---|---|---|
+| `_master_buggy` | no | no | no | Faithful violated (8-state trace: install, crash before the take-back, app -> smash -> SIG_DFL, the process dies of SIGSEGV) |
+| `_master_cycle_buggy` | no | no | no | NoCycle violated (10-state trace: take-back, smash -> app -> smash ...) |
+| `_fixed` (Linux), `_macos_fixed`, `_fallthrough_fixed` | yes | yes | no | no error (15 / 14 / 15 distinct states) |
+| `_virtualonly_fixed` | yes | no | no | no error (15 distinct states): the virtual disposition alone suffices for sigaction |
+| `_breakonly_buggy` | no | yes | no | Faithful violated (8-state trace): the breaker alone ends the cycle but the process dies without its crash report |
+| `_breakonly_nocycle_fixed` | no | yes | no | NoCycle holds (42 distinct states) |
+| `_bypass_nobreak_buggy` | yes | no | yes | NoCycle violated (10-state trace) |
+| `_bypass_fixed`, `_bypass_macos_fixed` | yes | yes | yes | NoCycle holds (42 / 34 distinct states); Faithful cannot hold for a HotSpot-like handler installed behind the interposer (the process dies of the fault, without a crash report) |
+
+`SmashSigChain.lean` (same state machine; any MaxDepth / MaxRefault within the stated bounds, any interleaving of the take-back):
+- `fixed_safe`: with the virtual disposition and an application that installs through sigaction, for either platform, either application flavour, with or without the breaker, and MaxDepth >= 2, every reachable state is Faithful and NoCycle.
+- `cb_noCycle`: with the breaker and MaxDepth >= 4, no reachable state cycles, for any install path and platform.
+- `master_violates_faithful`, `master_cycles`: the two master traces.
+- Axioms: `propext` only (the master traces: none). Checked with `~/.elan/bin/lean`, Lean 4.37.1.
+
+Not modeled: several threads faulting at once (each fault's frames are on its own thread; the breaker's records are keyed by siginfo address), SA_RESETHAND (emulated in the handler), and the ring of published dispositions (a reader's copy is torn only after 16 publications during the copy).
+
+Regression tests: `tests/signal_chain_cycle_test.cpp` (`test_signal_chain_cycle_{late,late_hotspot,early_hotspot,late_bus}` on both platforms, plus `raw_late{,_hotspot}` on Linux; `_nouffd` variants on Linux; `_nofix_fails` controls with `SMASH_SIGCHAIN_FIX=0`), and `tests/java_crash_report_test.cmake` (`test_java_crash_report_delay{0,5}{,_nofix_fails}`, when a JDK is installed).

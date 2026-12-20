@@ -2416,6 +2416,11 @@ SMASH_VISIBLE int sigaction(int sig, const struct sigaction* act, struct sigacti
     SMASH_LAZY_RESOLVE(fn_t, sigaction);
     struct sigaction copy;
     act = smash::sigwrap::keepFaultSignalsInMask(act, &copy);
+    // Then a SIGSEGV/SIGBUS handler is recorded, not installed, and the app
+    // is never told smash's handler is the old one (FaultHandler::appSigaction:
+    // an app that chains to the old handler, like HotSpot, and smash's take-back
+    // of SIGSEGV chained to each other forever on a fault neither owns).
+    if (smash::vm::FaultHandler::appSigaction(sig, act, old)) return 0;
     if (real_sigaction) return real_sigaction(sig, act, old);
     if (__sigaction) return __sigaction(sig, act, old);
     errno = ENOSYS;

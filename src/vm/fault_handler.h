@@ -19,6 +19,7 @@
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 #include <execinfo.h>
 #include "platform_mem.h"  // g_uffd_fd (SIGBUS ownership in uffd mode)
@@ -132,6 +133,25 @@ inline int& faultDepth() { return g_fault_depth; }
 #endif
 
 #if defined(__APPLE__) || defined(__linux__)
+
+// The kernel's sigaction, bypassing smash's own sigaction interposer (which
+// shows the application a virtual SIGSEGV/SIGBUS disposition, see
+// FaultHandler::appSigaction). Linux: libsmash is linked -Bsymbolic, so a
+// plain sigaction() call from inside it binds to the interposer; glibc exports
+// the implementation as __sigaction. macOS: dyld does not apply an image's
+// own __interpose tuples to that image's calls, so sigaction() is libSystem's.
+#if defined(__linux__)
+}  // namespace smash::vm
+extern "C" int __sigaction(int, const struct sigaction*, struct sigaction*) __attribute__((weak));
+namespace smash::vm {
+inline int realSigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    return ::__sigaction(sig, act, old);
+}
+#else
+inline int realSigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    return ::sigaction(sig, act, old);
+}
+#endif
 
 #if defined(__linux__) && defined(__aarch64__)
 // Walk the arm64 signal frame's context records (struct _aarch64_ctx
@@ -255,9 +275,123 @@ inline void releaseThreadAltStack() {
 class FaultHandler {
     FaultCallback callback_ = nullptr;
     void* callback_ctx_ = nullptr;
-    struct sigaction old_sigsegv_{};
-    struct sigaction old_sigbus_{};
     std::atomic<bool> running_{false};
+
+    // ── The application's SIGSEGV/SIGBUS disposition ───────────────────────
+    // What the application would see as the disposition without smash: the
+    // one in place when smash installed its handler, then whatever the
+    // application installs. smash's handler chains to it for every fault it
+    // does not own. While smash's handler runs (signal mode), the sigaction
+    // interposer (appSigaction) records an application's SIGSEGV/SIGBUS
+    // handler here instead of installing it, and reports this disposition,
+    // never smash's handler, as the old one. The kernel's disposition stays
+    // smash's, so smash keeps first claim on its own faults without having
+    // to take the signal back (ensureInstalled), and the application never
+    // sees smash's handler as the one it should chain to.
+    //
+    // Why: HotSpot (and any handler that chains like it) saves the old
+    // handler sigaction reports, calls it for a fault it does not
+    // recognize, and treats a return as "handled". When the old handler was
+    // smash's and smash later took the signal back saving HotSpot's handler
+    // as its own old one, an unrecognized fault (a genuine JVM crash) went
+    // smash -> HotSpot -> smash -> HotSpot ... and never reached HotSpot's
+    // crash reporter (no hs_err file, a spinning process). A JVM crash
+    // before the take-back went HotSpot -> smash -> SIG_DFL instead: killed
+    // by SIGSEGV, again without hs_err. model/SmashSigChain.tla, .lean.
+    //
+    // Published lock-free (an application handler may call sigaction, and
+    // smash's handler reads it): a writer fills the next ring slot and swaps
+    // the pointer. A reader copies the slot it loaded; the copy is torn only
+    // if kAppSlots further dispositions are published during the copy.
+    static constexpr unsigned kAppSlots = 16;
+    struct AppDisposition {
+        struct sigaction ring[kAppSlots];
+        std::atomic<unsigned> next;                  // zero: static storage
+        std::atomic<const struct sigaction*> cur;    // nullptr: SIG_DFL
+    };
+    static inline AppDisposition app_disp_[2];  // [0] SIGSEGV, [1] SIGBUS
+    static inline const struct sigaction kDflAction{};  // SIG_DFL, no flags
+    static AppDisposition& appDisp(int sig) { return app_disp_[sig == SIGBUS ? 1 : 0]; }
+    static const struct sigaction* appDisposition(int sig) {
+        const struct sigaction* a = appDisp(sig).cur.load(std::memory_order_acquire);
+        return a ? a : &kDflAction;
+    }
+    // Make `a` the application's disposition; returns the previous one.
+    static const struct sigaction* publishAppDisposition(int sig, const struct sigaction& a) {
+        AppDisposition& d = appDisp(sig);
+        struct sigaction* slot =
+            &d.ring[d.next.fetch_add(1, std::memory_order_relaxed) % kAppSlots];
+        *slot = a;
+        const struct sigaction* prev = d.cur.exchange(slot, std::memory_order_acq_rel);
+        return prev ? prev : &kDflAction;
+    }
+
+    // SMASH_SIGCHAIN_FIX (negative tests only; cached in start()): "0" turns
+    // off both the virtual disposition and the chain-cycle breaker (master's
+    // behaviour), "novirtual" / "nocyclebreak" one of them.
+    static inline bool virtual_disp_enabled_ = true;
+    static inline bool cycle_break_enabled_ = true;
+
+    // ── Chain-cycle breaker ───────────────────────────────────────────────
+    // A handler installed behind smash's back (raw rt_sigaction as Go does
+    // without cgo, signal(), sigset(): none of them reach the interposer) is
+    // told smash's handler is the old one; ensureInstalled later takes the
+    // signal back and records that handler as the one smash chains to. If it
+    // chains for a fault neither owns, smash's handler is entered again from
+    // inside its own chained call with the SAME siginfo: a cycle. Each chained
+    // call is recorded (siginfo pointer, smash's frame address); re-entry
+    // with a recorded siginfo from deeper on the stack is the cycle, and
+    // smash then takes the default action instead of chaining again (the
+    // process dies of the fault rather than spinning). No TLS: a siginfo
+    // pointer is a live signal frame of one thread, so it identifies the
+    // thread. A record left behind by an application handler that left by
+    // siglongjmp cannot match a later fault: that fault's frame (and so its
+    // siginfo) sits at the same place only if smash's frame does too, which
+    // is not deeper than the recorded one; it is reused by the next chained
+    // call with that siginfo. If all slots are taken, a call is not recorded
+    // (no detection for it, as before).
+    static constexpr int kChainSlots = 64;
+    struct ChainRecord {
+        std::atomic<const void*> info;  // nullptr free, kClaiming being filled (static storage: zero)
+        std::atomic<uintptr_t> frame;
+    };
+    static inline ChainRecord chain_records_[kChainSlots];
+    static inline const void* const kClaiming = reinterpret_cast<const void*>(1);
+    static bool inChainCycle(const void* info, uintptr_t frame) {
+        for (auto& r : chain_records_)
+            if (r.info.load(std::memory_order_acquire) == info &&
+                frame < r.frame.load(std::memory_order_relaxed))
+                return true;
+        return false;
+    }
+    struct ChainScope {
+        ChainRecord* rec = nullptr;
+        ChainScope(const void* info, uintptr_t frame) {
+            if (!cycle_break_enabled_ || !info) return;
+            for (auto& r : chain_records_) {  // a stale record of this frame first
+                if (r.info.load(std::memory_order_acquire) != info) continue;
+                const void* exp = info;
+                if (r.info.compare_exchange_strong(exp, kClaiming, std::memory_order_acq_rel)) {
+                    rec = &r;
+                    break;
+                }
+            }
+            for (int i = 0; !rec && i < kChainSlots; ++i) {
+                const void* exp = nullptr;
+                if (chain_records_[i].info.compare_exchange_strong(exp, kClaiming,
+                                                                   std::memory_order_acq_rel))
+                    rec = &chain_records_[i];
+            }
+            if (!rec) return;
+            rec->frame.store(frame, std::memory_order_relaxed);
+            rec->info.store(info, std::memory_order_release);
+        }
+        ~ChainScope() {
+            if (rec) rec->info.store(nullptr, std::memory_order_release);
+        }
+        ChainScope(const ChainScope&) = delete;
+        ChainScope& operator=(const ChainScope&) = delete;
+    };
 
 #ifdef __APPLE__
     // Mach exception ports mode (SMASH_USE_MACH_EXCEPTIONS=1).
@@ -366,7 +500,7 @@ class FaultHandler {
     // ourselves and re-raise so the original disposition (often
     // SIG_DFL → terminate, sometimes a Python C-level handler) takes
     // over. Without this carve-out, a user-space raise(SIGSEGV)
-    // fed through smash's handler chains to whatever old_sigsegv_
+    // fed through smash's handler chains to whatever the app disposition
     // was — which on Linux+Python is SIG_DFL — and the chain logic
     // works *most* of the time, but races with ensureInstalled() can
     // re-arm our handler in the µs-window between signal(SIG_DFL)
@@ -422,6 +556,7 @@ class FaultHandler {
         }
 #endif
         int saved_errno = errno;
+        const uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
         // Bounded re-entry guard is LINUX ONLY — see faultDepth() decl for why
         // macOS must not touch TLS in the handler. On macOS depthOk is always
         // true (master's guard-free behavior); the Linux path caps recursion.
@@ -499,27 +634,42 @@ class FaultHandler {
             return;
         }
         // Not our fault — chain to previous handler.
-        // KNOWN ISSUE on macOS with SpiderMonkey/V8/wasm: those engines
-        // install their own SIGBUS handler in a way that, combined with
-        // ensureInstalled() re-claiming, can recurse smash → engine →
-        // smash. The clean fix is task-level Mach exception ports
-        // instead of POSIX signal handlers. Tracked in FIREFOX_PLAN.md.
-        const struct sigaction* old = (sig == SIGSEGV)
-            ? &instance_->old_sigsegv_ : &instance_->old_sigbus_;
-        const ChainKind kind = chainKind(*old);
+        // An engine that installs its handler through sigaction (HotSpot,
+        // SpiderMonkey, V8) is recorded in the application's disposition and
+        // was told the pre-smash disposition was the old one, so it never
+        // chains back here; one installed behind the interposer's back can,
+        // and the chain-cycle breaker stops that.
+        //
+        // A copy: the application may publish a new disposition meanwhile.
+        const struct sigaction* const disp = appDisposition(sig);
+        const struct sigaction old_copy = *disp;
+        const struct sigaction* old = &old_copy;
+        ChainKind kind = chainKind(*old);
+        // Entered again from inside our own chained call for this very
+        // fault (see ChainScope): nobody owns it. Take the default action.
+        const bool cycle = cycle_break_enabled_ && inChainCycle(info, frame);
+        if (cycle) kind = kChainDfl;
 
         // SMASH_SIGTRACE=1 — async-signal-safe one-line trace per chain.
         // Flag cached at install time; getenv() here would not be
         // async-signal-safe (see sigtrace_enabled_ declaration).
         if (sigtrace_enabled_) {
             static const char* const kNames[] = {"SIG_DFL", "SIG_IGN", "SA_SIGINFO", "OTHER"};
-            char buf[160];
+            char buf[176];
             int n = smash::safe_snprintf(buf, sizeof(buf),
-                "[smash sig] sig=%d si_code=%d si_addr=%p chain_kind=%s flags=0x%x\n",
+                "[smash sig] sig=%d si_code=%d si_addr=%p chain_kind=%s flags=0x%x%s\n",
                 sig, info->si_code, info->si_addr, kNames[kind],
-                (unsigned)old->sa_flags);
+                (unsigned)old->sa_flags, cycle ? " cycle" : "");
             if (n > 0) (void)!write(2, buf, (size_t)n);
         }
+
+        // SA_RESETHAND: the kernel would have reset the application's
+        // disposition to SIG_DFL on delivery; do the same to the virtual one.
+        if ((kind == kChainInfo || kind == kChainPlain) && (old->sa_flags & SA_RESETHAND)) {
+            const struct sigaction* exp = disp;
+            appDisp(sig).cur.compare_exchange_strong(exp, &kDflAction, std::memory_order_acq_rel);
+        }
+        ChainScope chain_scope(kind == kChainInfo || kind == kChainPlain ? info : nullptr, frame);
 
         // Declining never changes the process-wide disposition while the
         // process keeps running. Other threads keep taking smash faults
@@ -660,7 +810,7 @@ class FaultHandler {
         struct sigaction dfl{};
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
-        sigaction(sig, &dfl, nullptr);
+        realSigaction(sig, &dfl, nullptr);
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, sig);
@@ -859,6 +1009,10 @@ public:
         sigtrace_enabled_ = st && st[0] == '1';
         const char* bt = std::getenv("SMASH_DUMP_CRASH_BT");
         dump_crash_bt_enabled_ = bt && bt[0] == '1';
+        const char* fx = std::getenv("SMASH_SIGCHAIN_FIX");
+        const bool fix_off = fx && fx[0] == '0';
+        virtual_disp_enabled_ = !fix_off && !(fx && !std::strcmp(fx, "novirtual"));
+        cycle_break_enabled_ = !fix_off && !(fx && !std::strcmp(fx, "nocyclebreak"));
         const char* fm = std::getenv("SMASH_FAULT_MASK");
         fault_mask_enabled_ = !(fm && fm[0] == '0');
 
@@ -882,11 +1036,11 @@ public:
         // our handler still installed (inherited): keep the saved previous
         // handlers, or a non-smash fault would chain back into this handler.
         struct sigaction prev{};
-        sigaction(SIGSEGV, &sa, &prev);
-        if (prev.sa_sigaction != signalHandler) old_sigsegv_ = prev;
-        sigaction(SIGBUS, &sa, &prev);
-        if (prev.sa_sigaction != signalHandler) old_sigbus_ = prev;
-        running_.store(true);
+        realSigaction(SIGSEGV, &sa, &prev);
+        if (prev.sa_sigaction != signalHandler) publishAppDisposition(SIGSEGV, prev);
+        realSigaction(SIGBUS, &sa, &prev);
+        if (prev.sa_sigaction != signalHandler) publishAppDisposition(SIGBUS, prev);
+        running_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -902,9 +1056,11 @@ public:
             return;
         }
 #endif
-        sigaction(SIGSEGV, &old_sigsegv_, nullptr);
-        sigaction(SIGBUS, &old_sigbus_, nullptr);
-        running_.store(false);
+        running_.store(false, std::memory_order_release);  // interposer: pass through from now on
+        const struct sigaction segv = *appDisposition(SIGSEGV);
+        const struct sigaction bus = *appDisposition(SIGBUS);
+        realSigaction(SIGSEGV, &segv, nullptr);
+        realSigaction(SIGBUS, &bus, nullptr);
         instance_ = nullptr;
     }
 
@@ -926,7 +1082,7 @@ public:
 #endif
         instance_->ensureInstalled();
         struct sigaction cur{};
-        if (sigaction(SIGSEGV, nullptr, &cur) != 0) return false;
+        if (realSigaction(SIGSEGV, nullptr, &cur) != 0) return false;
         return (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == signalHandler;
     }
 
@@ -951,7 +1107,7 @@ public:
 #endif
 
         struct sigaction current{};
-        sigaction(SIGSEGV, nullptr, &current);
+        realSigaction(SIGSEGV, nullptr, &current);
         bool need_reinstall = (current.sa_sigaction != signalHandler);
 
 #ifdef __APPLE__
@@ -964,7 +1120,7 @@ public:
 #endif
         bool bus_reinstall = false;
         if (want_bus) {
-            sigaction(SIGBUS, nullptr, &current);
+            realSigaction(SIGBUS, nullptr, &current);
             bus_reinstall = (current.sa_sigaction != signalHandler);
         }
 
@@ -974,8 +1130,71 @@ public:
         sa.sa_sigaction = signalHandler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | (altStackWanted() ? SA_ONSTACK : 0);
         handlerMask(&sa.sa_mask);
-        if (need_reinstall) sigaction(SIGSEGV, &sa, &old_sigsegv_);
-        if (bus_reinstall) sigaction(SIGBUS, &sa, &old_sigbus_);
+        if (need_reinstall) takeBack(SIGSEGV, sa);
+        if (bus_reinstall) takeBack(SIGBUS, sa);
+    }
+
+    // Install smash's handler `sa` for `sig`; a foreign handler found there
+    // (installed behind the interposer's back) becomes the application's
+    // disposition, the one smash chains to.
+    static void takeBack(int sig, const struct sigaction& sa) {
+        struct sigaction prev{};
+        if (realSigaction(sig, &sa, &prev) != 0) return;
+        if (prev.sa_sigaction != signalHandler) publishAppDisposition(sig, prev);
+    }
+
+    // The sigaction interposers (linux_syscall_wrappers.cpp, smash_heap.cpp)
+    // call this first. For SIGSEGV/SIGBUS while smash's signal handler is
+    // running, it serves the call from the application's (virtual)
+    // disposition and returns true: `act` is recorded as the handler smash
+    // chains to, not installed, and `old` receives the previous application
+    // disposition, never smash's handler (see AppDisposition). Otherwise it
+    // returns false and the caller performs the real sigaction.
+    // Async-signal-safe: no locks, no allocation (an application handler
+    // may call it).
+    static bool appSigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+        if (sig != SIGSEGV && sig != SIGBUS) return false;
+        if (!virtual_disp_enabled_) return false;
+        FaultHandler* self = instance_;
+        if (!self || !self->running_.load(std::memory_order_acquire)) return false;
+        if (shutting_down_.load(std::memory_order_acquire)) return false;
+#ifdef __APPLE__
+        if (self->mach_mode_) return false;
+#endif
+        struct sigaction rec{};
+        if (act) rec = *act;  // before any state change: a bad pointer faults here, as in libc
+        // The kernel's disposition must be smash's; one installed behind our
+        // back is the application's latest.
+        struct sigaction cur{};
+        if (realSigaction(sig, nullptr, &cur) != 0) return false;
+        if (cur.sa_sigaction != signalHandler) {
+            struct sigaction sa{};
+            sa.sa_sigaction = signalHandler;
+            sa.sa_flags = SA_SIGINFO | SA_NODEFER | (altStackWanted() ? SA_ONSTACK : 0);
+            handlerMask(&sa.sa_mask);
+            takeBack(sig, sa);
+            if (realSigaction(sig, nullptr, &cur) != 0 || cur.sa_sigaction != signalHandler)
+                return false;
+        }
+        const struct sigaction* prev = nullptr;
+        if (act) {
+            // As the kernel would store it: SIGKILL/SIGSTOP cannot be in a
+            // mask, and libc's restorer (x86-64) is reported back.
+            sigdelset(&rec.sa_mask, SIGKILL);
+            sigdelset(&rec.sa_mask, SIGSTOP);
+#if defined(__linux__) && defined(__x86_64__)
+            constexpr int kSaRestorer = 0x04000000;  // <asm/signal.h>; not in glibc's headers
+            if (cur.sa_flags & kSaRestorer) {
+                rec.sa_flags |= kSaRestorer;
+                rec.sa_restorer = cur.sa_restorer;
+            }
+#endif
+            prev = publishAppDisposition(sig, rec);
+        } else {
+            prev = appDisposition(sig);
+        }
+        if (old) *old = *prev;
+        return true;
     }
 
     ~FaultHandler() { stop(); }

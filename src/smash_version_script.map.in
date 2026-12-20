@@ -186,7 +186,8 @@
     sem_wait;
     sem_timedwait;
     sigprocmask;
-    # A handler's sa_mask must not block SIGSEGV/SIGBUS either.
+    # A handler's sa_mask must not block SIGSEGV/SIGBUS either, and an app's
+    # SIGSEGV/SIGBUS handler is chained to, not installed.
     sigaction;
     sigaltstack;
     mlock;

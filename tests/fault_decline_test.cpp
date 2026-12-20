@@ -6,7 +6,7 @@
 // timeout, in two modes:
 //
 //   chain  The app installs its own SIGSEGV handler after smash (smash
-//          re-claims SIGSEGV and chains to it). Thread A takes the app's own
+//          keeps running first and chains to it). Thread A takes the app's own
 //          faults: null-page probes recovered with siglongjmp, and
 //          pthread_kill(self, SIGSEGV) "pings" the handler returns from.
 //          Meanwhile B threads read compressed smash pages. Asserts: the
@@ -48,6 +48,7 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -138,10 +139,22 @@ void appHandler(int sig, siginfo_t* si, void*) {
     _exit(3);
 }
 
+// The handler the kernel runs for SIGSEGV. Not sigaction(): smash's
+// interposer reports the app's own handler (the disposition the app would
+// have without smash) while the kernel runs smash's first.
 void* currentSegv() {
+#ifdef __linux__
+    struct { void* handler; unsigned long flags; void* restorer; uint64_t mask; } k{};
+    syscall(SYS_rt_sigaction, SIGSEGV, nullptr, &k, 8);
+    return k.handler;
+#else
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     struct sigaction cur{};
-    sigaction(SIGSEGV, nullptr, &cur);
+    syscall(SYS_sigaction, SIGSEGV, nullptr, &cur);
+#pragma clang diagnostic pop
     return reinterpret_cast<void*>(cur.sa_sigaction);
+#endif
 }
 
 int runChain() {
@@ -151,8 +164,9 @@ int runChain() {
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, nullptr);
-    // smash re-claims SIGSEGV at the start of its next compressor tick and
-    // chains to us. Allow 10 s: a tick can outlast 2 s (nightly arm64,
+    // smash keeps running first (its sigaction interposer records our
+    // handler as the one it chains to), or, without it, re-claims SIGSEGV at
+    // the start of its next compressor tick. Allow 10 s: a tick can outlast 2 s (nightly arm64,
     // SMASH_TRACK_EXTERNAL=1, a repeat run skipped here).
     void* smash_h = nullptr;
     for (int t = 0; t < 1000 && !smash_h; ++t) {

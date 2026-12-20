@@ -1769,13 +1769,15 @@ extern "C" int smash_sigprocmask(int how, const sigset_t* set, sigset_t* old) {
         how, keepFaultSignals(how, set, &copy), old);
 }
 
-// sigaction: never let a handler's sa_mask block SIGSEGV/SIGBUS either (a
-// handler that touches a compressed page would be killed). Same as the
-// Linux wrapper (linux_syscall_wrappers.cpp); SMASH_SIGACTION_MASK=0 keeps
-// the mask as given (negative test only). libSystem's signal() and sigset()
-// do not call through this interposer (measured on macOS 26: a
-// DYLD_INSERT_LIBRARIES interposer of sigaction sees no call from them), but
-// they install an empty sa_mask, so they need no wrapper.
+// sigaction: two rules for SIGSEGV/SIGBUS. (1) Never let a handler's sa_mask
+// block them (a handler that touches a compressed page would be killed);
+// SMASH_SIGACTION_MASK=0 keeps the mask as given (negative test only).
+// (2) An application's SIGSEGV/SIGBUS handler is chained to, not installed,
+// and the application never sees smash's handler as the old one
+// (FaultHandler::appSigaction). Same as the Linux wrapper. libSystem's
+// signal() and sigset() do not call through this interposer (measured on
+// macOS 26); they install an empty sa_mask, and ensureInstalled() takes such
+// a handler back as before, the chain-cycle breaker covering it.
 using sigaction_fn = int(*)(int, const struct sigaction*, struct sigaction*);
 extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct sigaction* old);
 SMASH_INTERPOSE(smash_sigaction, sigaction);
@@ -1791,6 +1793,7 @@ extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct siga
         sigdelset(&copy.sa_mask, SIGBUS);
         act = &copy;
     }
+    if (smash::vm::FaultHandler::appSigaction(sig, act, old)) return 0;
     return reinterpret_cast<sigaction_fn>(smash_interpose_smash_sigaction.original)(sig, act, old);
 }
 

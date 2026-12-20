@@ -891,6 +891,98 @@ foreach(_fd_kind chain fatal)
   endforeach()
 endforeach()
 
+# A fault neither smash nor the application owns reaches the application's
+# fatal path instead of cycling smash -> app -> smash (HotSpot: no hs_err, a
+# spinning JVM). The app chains to the old handler sigaction reported, like
+# HotSpot. Linux with uffd on/off, macOS. The _nofix_fails controls run with
+# SMASH_SIGCHAIN_FIX=0 (master's behaviour) and must fail. Skips (77) if
+# nothing gets compressed. model/SmashSigChain.tla, .lean.
+add_executable(signal_chain_cycle_test signal_chain_cycle_test.cpp)
+set_target_properties(signal_chain_cycle_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(signal_chain_cycle_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(signal_chain_cycle_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(APPLE)
+  set(_sc_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+  set(_sc_uffd_cases "-")
+  set(_sc_modes late late_hotspot early_hotspot late_bus)
+  set(_sc_nofix_modes late late_hotspot early_hotspot late_bus)
+else()
+  set(_sc_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+  set(_sc_uffd_cases 1 0)
+  set(_sc_modes late late_hotspot early_hotspot late_bus raw_late raw_late_hotspot)
+  set(_sc_nofix_modes late late_hotspot early_hotspot raw_late raw_late_hotspot)
+endif()
+foreach(_sc_uffd ${_sc_uffd_cases})
+  set(_sc_env ${_sc_pre} "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1")
+  set(_sc_sfx "")
+  if(NOT _sc_uffd STREQUAL "-")
+    list(APPEND _sc_env "SMASH_UFFD=${_sc_uffd}")
+    if(_sc_uffd STREQUAL "0")
+      set(_sc_sfx "_nouffd")
+    endif()
+  endif()
+  set(_sc_nofix ${_sc_nofix_modes})
+  if(_sc_uffd STREQUAL "1")
+    list(APPEND _sc_nofix late_bus)  # SIGBUS is smash's (taken back) only with uffd
+  endif()
+  foreach(_sc_mode ${_sc_modes})
+    add_test(NAME test_signal_chain_cycle_${_sc_mode}${_sc_sfx}
+      COMMAND ${CMAKE_COMMAND} -E env ${_sc_env} $<TARGET_FILE:signal_chain_cycle_test> ${_sc_mode})
+    set_tests_properties(test_signal_chain_cycle_${_sc_mode}${_sc_sfx} PROPERTIES
+      TIMEOUT 180 SKIP_RETURN_CODE 77)
+  endforeach()
+  foreach(_sc_mode ${_sc_nofix})
+    add_test(NAME test_signal_chain_cycle_${_sc_mode}${_sc_sfx}_nofix_fails
+      COMMAND ${CMAKE_COMMAND} -E env ${_sc_env} "SMASH_SIGCHAIN_FIX=0"
+        $<TARGET_FILE:signal_chain_cycle_test> ${_sc_mode})
+    set_tests_properties(test_signal_chain_cycle_${_sc_mode}${_sc_sfx}_nofix_fails PROPERTIES
+      TIMEOUT 180 WILL_FAIL TRUE)
+  endforeach()
+endforeach()
+
+# The same for HotSpot itself (when a JDK is installed): a genuine JVM crash
+# (Unsafe read of an unmapped address) writes hs_err and exits as it does
+# without smash (Linux: 134), crashing at once (before smash's first
+# compressor tick) and after 5 s. _nofix_fails: SMASH_SIGCHAIN_FIX=0.
+if(APPLE)
+  execute_process(COMMAND /usr/libexec/java_home OUTPUT_VARIABLE _jh
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _jh_rc)
+  if(_jh_rc EQUAL 0)
+    # /usr/bin/java is a SIP stub that drops DYLD_INSERT_LIBRARIES.
+    find_program(SMASH_JAVA java HINTS "${_jh}/bin" NO_DEFAULT_PATH)
+    find_program(SMASH_JAVAC javac HINTS "${_jh}/bin" NO_DEFAULT_PATH)
+  endif()
+else()
+  find_program(SMASH_JAVA java)
+  find_program(SMASH_JAVAC javac)
+endif()
+if(SMASH_JAVA AND SMASH_JAVAC)
+  if(APPLE)
+    set(_jc_preload DYLD_INSERT_LIBRARIES)
+  else()
+    set(_jc_preload LD_PRELOAD)
+  endif()
+  foreach(_jc_delay 0 5)
+    foreach(_jc_fix "" "SMASH_SIGCHAIN_FIX=0")
+      set(_jc_name test_java_crash_report_delay${_jc_delay})
+      if(_jc_fix)
+        string(APPEND _jc_name "_nofix_fails")
+      endif()
+      add_test(NAME ${_jc_name}
+        COMMAND ${CMAKE_COMMAND} -DJAVA=${SMASH_JAVA} -DJAVAC=${SMASH_JAVAC}
+          -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/java/CrashLate.java
+          -DWORK=${CMAKE_CURRENT_BINARY_DIR}/${_jc_name}
+          -DPRELOAD=${_jc_preload} -DLIB=$<TARGET_FILE:smash> -DDELAY=${_jc_delay}
+          -DEXTRA_ENV=${_jc_fix}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/java_crash_report_test.cmake)
+      set_tests_properties(${_jc_name} PROPERTIES TIMEOUT 360 SKIP_REGULAR_EXPRESSION "SKIP: ")
+      if(_jc_fix)
+        set_tests_properties(${_jc_name} PROPERTIES WILL_FAIL TRUE)
+      endif()
+    endforeach()
+  endforeach()
+endif()
+
 # Thrash classification for the recompression back-off (config.h "Thrash
 # classification"): a refault right after reclaim is thrash, one long after is
 # not. Asserted via the SIGUSR2 refault_thrash=T/N field, in both modes.
