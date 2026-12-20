@@ -1,6 +1,6 @@
 name: Paper benchmarks
 
-# Regression gate for the paper workloads (README "Results" table): SQLite,
+# Regression gate for the paper workloads (docs/RESULTS.md): SQLite,
 # RocksDB, memcached, Redis and Redis-ext, each run under full smash with the
 # real application and the paper runner's default (full) parameters.  The gate
 # is the median RSS reduction (peak -> min during cooling) against per-app

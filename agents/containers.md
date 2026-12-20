@@ -14,7 +14,7 @@ Kubernetes example: `examples/k8s/smash-preload.yaml`.
 
 ## The problem, measured
 
-All numbers in this section: cloudnew (AMD EPYC 9R14, kernel
+All numbers in this section: the x86-64 test host (AMD EPYC 9R14, kernel
 6.12.115 Amazon Linux 2023, x86-64), workloads pinned to a 24-core taskset
 slice on a shared host, zswap enabled with `compressor=zstd zpool=zsmalloc
 max_pool_percent=20 shrinker_enabled=N`, one 16 GiB swapfile on NVMe. Caps:
@@ -92,9 +92,9 @@ in three capped batches with no uncapped effect (see "Round 2"):
 `cg=level/headroomMiB/pressure_ticks/skipped/warm_pages/readback_pages`
 (level -1 = policy inactive).
 
-## Results (cloudnew, 24-core slice, 5 measured runs + 1 warmup per config, all interleaved)
+## Results (x86-64 test host, 24-core slice, 5 measured runs + 1 warmup per config, all interleaved)
 
-Command (run 2026-11-17, `tmp/final2.json` on cloudnew; `old` = master
+Command (run 2026-11-17, `tmp/final2.json` on the x86-64 test host; `old` = master
 358f985, `off`/`noswapin`/`new` = this branch):
 
 ```
@@ -208,12 +208,12 @@ message (8761687).
 
 ## Round 2 (2026-11-17/18): where the remaining gaps came from
 
-cloudnew as above, but a 48-core taskset slice (136-183) and zswap
+The x86-64 test host as above, but a 48-core taskset slice (136-183) and zswap
 `zstd/zsmalloc`, one 16 GiB swapfile (`/swapfile-smash-cgwin`). Base is
 master 4673d6c. All batches: 5 measured runs + 1 warmup per config, all
 interleaved (`--seed` given), same caps as above (sqlite 250M:400M, redis and
 rss 160M:240M), redis 8.8 built with `MALLOC=libc`. Each libsmash.so under
-test is a copy in `tmp/`; `tmp/*.json` paths are the raw results on cloudnew
+test is a copy in `tmp/`; `tmp/*.json` paths are the raw results on the x86-64 test host
 under `~/adoption/cgwin/`.
 
 ### 1. The gaps on current master
@@ -389,7 +389,7 @@ the FINE_1K_CLASSES build):
 ### Uncapped checks for the defaults question
 
 Outside a capped cgroup the policy is off (`SMASH_CGROUP=1` logs "no
-memory limit found, policy off" in the cloudnew user slice), so the two
+memory limit found, policy off" in the test host's user slice), so the two
 cgroup knobs cannot change uncapped behaviour. Measured anyway:
 `run_quick_ci.py` (bench_rss + bench_sqlite), 5 shuffled rounds of
 {full, large-only} × {knobs off, `SKIP_SWAPPED=2 WARM_MS=20`}: all 20 runs

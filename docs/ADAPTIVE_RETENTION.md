@@ -41,7 +41,7 @@ Compressing a gap of length g:
 - costs c = c_comp + c_fault if the gap ends in an access;
 - costs only c_comp if the gap ends in a free.
 
-Measured costs, on cloudnew from the traces and the live master runs:
+Measured costs, on the x86-64 test host from the traces and the live master runs:
 
 | term | value | source |
 |---|---|---|
@@ -331,7 +331,7 @@ run:
 
 ### Live campaign
 
-The campaign ran on cloudnew (192 cores), 3 interleaved reps with the order
+The campaign ran on the x86-64 test host (192 cores), 3 interleaved reps with the order
 shuffled per round. The configurations were:
 
 | config | build | settings |
@@ -514,7 +514,7 @@ A shared window of 0 still wins over the stamps, so
 `SMASH_THRASH_WINDOW_TICKS=0` and `SMASH_THRASH_BACKOFF_LEGACY=1` keep their
 "every refault is thrash" meaning.
 
-Full ctest on cloudnew (Linux x86_64, Release):
+Full ctest on the x86-64 test host (Linux x86_64, Release):
 
 - gcc: 251/251 pass;
 - clang 15.0.7: 251/251 pass;
@@ -582,7 +582,7 @@ should be kept. The cap is what is wrong.
 
 ## Reproducing
 
-See `tools/retention_sim/README.md`. The traces are on cloudnew under
+See `tools/retention_sim/README.md`. The traces are on the x86-64 test host under
 `~/adaptret-tools/runs/*-trace/`. The simulator and frontier commands are:
 
     retention_sim.py TRACE --window A:B --jobs 64 --policies all,grid --json sim.json

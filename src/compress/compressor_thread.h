@@ -7832,7 +7832,7 @@ private:
         // registered mapping takes consecutive slots, so slots with
         // consecutive addresses form runs read with one pread each (was one
         // pread per page: the per-page pattern cost rssBreakdown 165 ms per
-        // 96K pages on cloudnew).
+        // 96K pages on the x86-64 test host).
         //
         // Skip if profile says external pages are hot — we won't compress them
         // anyway, so there's no point reading 130K pagemap entries per tick.
@@ -11246,7 +11246,7 @@ public:
                     const uintptr_t t = (e && *e == '-') ? static_cast<uintptr_t>(strtoull(e + 1, nullptr, 16)) : 0;
                     // Overlap, not containment: the arena's first VMA can
                     // start below base (merged with an adjacent anonymous
-                    // mapping), measured on cloudnew.
+                    // mapping), measured on the x86-64 test host.
                     in = s < hi && t > lo;
                 } else if (in && strncmp(l, "Referenced:", 11) == 0) {
                     total += static_cast<int64_t>(strtoull(l + 11, nullptr, 10)) * 1024;
@@ -11834,7 +11834,7 @@ public:
             // a registered mapping takes consecutive slots, so slots whose
             // addresses are consecutive form runs that one scan covers (one
             // pagemap read per 512 pages instead of one per page; measured
-            // on cloudnew redis+jemalloc: see smash_rss_parts_scan_*). Same
+            // on the x86-64 test host redis+jemalloc: see smash_rss_parts_scan_*). Same
             // pages, same result as a per-page read.
             size_t i = gap_hi > contig_end ? gap_hi : contig_end;
             while (i < total) {
@@ -12740,7 +12740,7 @@ public:
             cfg_wait_scan_ = (v && v[0] == '0') ? 0 : 1;
         }
         if (!cfg_wait_scan_ || !wait_pins_) return;
-        // Cost is ~19 us per thread on cloudnew (12.5 of it the /proc read).
+        // Cost is ~19 us per thread on the x86-64 test host (12.5 of it the /proc read).
         // Keep it near 1% of a 1 s tick: a scan that took longer than 10 ms
         // spaces the next ones out, but never beyond half the cold floor,
         // so a waiter is still seen before its page can turn cold.

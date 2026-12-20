@@ -6,6 +6,29 @@ All runtime behavior is controlled by `SMASH_*` environment variables, read once
 
 A classified inventory of every variable (user-facing, expert, debug) is in [agents/env-vars.md](../agents/env-vars.md).
 
+## Optional C API
+
+Programs can give smash hints directly:
+
+```c
+#include <smash/smash.h>
+smash_hint_cold(ptr, size);   // done with it: may compress at the next tick (~1 s)
+smash_hint_hot(ptr, size);    // about to use it: decompress now, restart its cold wait
+struct SmashStats s; smash_get_stats(&s);   // s.compressed_bytes, s.stored_bytes, ...
+smash_disable();              // stop compressing, restore every page
+smash_enable();               // resume
+struct SmashSafetyStatus st; smash_safety_status(&st);
+```
+
+## Optional: exact read tracking on Linux
+
+The build also produces `smash-idled`, a small root helper. It gives smash processes read tracking through the kernel's idle-page bitmap. smash connects to it automatically when it is running. It serves only the process that started it, plus that process's children:
+
+```bash
+sudo build/smash-idled &      # serves the shell that launched it and its children
+LD_PRELOAD=$PWD/build/libsmash.so ./your_server
+```
+
 ## Profiles
 
 `SMASH_PROFILE=latency|balanced|memory` sets defaults for several of the variables below at once. A variable you set explicitly always wins over the profile. `balanced` is the built-in behaviour; leaving `SMASH_PROFILE` unset is the same.

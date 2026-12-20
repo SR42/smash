@@ -228,7 +228,7 @@ ages for the default T = 10 (`--cold-timeout` sets T). The default window
 (10 s, 3 points) ends at T: no backoff, and pages are counted at idle >= 10 s.
 
 **smash's own footprint** (`smash_metadata_bytes`, `smash_runtime_bytes`,
-`layout_bytes`), measured on cloudnew with `smash_rss_part_bytes`:
+`layout_bytes`), measured on the x86-64 test host with `smash_rss_part_bytes`:
 
 - metadata: 4.2 MiB fixed + 28 B per resident page of the slab classes
   (`heap`, `malloc-arena`), 14 B per page of `anon-mmap` (large
@@ -372,7 +372,7 @@ never-written memory map, and smash's metadata then read as more than the
 whole RSS. Off by default because it reads a pagemap entry per committed
 page every interval. External (`SMASH_TRACK_EXTERNAL`) pages are read per
 run of address-contiguous slots, one pread per 512 pages; reading them one
-pread per page cost 165 ms per scan on cloudnew (redis + bundled jemalloc,
+pread per page cost 165 ms per scan on the x86-64 test host (redis + bundled jemalloc,
 96K external pages: idle CPU 11.6 s instead of 3.8 s over 60 s at a 1 s
 interval). The scan reports its own cost: `smash_rss_parts_scan_seconds_total`,
 `_scans_total`, `_last_seconds{component=arena|external|store|metadata}`,
@@ -418,7 +418,7 @@ the projection error in MiB.
 
 ### Dev measurements
 
-Development numbers, not results: cloudnew (EPYC 9R14, kernel 6.12 x86-64,
+Development numbers, not results: the x86-64 test host (EPYC 9R14, kernel 6.12 x86-64,
 40-core taskset slice), 2026-11-18, 5 randomized interleaved rounds each,
 means (all standard deviations of the percentages <= 0.2 pp). Commands:
 
@@ -445,7 +445,7 @@ baseline); "before" is the round-1 code on the same runs:
 
 Re-measured after rebasing onto origin/master 9ed1c70 (THP / zero-page
 handling in smash-estimate, `--methods`), same commands and seeds
-(`--json-out tmp/rebased5.json` / `tmp/rebased5-lo.json`), cloudnew
+(`--json-out tmp/rebased5.json` / `tmp/rebased5-lo.json`), the x86-64 test host
 2026-11-18 with a 16 GiB swapfile and zswap (zstd/zsmalloc) enabled by
 another workstream (the workloads are not memory-capped; no notes about
 zero pages or large folios appeared, so #133's paths did not trigger here):

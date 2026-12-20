@@ -82,7 +82,7 @@ The scan reads each thread's `/proc/self/task/<tid>/syscall` (the syscall and ar
 
 The scan is not race-free the way the interposers are. A thread that blocks on a word whose page was already cold in the tick that compresses it stays uncovered until the next scan. In practice a waiter writes the word just before blocking, which restarts the page's cold streak.
 
-Scan cost is about 19 µs per thread per scan on cloudnew (12.5 µs of it the `/proc` read). A scan that takes longer than 10 ms spaces the next ones out, never beyond half the cold floor. `SMASH_WAIT_SCAN=0` disables the scan.
+Scan cost is about 19 µs per thread per scan on the x86-64 test host (12.5 µs of it the `/proc` read). A scan that takes longer than 10 ms spaces the next ones out, never beyond half the cold floor. `SMASH_WAIT_SCAN=0` disables the scan.
 
 **Rejected: letting the kernel's fault reach smash** (registering uffd without `UFFD_USER_MODE_ONLY`). Measured on AL2023 (6.12):
 - **Privilege:** unprivileged processes cannot do it. `vm.unprivileged_userfaultfd=0`, `userfaultfd()` without `UFFD_USER_MODE_ONLY` fails with `EPERM`, and `/dev/userfaultfd` is `root:root 0600` (`EACCES`). It needs `CAP_SYS_PTRACE` or root.

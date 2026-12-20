@@ -31,7 +31,7 @@
 static constexpr size_t kChunk = 1u << 20;
 static constexpr size_t kTotalMb = 192;
 static constexpr double kFillSec = 8.0;
-// Measured growth/written with eager fill: 0.41 (cloudnew, x86-64 Linux
+// Measured growth/written with eager fill: 0.41 (x86-64 Linux test host
 // 6.12, both modes), 0.31-0.32 (M-series macOS); 1.00-1.01 on both with
 // SMASH_EAGER_FILL=0. 0.65 leaves room for CI runners whose ticks slip.
 static constexpr double kMaxPeakFraction = 0.65;

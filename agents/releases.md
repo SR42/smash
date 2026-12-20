@@ -56,7 +56,7 @@ The lib dir is deliberately fixed so the launcher can find the library relative 
 
 **Why glibc 2.31 gets its own check:** glibc < 2.34's `dlsym` callocs its dlerror state, so any `dlsym` reached while smash is initialising re-enters smash. Through v0.0.3-alpha this hung every preloaded process in full mode (`VmRegion::init` called the interposed `::mmap`, which lazily `dlsym`s the real one, and the nested calloc spun in `HeapRedirect::getHeap`) and stack-overflowed it in large-only mode (`SystemAllocFns::resolve` → `dlsym` → calloc → `resolve` → …) on Ubuntu 20.04 and Debian 11. glibc 2.28 (RHEL 8) and ≥ 2.34 did not trigger it, and neither did the ubuntu-latest CI runner. Internal maps must use `vm::rawMmap`, and `resolve()` has a re-entrancy guard.
 
-Development verification, 2026-11-16, of `smash-0.1.0~test` packages built with `packaging/linux/build-manylinux.sh`. Both modes passed on Ubuntu 20.04, Debian 11, Ubuntu 22.04 and 24.04 (deb) and on AL2023, AlmaLinux 8.10 and Rocky 8.9 (rpm), on x86-64 in containers on cloudnew. On aarch64 (Lima VM), the deb passed on Ubuntu 24.04 and the rpm on AlmaLinux 8.
+Development verification, 2026-11-16, of `smash-0.1.0~test` packages built with `packaging/linux/build-manylinux.sh`. Both modes passed on Ubuntu 20.04, Debian 11, Ubuntu 22.04 and 24.04 (deb) and on AL2023, AlmaLinux 8.10 and Rocky 8.9 (rpm), on x86-64 in containers on the x86-64 test host. On aarch64 (Lima VM), the deb passed on Ubuntu 24.04 and the rpm on AlmaLinux 8.
 
 ### Container image
 

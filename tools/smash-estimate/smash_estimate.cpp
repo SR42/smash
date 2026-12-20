@@ -435,7 +435,7 @@ void costPage(const unsigned char* p, ZSTD_CCtx* cctx, std::vector<unsigned char
 // ── smash's own footprint ───────────────────────────────────────────────────
 //
 // smash's metadata RSS, from the smash_rss_part_bytes{part="metadata"}
-// metric on cloudnew (x86-64, 4 KiB pages; agents/estimator.md): per resident
+// metric on the x86-64 test host (4 KiB pages; agents/estimator.md): per resident
 // page of slab memory (4 KiB objects) and of large allocations (2 MiB
 // objects) and per compressed page, from bench_rss runs at 64 MiB - 1 GiB
 // before and after compression; the fixed part (compressor workers'

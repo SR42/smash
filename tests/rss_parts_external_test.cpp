@@ -5,7 +5,7 @@
 //       per-page pagemap / mincore read of its mappings), and
 //   (2) read them per address run, not per page: one pagemap read per
 //       page cost 165 ms per scan for 96K external pages (redis + bundled
-//       jemalloc on cloudnew), every metrics interval. The guard is the
+//       jemalloc on the x86-64 test host), every metrics interval. The guard is the
 //       scan's own call count (smash_rss_parts_scan_calls), which the
 //       per-page scan made at least one per external page.
 //

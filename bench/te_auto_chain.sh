@@ -1,6 +1,6 @@
 #!/bin/sh
 # Round-3 measurement chain for the SMASH_TRACK_EXTERNAL auto default
-# (cloudnew): fork_stress with TE unset, bundled allocators at the default
+# (x86-64 test host): fork_stress with TE unset, bundled allocators at the default
 # cold timeout (TE 0 vs auto), paper workloads and quick-CI A/B (0 vs auto).
 #   bench/te_auto_chain.sh <out-dir>
 set -u

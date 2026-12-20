@@ -58,7 +58,7 @@ compressions) and `eager_back=` (eager pages that came back).
 
 ## Measurements
 
-cloudnew (AMD EPYC 9R14, Amazon Linux 2023, kernel 6.12, x86-64), every
+The x86-64 test host (AMD EPYC 9R14, Amazon Linux 2023, kernel 6.12, x86-64), every
 process pinned to a 24-core `taskset` slice shared with nothing else of ours;
 other workloads ran on other slices of the host. Median of 5 randomized,
 interleaved runs per config. Default cold timeout (10 s) unless marked
@@ -142,7 +142,7 @@ no better than eager alone, which is why the final version guards them.
   gap to glibc (−32% serve ops/s) is pre-existing.
 
 `bench/run_quick_ci.py` passes in both modes with the knobs off, with
-`SMASH_EAGER_FILL=1`, and with both (cloudnew; bench_rss best reduction 87%
+`SMASH_EAGER_FILL=1`, and with both (the x86-64 test host; bench_rss best reduction 87%
 in every case, bench_sqlite 58.6–62.2% full / 27.4–27.7% large-only).
 
 ## Defaults

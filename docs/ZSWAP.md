@@ -1,5 +1,30 @@
 # smash and zswap
 
+## Summary
+
+Linux's zswap also compresses memory, but only *reactively*. It compresses pages the kernel has decided to evict, which happens under memory pressure. On a server with spare RAM, zswap does nothing, and idle heap data stays resident. smash compresses idle data *proactively*, with no memory pressure, no swap device and no system configuration.
+
+Under a tight cgroup memory limit the picture is mixed:
+- smash's compressed data lives in the process and counts against the cgroup.
+- zswap cannot compress it again. When the kernel reclaims it, it goes to the disk swap device, and reaching it costs a disk read plus a decompress.
+- Inside a container, smash detects the cgroup limit and keeps its compressed store out of reclaim. This is `SMASH_CGROUP`, on by default when a limit is present; see [agents/containers.md](../agents/containers.md).
+
+## Latest measurements (cgroup cap, zswap available to both)
+
+Measured on the EPYC 9R14 host: a shared machine, zswap with zstd, five interleaved runs per config. The harness is `bench/run_cgroup_compare.py`; details are in [agents/containers.md](../agents/containers.md).
+
+**SQLite, 250M cap:**
+- smash used 25% less memory on average than glibc + zswap inside the same cap, with the same throughput.
+- smash's cold-read p99 was 22% lower: 1.78 against 2.29 ms.
+- That comes from two settings that are on by default whenever a cgroup limit is detected: `SMASH_CGROUP_SKIP_SWAPPED=2` and `SMASH_CGROUP_WARM_MS=20`. Without them, smash's p99 was 6% higher (2.44 against 2.30 ms).
+
+**Redis, 160M cap:**
+- smash used 26–29% less memory, but GET throughput was 17% lower. It was 10% lower with the `SMASH_FINE_1K_CLASSES` build option.
+- At equal average memory rather than an equal cap, smash served 31% more GETs than glibc + zswap: 41.7K/s at 111 MiB against 31.8K/s at 113 MiB.
+- `SMASH_LARGE_ONLY=1` matches glibc + zswap on both memory and throughput.
+
+## Earlier measurements
+
 > **Status:** the measurements below predate smash's current defaults (userfaultfd tracking, temperature-aware placement, the November 2026 compressor changes) and need to be re-run. Treat them as directional.
 
 ## The basic difference

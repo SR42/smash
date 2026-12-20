@@ -843,7 +843,7 @@ SmashLockToken 3 threads, 2 pages, Tokens {1,2,3,4}, one fork. `*_lostread_buggy
 (the plain `_buggy` cfgs stop earlier, at the CoherenceInv precursor: the blob disagrees with the data).
 Violated runs report the distinct states at the point TLC stopped; the trace length is TLC's shortest (BFS) counterexample.
 
-`SmashCore.cfg` (2 pages, 2 app threads, 2 compressors, ColdThreshold=1, MaxReleases=1) is **exhausted**: No error, 951,058,914 distinct states (7.19 G generated), depth 162, 31 min on 40 workers (cloudnew, TLC 2026.12.03). `SmashCore_buggy` there: SafetyInv violated, 23-state trace.
+`SmashCore.cfg` (2 pages, 2 app threads, 2 compressors, ColdThreshold=1, MaxReleases=1) is **exhausted**: No error, 951,058,914 distinct states (7.19 G generated), depth 162, 31 min on 40 workers (x86-64 test host, TLC 2026.12.03). `SmashCore_buggy` there: SafetyInv violated, 23-state trace.
 The symmetry-reduced `SmashCoreSym.cfg` (3 pages) is exhaustive.
 
 
@@ -920,7 +920,7 @@ Notes:
 | `_nofence_sb_buggy` | yes | yes | no | yes | violated (20-state trace): the lock alone leaves the drop |
 | `_fixed` | yes | yes | yes | yes | no error (2008 states, depth 21) |
 
-Every row: `bash model/run_all.sh` (TLC 4 workers, cloudnew). Violated runs stop at the first counterexample; the trace is TLC's shortest.
+Every row: `bash model/run_all.sh` (TLC 4 workers, the x86-64 test host). Violated runs stop at the first counterexample; the trace is TLC's shortest.
 
 `SmashUffdPublish.lean` (sequential consistency, which the fences and `commit_lock_` provide for these accesses): any index type of pages, each a commit, a drop or an external page, and any interleaving. `reachable_safe`: with the fix, every reachable state in which all actors are done has every registered page mapped. `master_violates`: the master madvise wrapper reaches a final state with a registered page MISSING. Axioms: propext only.
 

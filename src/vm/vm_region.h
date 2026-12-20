@@ -533,7 +533,7 @@ public:
     // (child handlers run in registration order). processDecommitEntry takes
     // a free-shard lock this same thread still holds, so the old synchronous
     // drain self-deadlocked the child whenever a decommit was pending at
-    // fork() (issue #61; caught by test_fork_stress in full mode on cloudnew:
+    // fork() (issue #61; caught by test_fork_stress in full mode on the x86-64 test host:
     // 1-2 hung children per 150-fork run in 3 of 4 runs; backtrace:
     // smash_atfork_child -> resetDecommitThreadForFork -> processDecommitEntry
     // -> Spinlock::lockSlow).

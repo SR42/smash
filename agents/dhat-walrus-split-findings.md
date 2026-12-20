@@ -17,7 +17,7 @@ the Chilihimbi "cache-conscious structure splitting" signal (PLDI'99), measured 
 guessed. Method/context: see [agents/analysis-mode-design.md](analysis-mode-design.md) (the
 on-hold in-smash equivalent) and [agents/neuron-cc-investigation.md](neuron-cc-investigation.md).
 
-How to reproduce (on cloudnew, image `kaena-fixed:local` = valgrind + patched islpy):
+How to reproduce (on the x86-64 test host, image `kaena-fixed:local` = valgrind + patched islpy):
 ```
 # in the container, from the KaenaCompiler workspace:
 DHAT_HISTOGRAM_MEMORY=4096 valgrind --tool=dhat --trace-children=yes --num-callers=30 \
@@ -80,7 +80,7 @@ complement to (or stopgap for) migrating callers to that visitor.
 
 Standalone repro `tools/stack_deque_vs_vector.cpp` instruments global `operator new` and times the
 iterator's exact lifetime (construct a `std::stack` of `void*` ≈ `RefPtr<Expr>`, push `depth`
-elements for the DFS, pop them all), repeated 100k times. **Measured on cloudnew with libstdc++
+elements for the DFS, pop them all), repeated 100k times. **Measured on the x86-64 test host with libstdc++
 11.5 (the same stdlib walrus is built with):**
 
 | stack depth | **deque (default)** | `std::vector` backing | `SmallVector<…,8>` backing |

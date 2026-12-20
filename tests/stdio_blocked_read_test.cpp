@@ -461,7 +461,7 @@ int runReleaseCase(const char* name) {
 // probe_sites: in each of kProbeRuns fresh processes, smash's probe found all
 // three stream allocation sites (fopen's FILE, its buffer, fdopen's FILE) and
 // left the fallback off. Before the arena-memo fix the probe missed the FILE
-// site in 28 of 60 starts of this test on cloudnew (an allocation served from
+// site in 28 of 60 starts of this test on the x86-64 test host (an allocation served from
 // a memo entry made before the probe, not recorded).
 constexpr int kProbeRuns = 20;
 int probeOnce() {

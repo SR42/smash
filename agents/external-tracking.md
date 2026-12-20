@@ -51,7 +51,7 @@ A suspended coroutine's stack (e.g. a `makecontext` stack in a plain RW `mmap`; 
 
 `kTrackMaxPages` = 4 GiB of **live** tracked memory (1M slots at 4 KiB, 256K at 16 KiB); every per-page table is demand-zero, so unused capacity is address space only. Untracked slots go on a free list and are reused (before, slots were never recycled: CPython-style 1 MiB arena churn exhausted the budget and tracking silently ended for the rest of the run). The open-addressing hash reuses tombstones and clears tombstone runs that end at an empty slot; mutations (track / untrack / recycle) are serialized by a leaf `track_lock_` (taken on the interposer paths only, also held across `fork`), lookups — fault handler, compressor — stay lock-free.
 
-The hash places 64-page groups, and a group's pages take adjacent slots (round 2). Hashing each page independently scattered a mapping over the whole 32 MiB demand-zero table, one 4 KiB table page per tracked page: RocksDB (~4.7K external pages over its run) carried 21.5 MB more smash metadata with `TRACK_EXTERNAL=1` (33.9 vs 12.4 MB) and its paper reduction fell from 85.8 % to 80.5 %; grouped, 13.6 vs 12.1 MB (`SMASH_METRICS_RSS_PARTS=1`, cloudnew). Guarded by `test_vm_region` (4096 tracked pages must leave ≥ 32 tracked pages per resident table page).
+The hash places 64-page groups, and a group's pages take adjacent slots (round 2). Hashing each page independently scattered a mapping over the whole 32 MiB demand-zero table, one 4 KiB table page per tracked page: RocksDB (~4.7K external pages over its run) carried 21.5 MB more smash metadata with `TRACK_EXTERNAL=1` (33.9 vs 12.4 MB) and its paper reduction fell from 85.8 % to 80.5 %; grouped, 13.6 vs 12.1 MB (`SMASH_METRICS_RSS_PARTS=1`, the x86-64 test host). Guarded by `test_vm_region` (4096 tracked pages must leave ≥ 32 tracked pages per resident table page).
 
 `SMASH_STATS_SIGNAL=1` + `SIGUSR2` prints a second line: `[smash stats] external live=N cpages=M slots_hw=K uffd=U busy=B regfail=F unshare=S vmas=V` (live tracked pages, of which compressed, slot high-water; pages on uffd reclaim; registrations refused with EBUSY / failed otherwise; MOVE-refused pages unshared and retried; `/proc/self/maps` lines).
 
@@ -92,15 +92,15 @@ Local results, final tree (counts = ctest totals, 0 failed in every row):
 
 | Platform | Normal | TE-forced |
 |---|---|---|
-| cloudnew x86-64, AL2023 6.12 (uffd + async WP) | 91/91 | 91/91 |
+| the x86-64 test host, AL2023 6.12 (uffd + async WP) | 91/91 | 91/91 |
 | arm64 Lima VM, Ubuntu 6.8 (uffd, no async WP; no liburing) | 89/89 | 89/89 |
 | macOS arm64 laptop (classic path) | 72/72 (+1 disabled) | 72/72 (+1 disabled) |
 
-fork_stress (`bench/fork_stress_loop.sh build-linux 0-1 20`, `taskset -c 0-1`, 150 forks × 6 threads): TE=1 20/20 full, 20/20 large-only; TE=0 20/20, 20/20. arm64 VM, 4 concurrent × 10 (`tmp/vm_fs_par.sh`), TE=0/1 × both modes: 160/160. soak 120 s with toggling, TE=1: PASS both modes (cloudnew); macOS 60 s: PASS both modes (5 more full-mode runs rc=0).
+fork_stress (`bench/fork_stress_loop.sh build-linux 0-1 20`, `taskset -c 0-1`, 150 forks × 6 threads): TE=1 20/20 full, 20/20 large-only; TE=0 20/20, 20/20. arm64 VM, 4 concurrent × 10 (`tmp/vm_fs_par.sh`), TE=0/1 × both modes: 160/160. soak 120 s with toggling, TE=1: PASS both modes (x86-64 test host); macOS 60 s: PASS both modes (5 more full-mode runs rc=0).
 
 ### Measured, round 2 (dev numbers)
 
-cloudnew (AMD EPYC 9R14, AL2023 6.12, x86-64), `taskset` 96-core slice, other agents on other slices. Five randomized interleaved runs per row; medians, [min, max] for the reduction.
+The x86-64 test host (AMD EPYC 9R14, AL2023 6.12), `taskset` 96-core slice, other agents on other slices. Five randomized interleaved runs per row; medians, [min, max] for the reduction.
 
 Bundled allocators, final tree: `python3 bench/bench_bundled_alloc.py --build-dir build-linux --valkey-dir tmp/deps/valkey/src --python python3.12 --mimalloc-inc … --mimalloc-lib … --tcmalloc-name tcmalloc --apps valkey,mi,tc,python --configs none,full:0,full:1,large:0,large:1 --runs 5 --cool 20 --mib 1024 --py-entries 3000000 --valkey-ops 3000000` (`SMASH_COLD_TIMEOUT_SEC=1`; workloads as in round 1). "Before" = 5bab2bf (`--alt-lib base=`, same command, an earlier session of the same day). VMAs = `/proc/<pid>/maps` lines, maximum over the cool phase; Valkey "after BGSAVE" is read right after the BGSAVE finished. Correct = 5/5 in every row (Valkey: `DEBUG DIGEST` after fill = after cool = after `BGSAVE` + `DEBUG RELOAD`).
 
@@ -140,7 +140,7 @@ Malloc-only quick-CI benches (`python3 bench/ab_track_external.py --build-dir bu
 
 ## Measured, round 1 (dev numbers)
 
-All numbers below are development measurements: cloudnew (AMD EPYC 9R14, Amazon Linux 2023, kernel 6.12, x86-64) pinned to a 24-core `taskset` slice shared with other agents' jobs on other slices. Not for the README results table.
+All numbers below are development measurements: the x86-64 test host (AMD EPYC 9R14, Amazon Linux 2023, kernel 6.12, x86-64) pinned to a 24-core `taskset` slice shared with other agents' jobs on other slices. Not for the README results table.
 
 `python3 bench/bench_bundled_alloc.py --build-dir build-linux --alt-lib base=<libsmash.so of a2ff45b> --valkey-dir tmp/deps/valkey/src --python python3.12 --mimalloc-inc … --mimalloc-lib … --tcmalloc-name tcmalloc --apps <app> --configs none,full:0,full:1,large:0,large:1,full:1@base,large:1@base --runs 5 --cool 20 --mib 1024 --py-entries 3000000 --valkey-ops 3000000`, 5 randomized runs per row, `SMASH_COLD_TIMEOUT_SEC=1`. Library code at `ce1faa4` (the later fork-gate commit is not in these runs). "old lib" = `a2ff45b` (before this work). Reduction = 1 − min RSS during a 20 s idle phase / RSS at the end of the fill. Correct = every object re-read and compared (mi/tc/python), or `DEBUG DIGEST` after fill = after cool = after `BGSAVE` + `DEBUG RELOAD` with the reload confirmed in the server log (Valkey 9.1.0, `MALLOC=jemalloc` default build, `valkey-benchmark -t set -n 3000000 -r 3000000 -d 256`, ~1.9 M keys). mi = `mi_malloc` (mimalloc 2.1.7), tc = `tc_malloc` (gperftools 2.9.1, AL2023 package), python = CPython 3.12 dict of 3 M entries (one quarter deleted).
 
@@ -181,7 +181,7 @@ All numbers below are development measurements: cloudnew (AMD EPYC 9R14, Amazon 
 - `full, TE=1, old lib` fails every Valkey run: `DEBUG RELOAD` hits "Short read or OOM loading DB" — the stdio first-fill EFAULT (`test_stdio_first_fill`), a full-mode bug independent of external tracking (it also fails with `TRACK_EXTERNAL=0` on the old library).
 - Costs with TE=1 vs TE=0 (same mode): fill time Valkey 44.3 → 53.9 s (+22 %), CPython 6.61 → 7.90 s (+20 %), tc 2.84 → 3.18 s (+12 %), mi 2.80 → 2.96 s (+6 %); peak RSS +3–4 % (compressed store and metadata in flight). All with the 1 s cold timeout, which compresses during the fill; the default 10 s does less of that.
 
-Micro-costs (`tmp`-built `mmap_churn.c`, 5 runs, medians; cloudnew, dev): 1 MiB mmap + touch + munmap cycle 410 µs without smash → 430 µs with TE=1 (TE=0: 410 µs); registering a 1 GiB `MAP_NORESERVE` reservation 33 ms and unmapping it 25 ms (TE=0: <0.01 ms); a touch + `madvise(DONTNEED)` of one tracked page 4.2 µs vs 4.1 µs.
+Micro-costs (`tmp`-built `mmap_churn.c`, 5 runs, medians; the x86-64 test host, dev): 1 MiB mmap + touch + munmap cycle 410 µs without smash → 430 µs with TE=1 (TE=0: 410 µs); registering a 1 GiB `MAP_NORESERVE` reservation 33 ms and unmapping it 25 ms (TE=0: <0.01 ms); a touch + `madvise(DONTNEED)` of one tracked page 4.2 µs vs 4.1 µs.
 
 fork: `pauseForFork` now waits for in-flight external detaches (and blocks new ones until the parent/child handlers run), and the child releases page locks whose owner thread did not survive the fork.
 
@@ -193,11 +193,11 @@ fork: `pauseForFork` now waits for in-flight external detaches (and blocks new o
 - **When it is decided.** `vm::teDecide` (`src/vm/platform_mem.h`) runs in `SmashHeap` init, right after `CompressorThread::init`, from `uffdReclaimPlanned()` (the preconditions `uffdInit` checks, plus a throwaway `userfaultfd` + `UFFDIO_API(SIGBUS|MOVE)` probe; raw syscalls only, no allocation, no `dlsym`), and **before** the VmRegion is published. Until then `registerRange` cannot track anything (it needs the VmRegion), so no mapping is registered ahead of the decision; mappings made before the heap exists were never tracked under `=1` either. A mapping made between the decision and the compressor's start is tracked and registered with uffd on the first ticks (test: a 4 MiB mapping from an `__attribute__((constructor(101)))` compresses). If `uffdInit` later fails after a successful probe, tracking stays on with classic reclaim (exactly the `=1` behaviour), recorded as `on (auto: userfaultfd init failed; classic reclaim)`.
 - **Visible in** the stats line (`[smash stats] external on (auto: userfaultfd reclaim) live=…`), the `SMASH_REPORT` summary (`external mappings (SMASH_TRACK_EXTERNAL): …`), and `smash doctor` ("external mappings … compressed by default here (userfaultfd reclaim; SMASH_TRACK_EXTERNAL=0 to opt out)" / "not compressed by default here").
 - **Alternate signal stack**: `SMASH_ALTSTACK` unset now defaults on whenever `SMASH_TRACK_EXTERNAL` is unset on Linux (the decision can come after the first threads start); an unused 64 KiB stack costs address space only.
-- **Tests**: `test_te_auto[_large_only]` (TE unset; Linux: expects on iff smash's uffd is open in the process, macOS: off) and `test_te_auto_uffd_off[_large_only]` (Linux, `SMASH_UFFD=0`: off), with an early-constructor mapping, a mapping from `main`, and a `malloc`'d control that must compress either way. cloudnew 6.12: 4/4 pass, and `te_auto_test on` with 5bab2bf's library fails (external mappings not compressed). macOS: 2/2 (off).
+- **Tests**: `test_te_auto[_large_only]` (TE unset; Linux: expects on iff smash's uffd is open in the process, macOS: off) and `test_te_auto_uffd_off[_large_only]` (Linux, `SMASH_UFFD=0`: off), with an early-constructor mapping, a mapping from `main`, and a `malloc`'d control that must compress either way. x86-64 test host, Linux 6.12: 4/4 pass, and `te_auto_test on` with 5bab2bf's library fails (external mappings not compressed). macOS: 2/2 (off).
 
 ### Measured at the default cold timeout (10 s), TE auto vs 0 (dev numbers)
 
-cloudnew (EPYC 9R14, AL2023 6.12 → auto = on), 5 randomized interleaved runs, medians; every run correct (Valkey: `DEBUG DIGEST` after fill = after cool = after `BGSAVE` + `DEBUG RELOAD`). `bench/te_auto_chain.sh tmp/r3` = `bench_bundled_alloc.py … --configs full:0,full:auto,large:0,large:auto --cold-timeout "" --runs 5 --cool 40 --mib 1024 --py-entries 3000000 --valkey-ops 3000000`, then the paper suite and the quick-CI A/B with `0` vs `auto`.
+The x86-64 test host (EPYC 9R14, AL2023 6.12 → auto = on), 5 randomized interleaved runs, medians; every run correct (Valkey: `DEBUG DIGEST` after fill = after cool = after `BGSAVE` + `DEBUG RELOAD`). `bench/te_auto_chain.sh tmp/r3` = `bench_bundled_alloc.py … --configs full:0,full:auto,large:0,large:auto --cold-timeout "" --runs 5 --cool 40 --mib 1024 --py-entries 3000000 --valkey-ops 3000000`, then the paper suite and the quick-CI A/B with `0` vs `auto`.
 
 | App | Mode | Reduction % TE=0 → auto | Fill s TE=0 → auto | Peak MB TE=0 → auto | VMAs (cool max) auto |
 |---|---|---|---|---|---|
@@ -211,7 +211,7 @@ Valkey BGSAVE: 3.57 → 4.38 s (full), 3.36 → 5.20 s (large-only). At 10 s the
 
 Paper workloads, full smash (`SETTINGS="0 auto" bench/paper_te_ab.sh build-paper tmp/r3/paper 5`): SQLite 70.5 / 70.5 %, RocksDB 85.8 / 85.4 % (minimum RSS 44.7 → 45.9 MB), memcached 89.7 / 89.7 %, Redis 58.5 / 58.5 %, Redis-ext 59.5 / 59.3 %; throughput within run-to-run spread (e.g. SQLite 91 715 / 90 846 ops/s, RocksDB 635 282 / 631 269). Quick-CI A/B (`ab_track_external.py --runs 5 --settings 0,auto`): `bench_rss` 87 % in all four cells; `bench_sqlite --quick` full 58.9 / 58.9 %, 91 725 / 92 630 ops/s; large-only 27.6 / 27.5 %, 99 342 / 98 997 ops/s.
 
-fork_stress with TE unset (auto = on), `taskset -c 0-1`, 150 forks × 6 threads (`bench/fork_stress_loop.sh build-linux 0-1 20`): 20/20 full, 20/20 large-only. ctest at the gate commit: cloudnew 95/95 normal (auto on) and 95/95 TE-forced; macOS 74/74 and 74/74.
+fork_stress with TE unset (auto = on), `taskset -c 0-1`, 150 forks × 6 threads (`bench/fork_stress_loop.sh build-linux 0-1 20`): 20/20 full, 20/20 large-only. ctest at the gate commit: the x86-64 test host 95/95 normal (auto on) and 95/95 TE-forced; macOS 74/74 and 74/74.
 
 ## Default: what the evidence says (round 2)
 
@@ -230,4 +230,4 @@ Still open (what a default would accept):
 - **GC runtimes** (JVM, Go, V8/Node): their heaps are managed by a moving/marking collector that touches every live object on each cycle (so little stays cold), they install their own `SIGSEGV` handlers for implicit null checks and safepoints, and Go makes raw `mmap` syscalls that no interposer sees. Compressing under a collector needs collector cooperation, not page tracking.
 - **`MAP_FIXED` / static pools that bypass interposition**: MariaDB's InnoDB buffer pool is a `MAP_FIXED` mapping created where `LD_PRELOAD` doesn't reach it (an earlier MariaDB study traced it with strace), and a pool larger than the slot budget is skipped by design.
 - **Memory pinned for device or kernel DMA** (io_uring fixed buffers, RDMA `ibv_reg_mr`, VFIO): hypothesis, not tested — the kernel keeps using the pinned frame after smash decommits the mapping, so writes by the device would not reach the decompressed page. This applies to smash-managed `malloc` memory as well.
-- **`SMASH_MODE=compress_only`** (README: "for programs linked against jemalloc or tcmalloc") is a separate mechanism (finds pages via `/proc/self/maps`) and was not evaluated here, beyond one observation: under it, `external_patterns_test ops` saw none of its 2 MiB anonymous regions compressed within 30 s (cloudnew, old and new library).
+- **`SMASH_MODE=compress_only`** (README: "for programs linked against jemalloc or tcmalloc") is a separate mechanism (finds pages via `/proc/self/maps`) and was not evaluated here, beyond one observation: under it, `external_patterns_test ops` saw none of its 2 MiB anonymous regions compressed within 30 s (x86-64 test host, old and new library).

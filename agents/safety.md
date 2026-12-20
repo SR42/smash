@@ -132,7 +132,7 @@ disabled= inert= trips=`.
 | `test_soak[_large_only]` | 8 threads alloc/free/realloc (16 B – 3 MiB) with random idle gaps, random reads of a reclaimed cold set (concurrent decompress faults), while a thread flips `smash_disable()`/`smash_enable()` (enabled 3.5–7 s, so pages are reclaimed before each drain; disabled 0.3–1.5 s); every object is pattern-checked; `smash_disable()==0` must imply 0 compressed pages. CI's stress job runs it for minutes |
 | `test_fork_stress[_large_only]` (Linux) | issue #61 regression: threads churn + fault while the main thread forks 120 times; each child allocates across size classes and reads the whole reclaimed cold set; a child that does not finish in 20 s fails the test |
 
-Soak runs on cloudnew (x86-64, 24-core taskset, development check, not a
+Soak runs on the x86-64 test host (24-core taskset, development check, not a
 benchmark), `LD_PRELOAD=build-linux/libsmash.so SMASH_DEFER_PHASES_MS=0
 SMASH_COLD_TIMEOUT_SEC=1 SMASH_SOAK_TOGGLE={0,1} SMASH_LARGE_ONLY={0,1}
 build-linux/tests/soak_test 120 8`: all four PASS. With toggling, 19 disables
@@ -153,7 +153,7 @@ remaining gaps, fixed here:
   `xxmalloc_lock` took. `VmRegion::resetDecommitThreadForFork()` drained pending
   decommit entries synchronously, and `processDecommitEntry` takes a free-shard
   lock: self-deadlock whenever a decommit was queued at fork(). Measured on
-  cloudnew (x86-64, 24-core taskset), full mode, `fork_stress_test 150 6`:
+  The x86-64 test host (24-core taskset), full mode, `fork_stress_test 150 6`:
   before, 1–2 hung children per run in 3 of 4 runs; backtrace
   `smash_atfork_child → resetDecommitThreadForFork → processDecommitEntry →
   Spinlock::lockSlow`. After (pending entries stay queued for the restarted
@@ -192,7 +192,7 @@ memory inflates; they fail under TSan on master too) and `test_fault_cycle`
 (disabled everywhere). Ubuntu 24.04 needs `vm.mmap_rnd_bits=28` for TSan's
 fixed shadow layout.
 
-On master 4673d6c (clang 15, cloudnew x86-64), `test_contention` and
+On master 4673d6c (clang 15, the x86-64 test host), `test_contention` and
 `test_stop_no_drain` reported 9 distinct races (raw logs were kept under the
 worktree's `tmp/base/`). All are fixed in code; there is no TSan
 suppressions file. Each fix was checked by reverting it alone: the race

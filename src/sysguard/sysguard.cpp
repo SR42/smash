@@ -858,7 +858,7 @@ struct Walker {
     }
     // A walk over a long buffer (an array of event structs across a 4 KiB
     // write: about 2 ns a byte) costs more than the fd check (one fstat,
-    // about 0.5 us on cloudnew), so a variant whose buffer is long is
+    // about 0.5 us on the x86-64 test host), so a variant whose buffer is long is
     // decided before its walk. The same decision as admit's, made earlier.
     static constexpr size_t kEagerBytes = 512;
     void decideIfLong() {

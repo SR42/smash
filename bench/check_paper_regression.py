@@ -3,10 +3,10 @@
 
 Reads the compress_only_results.json written by
     run_paper_experiments.py --compress-only-only --configs full_smash
-and compares each app's full-smash median rss_reduction_pct (the README /
-paper metric: peak -> minimum RSS during cooling, within the smash run) with:
+and compares each app's full-smash median rss_reduction_pct (the paper
+metric: peak -> minimum RSS during cooling, within the smash run) with:
 
-  paper : the published figure (README "Results" table, EPYC 9R14).  Falling
+  paper : the published figure (the paper workloads, EPYC 9R14).  Falling
           short only prints a WARN; the CI runner is a different machine.
   floor : the regression gate.  Below it the check fails (exit 1).  Floors sit
           about 2 points under what main measures on GitHub's ubuntu-latest

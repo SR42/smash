@@ -439,7 +439,7 @@ def summarize(name, res, a):
 
 
 def print_summary(su):
-    print("\n== %s%s: %d rounds, at serve+%gs (cloudnew numbers are dev numbers) ==" % (
+    print("\n== %s%s: %d rounds, at serve+%gs (development numbers) ==" % (
         su["workload"], " (large-only; smash-estimate rows project full mode)" if su.get("large_only") else "",
         su["runs"], su["at_s"]))
     print("RSS MiB (mean ± sd): " + ", ".join(

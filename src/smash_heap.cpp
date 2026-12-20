@@ -153,7 +153,7 @@ void smash::probeStdioAllocSites() {
     // pthread_getattr_np reads /proc/self/maps with fopen, the likely one),
     // the memo can already hold an entry for fopen's call site, and the
     // probe's FILE then came from smash's heap, unrecorded: the probe missed
-    // the FILE site in 19 of 60 runs of /bin/echo on cloudnew, and in none
+    // the FILE site in 19 of 60 runs of /bin/echo on the x86-64 test host, and in none
     // with this. Clear the memo before probing, and again after, so no entry
     // for a site the probe finds outlives it (every later allocation from one
     // takes the full path). The memo caches a deterministic function of its
