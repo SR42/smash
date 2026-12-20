@@ -2124,3 +2124,71 @@ host with cold-arena feedback from its doubled arena count's depth to 16;
 neither was measured separately. `test_cooling_close` at 64 arenas counts
 128 of 38208 churn allocations on cooling pages at depth 16 (122 at depth
 4; its limit is 1 %).
+
+## The look at the hand-out (2026-12-20, upstream #201)
+
+Once any page had been compressed, the lean `malloc` called a function
+(`noteHeld`) that read the state of each page under the block it handed
+out, to mark a block on a compressed page for the fault handler. The latch
+(`g_any_page_compressed`) is false in every benchmark that ends before its
+first compression, so the per-commit sweeps, which run each allocator
+benchmark for about two seconds, never measured the call. Forced on (a
+library with the latch set from the start), it cost the branch before the
+port of upstream #201 a fifth of its allocator throughput: the second
+column below. Every process that compresses anything had been paying it.
+
+The port's first form (commit 9c39d67) added upstream's refill settle and
+its scan of the thread caches on top of that call, with an atomic access
+for every stack operation: the third and fourth columns. The fix as it is
+now does everything at the hand-out, by one bit of the page's hold word
+([defect-history.md](defect-history.md), "malloc handed out blocks the
+kernel could not write"), and the thread cache is the text it was before
+the port. `SMASH_ALLOC_SETTLE=2` switches the look on from the start of a
+process; by default it comes on two ticks before the first cold floor.
+Medians of 5 interleaved runs, 4 threads where threads are named:
+
+| | before, look off | before, look on | port, look off | port, look on | now, look off | now, look on |
+|---|---|---|---|---|---|---|
+| malloc(64)+free, ns | 5.71 | 6.78 | 8.45 | 7.89 | 5.78 | 6.39 |
+| 100k small objects, random free order, ns | 34.9 | 37.5 | 37.6 | 45.5 | 35.2 | 35.5 |
+| threadtest, M ops/s | 145.5 | 120.5 | 140.1 | 87.1 | 145.2 | 122.4 |
+| larson, M ops/s | 145.5 | 117.5 | 133.3 | 90.9 | 144.2 | 138.4 |
+| linux-scalability, M ops/s | 1248 | 955 | 796 | 836 | 1259 | 1137 |
+
+What made the look cheaper than the one it replaces:
+
+- **A leaf, then inline.** The old `noteHeld` saved six registers for the
+  mark it almost never made (some 45 instructions a call; 23 % of the
+  profile of malloc(64)+free with the look on). As a leaf with the settle
+  in a cold function behind a tail call: 8.11 -> 6.51 ns for the pair,
+  linux-scalability 917 -> 1130 M ops/s. The lean `malloc` now loads the
+  words of the block's first and last page itself and calls only for a
+  block of more than two pages or a page not vouched for. Looking inline
+  at blocks of one page only left larson at 120 M ops/s (its blocks, up to
+  4 KiB, often lie on two pages); with the last page looked at inline
+  as well, 138.
+- **One load says everything.** The hold word carries the hold and the
+  bit that vouches (`hold::kSettled`), so there is no second look at the
+  page's state.
+
+What is left with the look on is a load per page of the block, and
+threadtest is the benchmark of that: its sizes are uniform up to 16 KiB, so
+half its blocks are above 8 KiB and lie on three to five pages, each with a
+word to look at (`noteHeld`'s loop; the old look walked the same pages).
+threadtest by its largest size, look off / on: 2 KiB 246 / 240 M ops/s,
+4 KiB 233 / 224, 8 KiB 201 / 183, 16 KiB 145 / 122. Cache misses per
+operation do not change (0.80 / 0.78), L1 misses go from 2.60 to 2.84. Per
+page, a settle (an atomic OR, a store into the page, a compare-and-swap) is
+paid once every two ticks while blocks are handed out on the page.
+
+Applications see none of it, in either form: `bench_sqlite`, the cold and
+hot benchmarks and the key-value run are within their spread for the
+branch before the port, the port and the fix (3 interleaved runs:
+`bench_sqlite` RSS after cooling 61.3 / 61.3 / 61.2 MB, 61.5 with the look
+on from the start, reduction 68.3 % in all four; the key-value run 109 100
+/ 106 600 / 108 400 operations/s, 107 000 with the look on from the
+start).
+
+**Measure an allocator change twice: as built, and with
+`SMASH_ALLOC_SETTLE=2`.** The second is the state of every process older
+than its cold floor.

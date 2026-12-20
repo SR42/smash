@@ -370,6 +370,10 @@ struct FastSpanTable {
     // The heap's page states, indexed like `table` inside the arena: the lean
     // malloc marks a recycled block on a held page (noteBlockOnHeldPages).
     PageStateTable* states = nullptr;
+    // The compressor's hold words, indexed the same way: the lean malloc's
+    // look at the page under the block it hands out. Null with
+    // SMASH_ALLOC_SETTLE=0.
+    const uint32_t* holds = nullptr;
 };
 inline FastSpanTable g_fast_span_table;
 
@@ -2069,8 +2073,10 @@ public:
             // A block malloc hands out is memory the kernel can write (from
             // upstream #201; CompressorThread::settleAllocPage). Off with
             // SMASH_ALLOC_SETTLE=0.
-            if (compressor_.allocSettleOn())
+            if (compressor_.allocSettleOn()) {
                 g_alloc_settle_page = +[](uintptr_t b) { s_external_self_->compressor_.settleAllocPage(b); };
+                if (g_fast_span_table.states) g_fast_span_table.holds = compressor_.holdWords();
+            }
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
@@ -2387,39 +2393,42 @@ public:
         return ptr;
     }
 
-    // A small block just handed out: mark each page of it the compressor
-    // holds, so the restore its first write causes is not counted as
-    // recompression thrash (PageStateTable::markAllocReopened). One relaxed
-    // byte load per page once anything has been compressed; a stale state
-    // only misses a mark, or leaves one that a later restore takes.
-    //
-    // Since the port of upstream #201 the look does more: a page that is not
-    // ACTIVE is settled (CompressorThread::settleAllocPage), so that the
-    // block is memory the kernel can write when malloc returns, and the
-    // restore is the allocator's own and no fault at all. The mark is what
-    // is left with SMASH_ALLOC_SETTLE=0. The gate is "a page may have left
-    // ACTIVE" (g_alloc_settle_armed), which is set before the first claim
-    // or arm, so before anything is compressed.
+    // A small block just handed out is memory the kernel can write (from
+    // upstream #201, where the thread cache's refill and a scan of the
+    // caches see to it; here the hand-out does, alone). Each page under the
+    // block must be held for an allocation with two ticks or more to go
+    // (hold::allocHeld): then a settle has made it writable under a hold
+    // that has not lapsed since, and no path that claims, arms or watches a
+    // page touches a held one. A page that is not is settled
+    // (CompressorThread::settleAllocPage). One relaxed load per page, where
+    // the look at the page's state was that marked a block on a compressed
+    // page for the fault handler; that mark is what is left with
+    // SMASH_ALLOC_SETTLE=0. Nothing before a page may have left ACTIVE
+    // (g_alloc_settle_armed).
     [[gnu::always_inline]] void noteBlockOnHeldPages(void* p, size_t size) {
         if (!g_alloc_settle_armed.load(std::memory_order_relaxed)) return;
         const auto a = reinterpret_cast<uintptr_t>(p);
         if (!vm_region_.inContigArena(a)) return;
         const size_t first = vm_region_.contigPageIndex(a);
         const size_t last = vm_region_.contigPageIndex(a + size - 1);
+        // This heap's words, not the lean entries' table: a test runs a
+        // second heap in one process, and the table is the first one's.
+        const uint32_t* const holds = compressor_.holdWords();
         for (size_t i = first; i <= last; ++i) {
-            const PageState st = page_states_.getRelaxed(i);
-            if (st != PageState::ACTIVE) [[unlikely]]
-                blockOnHeldPage(page_states_, i == first ? a : (a & ~(uintptr_t{kPageSize} - 1)) + ((i - first) << kPageShift), i, st);
+            if (holds ? !hold::allocHeld(__atomic_load_n(&holds[i], __ATOMIC_RELAXED))
+                      : page_states_.getRelaxed(i) != PageState::ACTIVE) [[unlikely]]
+                blockOnHeldPage(page_states_, i == first ? a : (a & ~(uintptr_t{kPageSize} - 1)) + ((i - first) << kPageShift), i);
         }
     }
-    // Page i is not ACTIVE; b is a byte of the block on it. Out of line:
-    // the lean malloc's noteHeld comes here too.
-    [[gnu::noinline, gnu::cold]] static void blockOnHeldPage(PageStateTable& states, uintptr_t b, size_t i,
-                                                             PageState st) {
+    // Page i has no hold (or, with the settle off, is not ACTIVE); b is a
+    // byte of the block on it. Out of line: the lean malloc's noteHeld comes
+    // here too.
+    [[gnu::noinline, gnu::cold]] static void blockOnHeldPage(PageStateTable& states, uintptr_t b, size_t i) {
         if (auto settle = g_alloc_settle_page) {
             settle(b);
             return;
         }
+        const PageState st = states.getRelaxed(i);
         if (st == PageState::COMPRESSED || st == PageState::COMPRESSED_SHADOW || st == PageState::COMPRESSING)
             states.markAllocReopened(i);
     }

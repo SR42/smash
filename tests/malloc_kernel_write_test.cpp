@@ -18,12 +18,24 @@
 // plus getattr (pthread_getattr_np in fresh threads, the JVM call) and large
 // (blocks above the slab sizes, which were right already).
 //
-// This branch's case:
+// This branch's cases:
 //   recycle blocks freed while their pages are compressed and handed out
 //           again at once: the free puts the slot into the thread's cache
-//           and the next malloc pops it, between two of the compressor's
-//           scans of the caches. (Upstream's frees onto a cold page go past
-//           the cache, by its default placement; here they do not.)
+//           and the next malloc pops it. (Upstream's frees onto a cold page
+//           go past the cache, by its default placement, and its scan of
+//           the caches comes a tick later; here the free does not go past,
+//           and the hand-out looks at the page.)
+//
+//   shared  the same with several threads at once on one page: 8192 blocks
+//           of 32 bytes (128 to a page) from one thread, dealt out to six
+//           threads, all cold; then, page by page, every thread frees its
+//           blocks of the page and mallocs as many, all at the same moment.
+//           The first thread to be handed a slot brings the page back,
+//           which takes tens of microseconds; a block handed to another
+//           thread meanwhile must wait for that too. (A thread takes part
+//           if one of 32 call sites routes it to the arena of the blocks:
+//           the routing hash takes the thread, and a freed slot goes to the
+//           lane of its span's arena.)
 //
 // Each block is written first by an inline getrandom syscall, the way
 // glibc-internal code issues its syscalls, so no interposer (smash wraps
@@ -33,7 +45,7 @@
 // /proc/self/maps), which shows the mechanism in the negative control
 // (SMASH_ALLOC_SETTLE=0).
 //
-// usage: malloc_kernel_write_test [cache|refill|recycle|getattr|large|all] [control]
+// usage: malloc_kernel_write_test [cache|refill|recycle|shared|getattr|large|all] [control]
 // control (run with SMASH_ALLOC_SETTLE=0): passes when the kernel's write is
 // refused, fails when it is not, and is skipped when no block came back on
 // an inaccessible page.
@@ -49,6 +61,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <new>
 
 namespace {
@@ -398,8 +411,7 @@ Result caseRefill() {
 // ── recycle: freed onto a compressed page, handed out again at once ──────
 // Blocks that fill their pages, left until every page is compressed, then
 // freed without a touch: the last frees stay in the thread's cache (up to 16
-// slots a class), and the mallocs that follow pop them before any scan of
-// the caches has run. One function fills, frees and checks, so that all
+// slots a class), and the mallocs that follow pop them. One function fills, frees and checks, so that all
 // three go through site() from one frame: the lane is the call site's.
 constexpr int kRecycle = 1024;
 [[gnu::noinline]] void recycleWork(size_t s, int step, void** blocks, Tally* t) {
@@ -433,6 +445,115 @@ Result caseRecycle() {
     Tally t{"recycle (free, malloc)"};
     for (int c = 0; c < kNumSizes; ++c) recycleWork(kSizes[c], 1, blocks[c], &t);
     return verdict(t, report(t), "recycle");
+}
+
+// ── shared: several threads handed slots of one compressed page at once ──
+constexpr int kShThreads = 6, kShPerPage = 128, kShPages = 64, kShEach = 16;
+constexpr size_t kShSize = 32;
+volatile uintptr_t g_sh_sink;
+#define SH_SITE(n)                                              \
+    [[gnu::noinline]] void* shSite##n() {                       \
+        void* p = malloc(kShSize);                              \
+        g_sh_sink = reinterpret_cast<uintptr_t>(p) + (n);       \
+        return p;                                               \
+    }
+#define SH_SITES4(n) SH_SITE(n##0) SH_SITE(n##1) SH_SITE(n##2) SH_SITE(n##3)
+SH_SITES4(1) SH_SITES4(2) SH_SITES4(3) SH_SITES4(4) SH_SITES4(5) SH_SITES4(6) SH_SITES4(7) SH_SITES4(8)
+#define SH_NAMES4(n) shSite##n##0, shSite##n##1, shSite##n##2, shSite##n##3
+using ShSite = void* (*)();
+ShSite const kShSites[] = {SH_NAMES4(1), SH_NAMES4(2), SH_NAMES4(3), SH_NAMES4(4),
+                           SH_NAMES4(5), SH_NAMES4(6), SH_NAMES4(7), SH_NAMES4(8)};
+void* g_sh_blocks[kShPages * kShPerPage];
+void* g_sh_probe[kShThreads][32];
+std::atomic<int> g_sh_round{-2}, g_sh_ready{0}, g_sh_done{0}, g_sh_in{0};
+struct ShArg {
+    int t;
+    Tally tally;
+};
+void* sharedThread(void* p) {
+    auto* a = static_cast<ShArg*>(p);
+    // A call site that pops what this thread has just freed.
+    ShSite mine = nullptr;
+    for (int k = 0; k < 32 && !mine; ++k) {
+        void* const b = g_sh_probe[a->t][k];
+        free(b);
+        void* const q = kShSites[k]();
+        if (q == b) mine = kShSites[k];
+        // (q stays allocated either way: a probe that missed must not leave
+        // a block of another arena to be handed out below.)
+    }
+    if (mine) g_sh_in.fetch_add(1);
+    g_sh_ready.fetch_add(1);
+    for (int r = 0; r < kShPages; ++r) {
+        while (g_sh_round.load(std::memory_order_acquire) < r) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        if (mine) {
+            void** const mineOnPage = &g_sh_blocks[r * kShPerPage + a->t * kShEach];
+            for (int k = 0; k < kShEach; ++k) free(mineOnPage[k]);
+            for (int k = 0; k < kShEach; ++k) {
+                // The kernel's write at once, with no look at the page
+                // first: the look takes longer than the other thread's
+                // restore, and a block handed out in the middle of that
+                // restore then read as "inaccessible at return" with its
+                // write gone through (1 a run, on the mutant that takes a
+                // hold for a finished settle).
+                mineOnPage[k] = mine();
+                ++a->tally.tries;
+                if (mineOnPage[k] && rawGetrandom(mineOnPage[k], kShSize) == -EFAULT) ++a->tally.efault;
+            }
+        }
+        g_sh_done.fetch_add(1, std::memory_order_release);
+    }
+    return nullptr;
+}
+[[gnu::noinline]] void sharedFill() {
+    for (auto& b : g_sh_blocks) {
+        b = shSite10();
+        if (b) memset(b, 0x5a, kShSize);
+    }
+    for (auto& row : g_sh_probe)
+        for (auto& b : row) {
+            b = shSite10();
+            if (b) memset(b, 0x5a, kShSize);
+        }
+}
+Result caseShared() {
+    sharedFill();
+    pthread_t th[kShThreads];
+    static ShArg args[kShThreads];
+    for (int t = 0; t < kShThreads; ++t) {
+        args[t].t = t;
+        args[t].tally = Tally{"shared"};
+        pthread_create(&th[t], nullptr, sharedThread, &args[t]);
+    }
+    while (g_sh_ready.load() < kShThreads) sleepMs(10);
+    const int in = g_sh_in.load();
+    bool cold = in >= 2 && waitCold(g_sh_blocks, kShPages * kShPerPage, 60, true);
+    for (int r = 0; r < kShPages; ++r) {
+        g_sh_round.store(r, std::memory_order_release);
+        while (g_sh_done.load(std::memory_order_acquire) < (r + 1) * kShThreads) sleepMs(1);
+    }
+    Tally sum{"shared (threads, one page)"};
+    for (int t = 0; t < kShThreads; ++t) {
+        pthread_join(th[t], nullptr);
+        sum.tries += args[t].tally.tries;
+        sum.efault += args[t].tally.efault;
+        sum.at_return += args[t].tally.at_return;
+    }
+    if (in < 2) {
+        printf("shared: %d of %d threads found a call site in the blocks' arena: SKIP\n", in, kShThreads);
+        return kSkipped;
+    }
+    if (!cold) {
+        printf("shared: the blocks' pages never all went cold: SKIP\n");
+        return kSkipped;
+    }
+    printf("shared: %d of %d threads take part\n", in, kShThreads);
+    printf("%-26s kernel-write EFAULT %ld/%ld\n", sum.name, sum.efault, sum.tries);
+    return sum.efault == 0 ? kPass : kFail;
 }
 
 // ── getattr: the JVM's call, in fresh threads after the heap went cold ───
@@ -509,6 +630,7 @@ int main(int argc, char** argv) {
     if (all || !strcmp(which, "cache")) note(caseCache());
     if (all || !strcmp(which, "refill")) note(caseRefill());
     if (all || !strcmp(which, "recycle")) note(caseRecycle());
+    if (all || !strcmp(which, "shared")) note(caseShared());
     if (all || !strcmp(which, "getattr")) note(caseGetattr() ? kPass : kFail);
     if (all || !strcmp(which, "large")) note(caseLarge() ? kPass : kFail);
     // A skip only where it can decide nothing else: a negative-control run

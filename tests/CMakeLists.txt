@@ -158,8 +158,9 @@ set_tests_properties(test_compression_wait_pins_protread PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_SOFTDIRTY=0;SMASH_FIXAV=0")
 # An allocation's hold (from upstream #201): set, counted down by Phase 1 and
 # honoured by the claim, the read check's arm, Phase 3's watch and its
-# escalations; a compressed or armed page comes back in the settle
-# (testAllocHolds). Under both kinds of tracker.
+# escalations; a compressed or armed page comes back in the settle; the
+# word vouches for the page while two ticks are left (testAllocHolds).
+# Under both kinds of tracker.
 add_test(NAME test_compression_alloc_holds COMMAND test_compression allocholds)
 set_tests_properties(test_compression_alloc_holds PROPERTIES
   ENVIRONMENT "SMASH_COLD_TICKS=2;SMASH_FIXAV=0")
@@ -260,23 +261,6 @@ if(APPLE)
   target_compile_options(test_contention PRIVATE -ftls-model=initial-exec)
 endif()
 add_test(NAME test_contention COMMAND test_contention)
-
-# From upstream #201. The compressor's scan of cached slots reads the thread
-# caches while their owners push and pop (ThreadCache::markCachedLanes):
-# every access on both sides atomic (the CI stress job runs this under
-# ThreadSanitizer), a slot value read by the scan never anything but a block's
-# address, a block's first write by the kernel never refused.
-add_executable(test_cache_scan_race
-  test_cache_scan_race.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/smash_heap.cpp
-  ${printf_SOURCE_DIR}/printf.cpp
-)
-target_include_directories(test_cache_scan_race PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
-target_link_libraries(test_cache_scan_race PRIVATE alloc8::headers lz4_static libzstd_static ${CMAKE_DL_LIBS})
-if(APPLE)
-  target_compile_options(test_cache_scan_race PRIVATE -ftls-model=initial-exec)
-endif()
-add_test(NAME test_cache_scan_race COMMAND test_cache_scan_race)
 
 # Exit path: stop() keeps compressed pages compressed and the fault handler
 # installed; a read after stop() decompresses on demand (needs LZ4 + zstd).
@@ -2527,7 +2511,10 @@ if(NOT APPLE)
   # compressed (cache), a fresh thread's refill from spans whose free slots
   # are all on compressed pages, through six allocating entries (refill),
   # blocks freed onto compressed pages and handed out again at once
-  # (recycle, this branch's), pthread_getattr_np itself, and large blocks.
+  # (recycle, this branch's), the same from six threads on one page at the
+  # same moment (shared, this branch's: a block handed out while another
+  # thread is still bringing its page back), pthread_getattr_np itself, and
+  # large blocks.
   # Under each write tracker; the controls (SMASH_ALLOC_SETTLE=0) pass when
   # the write is refused.
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
@@ -2544,7 +2531,7 @@ if(NOT APPLE)
       "SMASH_WRITE_TRACK=uffd" $<TARGET_FILE:malloc_kernel_write_test> all)
     set_tests_properties(test_malloc_kernel_write test_malloc_kernel_write_protread
       test_malloc_kernel_write_uffd PROPERTIES TIMEOUT 300)
-    foreach(_case cache refill recycle)
+    foreach(_case cache refill recycle shared)
       add_test(NAME test_malloc_kernel_write_${_case}_control COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
         "SMASH_ALLOC_SETTLE=0" $<TARGET_FILE:malloc_kernel_write_test> ${_case} control)
       set_tests_properties(test_malloc_kernel_write_${_case}_control PROPERTIES TIMEOUT 300)

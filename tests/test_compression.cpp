@@ -993,13 +993,28 @@ static void testAllocHolds() {
     int on_stack = 0;
     compressor.settleAllocPage(reinterpret_cast<uintptr_t>(&on_stack));   // not smash's: nothing
     CHECK(compressor.allocHoldTicks(first + 5) == 0, "alloc holds: a hold before any settle");
+    CHECK(!compressor.allocSettledForTest(first + 5), "alloc holds: a page vouched for before any settle");
     compressor.settleAllocPage(addr(5));
     CHECK(compressor.allocHoldTicks(first + 5) == 3, "alloc holds: %u ticks after a settle, not 3",
           compressor.allocHoldTicks(first + 5));
+    // The word vouches for the page (what a hand-out asks) while two ticks
+    // or more are left, and a waiter's pin and unpin leave that alone.
+    CHECK(compressor.allocSettledForTest(first + 5), "alloc holds: a settled page is not vouched for");
+    {
+        size_t idx = 0;
+        CHECK(compressor.pinWaitPage(addr(5), idx) && compressor.allocSettledForTest(first + 5),
+              "alloc holds: a waiter's pin took the settled mark");
+        compressor.unpinWaitPage(first + 5);
+        CHECK(compressor.allocSettledForTest(first + 5) && compressor.allocHoldTicks(first + 5) == 3,
+              "alloc holds: a waiter's unpin took the settled mark or the hold (%u ticks)",
+              compressor.allocHoldTicks(first + 5));
+    }
     for (uint32_t want = 2;; --want) {
         compressor.compressTick();
         CHECK(compressor.allocHoldTicks(first + 5) == want, "alloc holds: %u ticks, not %u",
               compressor.allocHoldTicks(first + 5), want);
+        CHECK(compressor.allocSettledForTest(first + 5) == (want >= 2),
+              "alloc holds: with %u ticks left the page is%s vouched for", want, want >= 2 ? " not" : "");
         if (want == 0) break;   // (any page again: Phase 3 may watch it in this very tick)
         CHECK(states.get(first + 5) == PageState::ACTIVE && wpKernelWrites(mem + 5 * kPageSize + 200),
               "alloc holds: the held page is out of the kernel's reach with %u ticks left (state %d)", want,
@@ -1042,7 +1057,7 @@ static void testAllocHolds() {
           "alloc holds: the allocator's settle took a page's recompress count from %d to %d", rc_before,
           int(compressor.recompressCounts()[first + 7].load()));
     CHECK(states.get(first + 7) == PageState::ACTIVE && wpKernelWrites(mem + 7 * kPageSize + 200) &&
-          compressor.allocHoldTicks(first + 7) == 3,
+          compressor.allocHoldTicks(first + 7) == 3 && compressor.allocSettledForTest(first + 7),
           "alloc holds: a compressed page is not back and held after its settle (state %d, %u ticks)",
           static_cast<int>(states.get(first + 7)), compressor.allocHoldTicks(first + 7));
     wake();

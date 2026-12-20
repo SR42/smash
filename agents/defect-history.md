@@ -2668,39 +2668,77 @@ a refill that takes a slot on a cold page because the span has no warm one;
 and a slot freed onto a compressed page and popped again (the lean free
 pushes it whatever its page is).
 
-**Fix (upstream's two halves, and a third).**
+**Fix: the hand-out vouches for the page.** A small block is handed out
+only on a page that is held for an allocation and has been made writable
+under that hold.
 
-- *A hold.* `CompressorThread::settleAllocPage` holds the page of a byte
+- *The hold.* `CompressorThread::settleAllocPage` holds the page of a byte
   against the compressor for three ticks and makes it writable: the hold,
   a full barrier, the state, then a store in user mode, which a compressed
-  or protected page answers through the fault handler. Here the hold is
-  two bits of the page's hold word (`hold::kAllocMask`), so `held()` and
+  or protected page answers through the fault handler. The hold is two
+  bits of the page's hold word (`hold::kAllocMask`), so `held()` and
   `keptWritable()` answer for it and every path that honours a waiter's pin
   honours it, with no line added to any of them; upstream has a second byte
-  array and a second look at each such place. Phase 1 takes a tick off.
-- *The refill* settles every page of its batch (`ThreadCache::refill`).
-- *The scan.* After Phase 1 the coordinator walks every thread cache
-  (`ThreadCache::markCachedLanes`, a registry of caches), holds the pages
-  under the slots it finds for the tick and marks each stack stale
-  (`kStaleBit` in its count). A stale count fails the compare the lean
-  `malloc` and `free` make anyway, and the owner's slow path settles the
-  stack's slots and clears the bit. Every access to a stack is a relaxed
-  atomic one for that.
-- *The hand-out (this branch's).* The lean `malloc` and the full path
-  already looked at the state of the page under each small block they hand
-  out, to mark a compressed one for the fault handler. A page that is not
-  ACTIVE is settled there now (`SmashHeap::blockOnHeldPage`). Without it
-  the third way above stays open: `recycle`, 64 of 64 writes refused with
-  upstream's two halves alone. Upstream does not meet it because its
-  default placement (TAP) sends a free onto a cold page past the thread
-  cache.
+  array and a second look at each such place. Phase 1 takes a tick off
+  (`allocHoldTick`).
+- *The word vouches.* When the settle has finished, the page is plain
+  memory and the hold has two ticks or more left, the settle sets one more
+  bit of the word (`hold::kSettled`); Phase 1 clears it when it leaves the
+  hold fewer than two ticks.
+- *The look.* Every hand-out of a small block loads the hold word of each
+  page under the block and settles a page whose word does not vouch for it
+  (`SmashHeap::noteBlockOnHeldPages` on the full path; in the lean `malloc`
+  the first and the last page inline, `noteHeld` for a block of more than
+  two pages). It stands where the look at the page's state stood, which
+  marked a block on a compressed page for the fault handler. So a page that
+  blocks keep being handed out on is settled once every two ticks, and a
+  page that has gone cold with slots of it in a thread's cache or free in
+  its span is settled when the first of them is handed out, by the thread
+  that is handed it.
 
-Nothing is settled and no hand-out looks at a page before the first claim
-or arm of the process (`g_alloc_settle_armed`, set at the entry of
-`compressPage`, `compressUnit`, `armReadBatch` and `phase3Range`).
-`SMASH_ALLOC_SETTLE=0` is the control.
+The look is off until a page may have left ACTIVE (`g_alloc_settle_armed`):
+the coordinator sets it two ticks before the first page can have reached
+the cold floor, at once where the tracker protects pages to watch them
+(`SMASH_SOFTDIRTY=0`, no tracker), and `compressPage`, `compressUnit`,
+`armReadBatch` and `phase3Range` set it at their entry for a page that is
+early (a cold hint, eager fill). `SMASH_ALLOC_SETTLE=0` is the control (the
+old look at the state and its mark come back); `=2` switches the look on
+from the start, which is how its cost is measured.
 
-**Three differences from upstream, each from a test that failed.**
+**The port's first form, and why it went** (commit 9c39d67). Upstream does
+it from the other end: a refill settles every page of its batch, and after
+Phase 1 the coordinator walks every thread cache (a registry of caches),
+holds the pages under the slots it finds and marks each stack stale (a bit
+in its count), which sends the owner to a slow path that settles the
+stack's slots. The lean `malloc` looks at nothing. That leaves a slot freed
+onto a compressed page and popped again before the next scan: `recycle`, 64
+of 64 kernel writes refused with upstream's two halves alone (upstream's
+default placement, TAP, sends such a free past the thread cache; this
+branch's default does not). So the port had upstream's two halves and the
+look at the hand-out, which settled a page whose state was not ACTIVE.
+Mutants of that form: the hand-out's settle removed, `recycle` 64 of 64
+refused; the refill's settle removed, or the scan, or both, nothing refused
+in any case. The look alone covered what the tests produce, and the two
+halves were what cost: every access to a thread-cache stack an atomic one,
+every refill a walk over its batch's pages, and a scan of every cache each
+tick. Medians of 5 interleaved runs, this branch before the port, the
+port, and the fix as it is now (the look on, `SMASH_ALLOC_SETTLE=2` or its
+equivalent, is the state of any process once it is older than its cold
+floor):
+
+| | before, look off | before, look on | port, look off / on | now, look off | now, look on |
+|---|---|---|---|---|---|
+| malloc(64)+free, ns | 5.71 | 6.78 | 8.45 / 7.89 | 5.78 | 6.39 |
+| threadtest, 4 threads, M ops/s | 145.5 | 120.5 | 140.1 / 87.1 | 145.2 | 122.4 |
+| larson, 4 threads, M ops/s | 145.5 | 117.5 | 133.3 / 90.9 | 144.2 | 138.4 |
+| linux-scalability, M ops/s | 1248 | 955 | 796 / 836 | 1259 | 1137 |
+
+The second column was a finding of its own: the look at the page's state
+that the lean `malloc` made once anything had been compressed cost 17-23 %
+on the multi-threaded benchmarks, and no benchmark of two seconds ever ran
+it ([performance.md](performance.md), "The look at the hand-out").
+
+**Differences from upstream, each from a test that failed.**
 
 - *The cold wait goes on under a hold.* Upstream starts a page's cold count
   again at every tick of a hold, so a page a block was handed out on is
@@ -2712,22 +2750,45 @@ or arm of the process (`g_alloc_settle_armed`, set at the entry of
   write, only sooner: one fault for the counters, the restore mark for the
   placement policies, no back-off. Brought back quietly it would be a warm
   page to the slab.
-- *The scan holds and restores nothing.* Upstream brings a compressed page
-  under a cached slot back; here whoever is handed the slot looks at its
-  page, and a slot that is never handed out costs no restore.
+- *Nothing is brought back for a slot nobody asks for.* Upstream's scan
+  restores a compressed page under any cached slot.
+- *The settle stores into the page whatever its state.* A page freed while
+  the read check has it armed keeps its `PROT_NONE` (`releasePageLocked`)
+  and is ACTIVE when its span is used again: a state is not proof of a
+  protection. With the store made only for a page whose state was not
+  ACTIVE or EMPTY, `pthread_getattr_np` failed in 4 to 11 of 64 fresh
+  threads under soft-dirty once the test's other cases had run; the pages
+  were ACTIVE, `PROT_NONE` and still flagged as armed.
 
-**What the mutants say** (`malloc_kernel_write_test`, soft-dirty and
-`SMASH_SOFTDIRTY=0`): the hand-out's settle removed, `recycle` 64 of 64
-refused, the rest clean; the refill's settle removed, or the scan, or both:
-nothing refused in any case. On this branch the hand-out's look covers what
-the tests can produce, and the other two are a second line.
+**What the mutants say now** (`malloc_kernel_write_test`):
+`SMASH_ALLOC_SETTLE=0`: `cache` 128 of 128 refused, `refill` 264 of 576,
+`recycle` 64 of 64, `shared` 4096 of 4096. A word that vouches from the
+moment the hold is stored, before the settle has finished (no
+`kSettled`): `shared` 286 to 431 refused in each of 6 runs, every other
+case clean, which is what that case is for: six threads are handed blocks
+on one cold page at the same moment, and all but one find the hold already
+there. The store only for a page whose state said it was needed: `getattr`
+4 to 11 of 64, as above.
 
-**Not covered.** A slot pushed onto an ACTIVE page after a tick's scan,
-popped while that tick's phases run, and its page claimed or armed between
-the pop and the kernel's write (microseconds: the pop sees ACTIVE and holds
-nothing). Large blocks were never exposed (`large` passes on every
-library), nor the mid-size bins (a free block's pages are dropped, not
-compressed: 0 of 62 refused with the settle off).
+**The price besides the look.** The store gives a frame to the first byte
+of every page under a block when it is settled, whether or not the program
+ever writes that page (a block of a class above 4 KiB lies on up to five
+pages). Not visible
+in `bench_sqlite`, whose 4.4 KB pages are such blocks: RSS after cooling
+61.2 MB, 61.5 with the look on from the start of the process, 61.3 before
+the port.
+
+**Not covered.** A thread that is off the CPU for the rest of the hold
+between `malloc`'s return and the kernel's write: the word vouches while
+two ticks are left, so that is more than one tick, a second (upstream's
+hold is the same three ticks). A page
+that reaches the floor before the latch is set by the coordinator and
+whose block is handed out while its first claim is being made (the phases
+set the latch at their entry, so the window is that claim's). Large blocks
+were never exposed (`large` passes on every library), nor the mid-size bins
+(a free block's pages are dropped, not compressed: 0 of 62 refused with the
+settle off). Not run for this change: the root-only trackers (`idle`,
+`yt`), arm64, a real JVM.
 
 Tests: `test_malloc_kernel_write*`, `test_compression_alloc_holds*`,
-`test_cache_scan_race`, `test_alloc_reopen*` (see [tests.md](tests.md)).
+`test_alloc_reopen*` (see [tests.md](tests.md)).
