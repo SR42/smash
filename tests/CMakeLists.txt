@@ -49,6 +49,11 @@ smash_add_test(test_vm_region test_vm_region.cpp)
 # Page-lock owner tokens across fork(), with a forced token collision
 # (SMASH_TEST_HOOKS is defined in the source; header-only, no libsmash).
 smash_add_test(test_page_lock_fork test_page_lock_fork.cpp)
+# Fork gate slot table: a nested entry never waits for a second slot (akka-uct
+# hang: every slot held by a thread about to nest). Header-only.
+smash_add_test(test_fork_gate_slots test_fork_gate_slots.cpp)
+target_link_libraries(test_fork_gate_slots PRIVATE Threads::Threads)
+set_tests_properties(test_fork_gate_slots PROPERTIES TIMEOUT 60)
 
 # Thread-exit alternate-stack release leaves no registered (dangling) stack
 smash_add_test(test_altstack_release test_altstack_release.cpp)
@@ -452,6 +457,22 @@ foreach(_lo 0 1)
       $<TARGET_FILE:stdio_first_fill_test>)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
 endforeach()
+
+# Fork gate slot exhaustion under a pin storm (Linux: the pthread / sem wait
+# interposers pin each waited-on object's page inside the gate, and the pin
+# nests). 1024 threads in pthread waits on malloc'd objects, classic reclaim.
+# Before the fix: no progress for 10 s, exit 3 (3 of 3 on the x86-64 test
+# host). macOS has no wait pins and passed on master 3 of 3, so the test is
+# Linux-only; test_fork_gate_slots covers the gate itself on both platforms.
+if(NOT APPLE)
+  add_executable(pin_storm_test pin_storm_test.c)
+  target_link_libraries(pin_storm_test PRIVATE Threads::Threads)
+  add_test(NAME test_pin_storm
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_UFFD=0"
+      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      $<TARGET_FILE:pin_storm_test> 1024 20)
+  set_tests_properties(test_pin_storm PROPERTIES TIMEOUT 120)
+endif()
 
 # A thread blocked in pthread_cond_wait on a compressed page: an interrupted
 # futex wait is restarted by the kernel, whose get_user() of the futex word

@@ -30,6 +30,21 @@
 // by thread identity in the slot table, not a thread_local: TLS must not be
 // touched from the macOS fault handler (see vm/fault_handler.h).
 //
+// The slot table is bounded (kSlots). A thread that already holds a slot
+// never waits for another: when the table is full, a nested entry (and a
+// compressor thread's) goes in without a slot of its own (kNoSlot). Before,
+// claim() waited for a free slot in every case. With kSlots threads inside,
+// each about to nest (pinWaitPage -> pinWaitIndex's tryEnter; a fault inside
+// a gated section), none could get a second slot and none left: every thread
+// that reached the gate spun in sched_yield, the coordinator included
+// (Renaissance akka-uct on HotSpot, classic reclaim: 128 threads in
+// pthread_cond_wait / pthread_mutex_lock pins, ~300 more at enter(), 83%
+// system time, no progress; model/SmashForkGate.tla, .lean). A nested entry
+// is safe without a slot: its outer slot keeps close() waiting until the
+// thread leaves the outer section. A compressor section is covered by
+// pauseForFork's wait for the tick. tryEnter() never waits for a slot
+// either: on a full table it returns -1 (the caller retries on a later tick).
+//
 // Async-signal-safe: atomics, pthread_self(), sched_yield().
 #pragma once
 
@@ -47,14 +62,20 @@ namespace smash {
 class ForkGate {
 public:
     static constexpr int kSlots = 128;  // concurrent sections; more just wait for a free slot
+    // Entered without a slot of its own (full table: a nested entry or an
+    // exempt thread); leave() ignores it.
+    static constexpr int kNoSlot = kSlots;
 
     // Returns the slot to pass to leave(). exempt() is consulted only while
-    // the gate is closed.
+    // the gate is closed or the slot table is full.
     template <class Exempt>
     int enter(Exempt exempt) {
         const uintptr_t me = self();
         for (;;) {
-            const int s = claim(me);
+            // Full table: a thread already inside, or an exempt one, goes in
+            // slotless; any other waits for a slot (holding nothing).
+            const int s = claim(me, [&] { return heldElsewhere(me, -1) || exempt() ? 1 : 0; });
+            if (s == kNoSlot) return s;
             if (!closed_.load(std::memory_order_seq_cst)) return s;
             if (closer_.load(std::memory_order_relaxed) == me || heldElsewhere(me, s) || exempt()) return s;
             slots_[s].owner.store(0, std::memory_order_seq_cst);
@@ -65,15 +86,19 @@ public:
     // Never waits: -1 if the gate is closed (and the caller is neither the
     // forking thread nor already inside). For compressor threads, which must
     // not wait at it (the fork prepare waits for their tick to finish).
+    // Full table: kNoSlot if the caller is already inside, else -1.
     int tryEnter() {
         const uintptr_t me = self();
-        const int s = claim(me);
+        const int s = claim(me, [&] { return heldElsewhere(me, -1) ? 1 : -1; });
+        if (s < 0 || s == kNoSlot) return s;
         if (!closed_.load(std::memory_order_seq_cst)) return s;
         if (closer_.load(std::memory_order_relaxed) == me || heldElsewhere(me, s)) return s;
         slots_[s].owner.store(0, std::memory_order_seq_cst);
         return -1;
     }
-    void leave(int s) { slots_[s].owner.store(0, std::memory_order_seq_cst); }
+    void leave(int s) {
+        if (s >= 0 && s < kSlots) slots_[s].owner.store(0, std::memory_order_seq_cst);
+    }
 
     // Forking thread, fork prepare: no section starts after this returns,
     // and none is still running.
@@ -116,7 +141,10 @@ private:
     std::atomic<uintptr_t> closer_{0};
 
     static uintptr_t self() { return reinterpret_cast<uintptr_t>(pthread_self()); }
-    int claim(uintptr_t me) {
+    // A free slot, else, once a full pass found none, full(): 1 enter
+    // without a slot (kNoSlot), -1 give up (-1), 0 yield and look again.
+    template <class Full>
+    int claim(uintptr_t me, Full full) {
         uintptr_t h = me;
         h ^= h >> 17;
         h *= 0x9E3779B97F4A7C15ull;
@@ -126,7 +154,13 @@ private:
             if (slots_[s].owner.load(std::memory_order_relaxed) == 0 &&
                 slots_[s].owner.compare_exchange_strong(z, me, std::memory_order_seq_cst))
                 return s;
-            if (n >= kSlots) { sched_yield(); n = 0; }
+            if (n >= kSlots) {
+                const int f = full();
+                if (f > 0) return kNoSlot;
+                if (f < 0) return -1;
+                sched_yield();
+                n = 0;
+            }
         }
     }
     bool heldElsewhere(uintptr_t me, int mine) const {
