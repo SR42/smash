@@ -2792,3 +2792,49 @@ settle off). Not run for this change: the root-only trackers (`idle`,
 
 Tests: `test_malloc_kernel_write*`, `test_compression_alloc_holds*`,
 `test_alloc_reopen*` (see [tests.md](tests.md)).
+
+## The fork gate's slot table: an entry from inside waited for a second slot (fixed 2026-12-21, from upstream #205)
+
+Upstream's find: Renaissance akka-uct on HotSpot hung under the preload, 2
+runs of 9, with exactly 128 threads spinning in a nested entry of the fork
+gate and some 300 more at `enter()`.
+
+**Cause.** `ForkGate` (`src/util/fork_gate.h`) records who is inside in a
+table of 128 slots, and `claim()` waited, in `sched_yield`, for a free slot
+in every case: for a thread that already held one, and in `tryEnter`, which
+is the entry that must never wait. With 128 threads inside, each about to
+enter again, none got a second slot and none left.
+
+**How far the branch had it.** The gate's code was the same, and upstream's
+unit test against it spins in all four cases. Upstream's route to 128
+nested holders is not here: there a wait pin takes the gate on every
+`pthread_mutex_lock` or `pthread_cond_wait` that blocks and its
+`pinWaitIndex` enters again; here the pin takes no gate unless the page
+must be restored (`pinSettle` -> `hintRestore`). Upstream's storm (1024
+threads in pthread waits on 64 malloc'd objects) hung on its 192-core host
+3 runs of 3; on this branch it ran to the end 3 of 3 before the change, on
+8 CPUs, which is no proof for a large host. What the bound did do here: a
+thread past the 128th inside spun for a slot, the coordinator's `tryEnter`
+among them (the scan of blocked threads, which is meant to give up and come
+back a tick later), and a thread inside that faulted again (a fault inside
+`detachExternalRange`, which holds the gate for its whole walk) needed a
+second slot.
+
+**Fix (upstream's, unchanged).** On a full table an entry by a thread that
+is already inside, or by an exempt thread (a compressor thread), goes in
+without a slot (`kNoSlot`, ignored by `leave`); a `tryEnter` from outside
+returns -1; any other entry waits, holding nothing. A nested entry needs no
+slot of its own: the outer one keeps `close()` waiting. The look for the
+thread's own slot runs only after a whole pass found no free one, so the
+common path is as it was.
+
+**Not the same as upstream.** A compressor thread that goes in without a
+slot is not waited for by `close()`. Upstream covers it with the prepare's
+wait for the tick, which has no bound there; here that wait is 2 s, the
+limit this branch already has ("A restore on an application thread runs
+inside the fork gate" in CLAUDE.md).
+
+Test: `test_fork_gate_slots` ([tests.md](tests.md)). Upstream's model
+(`model/SmashForkGate.tla`, `.lean`) came with the port and was not run
+here.
+

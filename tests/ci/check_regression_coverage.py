@@ -36,6 +36,7 @@ REQUIRED = [
     ("restore ordering, forced paths (upstream #167)", r"test_restore_order_.*", "linux", 14),
     ("restore against a third thread (upstream #156)", r"test_restore_race_.*", "linux", 6),
     ("fork inside a restore (upstream #165)", r"test_fork_restore_.*", "linux", 17),
+    ("fork gate's slot table (upstream #205)", r"test_fork_gate_slots", "all", 1),
     ("fork child faulting before its atfork handler", r"test_fork_cold_stdio", "linux", 1),
     ("fork child's compressor (upstream #164)", r"test_fork_child_compressor_.*", "linux", 8),
     ("declined fault and the disposition (upstream #166)", r"test_fault_decline_.*", "linux", 4),

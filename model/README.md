@@ -437,7 +437,7 @@ stated.
 | SmashRestoreRace: the restorer is the fault handler; readers only | restorers include prefetch (`prefetchPage` 4725), makeInert (7598) → `restoreCompressedLocked` (7568), `drainAllForShutdown` (9535), the waiter pin (`pinWaitIndex` 11236 → `settlePinnedLocked` 11421). Writers matter, not only readers | △ `SmashRestoreThirdParty` |
 | SmashForkPause: NoForkDuringTick | `pauseForFork` (2170): **uncapped** `in_tick_` wait (2197) since #165 | ✔, but insufficient: `SmashForkRestore` |
 | uffdPrepareFork (MISSING never reaches the child) | `uffdPrepareFork` (830): COMPRESSED and SHADOW checked under the page lock; every MOVE path checks `forkPending()` (605) under the lock | ✔ `SmashForkRestore` `_master_nomissing_fixed` |
-| fork gate | `ForkGate` (util/fork_gate.h:47; `tryEnter` 68, `close` 80); closed first in `SmashHeap::lock()` (smash_heap.h:2216) on Linux. Blocking enter: `handleFault` (11464; skipped when the thread already holds the page lock, 11462), `pinWaitPage` (11231), detaches, `drainAllForShutdown` (9544). `tryEnter`: makeInert (7606), `pinWaitIndex` (11242) | ✔ `SmashForkRestore` "gate" (all listed, incl. drain and the skip) |
+| fork gate | `ForkGate` (util/fork_gate.h:47; `tryEnter` 68, `close` 80); closed first in `SmashHeap::lock()` (smash_heap.h:2216) on Linux. Blocking enter: `handleFault` (11464; skipped when the thread already holds the page lock, 11462), `pinWaitPage` (11231), detaches, `drainAllForShutdown` (9544). `tryEnter`: makeInert (7606), `pinWaitIndex` (11242) | ✔ `SmashForkRestore` "gate" (all listed, incl. drain and the skip); the bounded slot table and nested entries: `SmashForkGate` |
 | deferred madvise sweeper | `sweepDeferredMadvise` (7161): tryLock, recheck COMPRESSED + pending, PROT_NONE, decommit | ✔ (argued; same per-page pattern as SmashCore DecProcess) |
 | wait pins | checked under the page lock in `compressPage`, `escalateToDeepMonitoring` (3326), `armReadCheck` (1105), Phase B. `flushPhase3Run` (3418) mprotects after unlocking | ✔ for data (argued); #150 and the Phase 3 gap are EFAULT/hang, not corruption |
 | #149 fast recompress of prefetched-untouched pages | `pf_mark_` only lowers floors in `phase2Range` (2931); reclaim still goes through `compressPage` + the Phase B compare | ✔ (argued); safe *because* of the compare |
@@ -804,3 +804,30 @@ Regression test: `tests/guard_settle_retry_test.cpp`, `test_guard_settle_retry_{
 | `window` (full, large-only, classic) | FAIL: private frame 1 | PASS: 0 |
 | `own_buffer` (the caller's own PROT_READ page, settle failing; `read` from `/dev/zero` into it) | PASS | PASS (no EFAULT) |
 | `window_write_touch` (`SMASH_SYSGUARD_RESETTLE=0`, the old write; must find the frame) | n/a | PASS (frame 1) |
+
+## The fork gate's bounded slot table (SmashForkGate)
+
+`ForkGate` (src/util/fork_gate.h) has 128 slots. A thread inside a gated section can enter again: `pinWaitPage` holds the gate and calls `pinWaitIndex`, whose `tryEnter` nests; a fault taken inside a section enters from the handler. On master every entry claimed a free slot, and `claim()` waited (sched_yield) while there was none, `tryEnter` included. With 128 threads inside, each about to nest, none could claim and none left. Renaissance akka-uct on HotSpot in classic reclaim (`SMASH_UFFD=0 SMASH_TRACK_EXTERNAL=1`, the x86-64 test host): gdb found exactly 128 threads spinning in the nested claim under `pthread_cond_wait` / `pthread_mutex_lock` pins (`waitpin::GuardN::add`), 309 more in `ForkGate::enter` (pins and faults), and the coordinator spinning in `pinWaitIndex`'s `tryEnter`. The JVM used 195 CPUs, 83% of it system time, with no progress, until the harness killed it.
+
+The fix: on a full table, an entry by a thread that already holds a slot (nested), or by an exempt (compressor) thread, goes in without a slot (`kNoSlot`, ignored by `leave`); a non-nested `tryEnter` returns -1 (the caller retries on a later tick); any other entry waits for a slot, holding nothing. A nested entry is safe without a slot because its outer slot keeps `close()` waiting; a compressor section is covered by `pauseForFork`'s wait for the tick (`SmashForkPause`). The full-table check costs nothing on the common path: `heldElsewhere` runs only after a full pass found no free slot.
+
+`SmashForkGate.tla`: application threads (enter, closed check, nested entry, leave, leave), one compressor thread whose tick runs either a `tryEnter` section or a blocking exempt enter, and the forker (close, drain, wait for the tick, fork, open). Drain is one atomic check that every slot is free (close publishes `closed` before its scan and every entry checks it after claiming). Waiting is a disabled action. Invariants: `ForkSafe`, `InsideHolds`, `NestedNeverWaits`, `TryNeverWaits`, `TypeOK`; deadlock checking on.
+
+| cfg | Fix | threads, K | TLC (4 workers) |
+|---|---|---|---|
+| `_master_buggy` | no | 2, 2 | NestedNeverWaits violated (7-state trace: both threads take a slot and nest) |
+| `_master_try_buggy` | no | 2, 2 | TryNeverWaits violated (6-state trace) |
+| `_master_deadlock_buggy` | no | 2, 2 | Deadlock reached (10-state trace: both threads at the nested entry holding both slots, the forker in Drain) |
+| `_fixed` | yes | 3, 2 | no error (10,109 distinct states) |
+| `_k1_fixed` | yes | 2, 1 | no error (533 distinct states) |
+
+`SmashForkGate.lean` (application threads and the forker; any number of threads, any K):
+- `reachable_forkSafe`: no thread is inside a section in a reachable state where fork() runs (inductive invariant `Inv`).
+- `fixed_nested_enabled`: with the fix, a nested entry can always step, whether a slot is free or not.
+- `master_nested_stuck`: on master, a thread at a nested entry on a full table stays there through every step.
+- `master_all_stuck`: on master, if every slot is held by a thread at a nested entry, every slot is still held by the same thread at its nested entry after any step: the table never drains.
+- Axioms: `propext` only (`fixed_nested_enabled`: none). Checked with `~/.elan/bin/lean`, Lean 4.37.1.
+
+Not modeled: page locks (a holder waiting on a page lock that a thread outside the gate holds; every gated section takes its page lock after entering), and the slot-by-slot drain scan.
+
+Regression tests: `tests/test_fork_gate_slots.cpp` (header-only; `nested`, `threads`, `outsider`, `close`). On master all four spin until `alarm()` kills them (SIGALRM, macOS and the x86-64 test host); with the fix all pass.

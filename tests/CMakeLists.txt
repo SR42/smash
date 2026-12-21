@@ -1574,6 +1574,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# The fork gate's slot table (from upstream #205): a thread that is inside
+# the gate and enters again never waits for a second slot, tryEnter never
+# waits for one at all, and close() still waits for a thread whose nested
+# entry has none. Header-only; each case runs under alarm(), so the old
+# gate, which spins in sched_yield, dies of SIGALRM (all four cases did).
+smash_add_test(test_fork_gate_slots test_fork_gate_slots.cpp)
+target_link_libraries(test_fork_gate_slots PRIVATE Threads::Threads)
+set_tests_properties(test_fork_gate_slots PROPERTIES TIMEOUT 60)
+
 # Restore order (from upstream #167): a store another thread makes right
 # after smash has made a page accessible again must survive whatever smash
 # does next. libsmash_testhooks reports each such page to the test and
