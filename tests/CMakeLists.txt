@@ -230,6 +230,25 @@ add_test(
     $<TARGET_FILE:interpose_test>
 )
 
+# Linux: every C++ operator new/delete must bind to Smash, at whatever symbol
+# version the C++ runtime requests (from alloc8). Checks bindings via dladdr,
+# so it must be a PIE.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_cxx_operators test_cxx_operators.cpp)
+  set_target_properties(test_cxx_operators PROPERTIES
+    CXX_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_link_libraries(test_cxx_operators PRIVATE dl)
+  target_link_options(test_cxx_operators PRIVATE -pie)
+  add_test(
+    NAME test_cxx_operators
+    COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>"
+      $<TARGET_FILE:test_cxx_operators>
+  )
+endif()
+
 # External-mapping test: exercises the mmap / Mach VM interposers under
 # a live compressor. Same DYLD/LD_PRELOAD pattern as test_interpose;
 # requires SMASH_LARGE_ONLY=0 + a short SMASH_COLD_TIMEOUT_SEC so the

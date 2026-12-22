@@ -3396,6 +3396,12 @@ SMASH_VISIBLE void* _ZnwmSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
 SMASH_VISIBLE void* _ZnamSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
         size_t sz, size_t al, const void*)
     { return xxmemalign(al, sz); }
+SMASH_VISIBLE void  _ZdlPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
+        void* p, size_t, const void*)
+    { if (p) xxfree(p); }
+SMASH_VISIBLE void  _ZdaPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
+        void* p, size_t, const void*)
+    { if (p) xxfree(p); }
 }
 
 // .symver directives create versioned symbol aliases.
@@ -3422,5 +3428,7 @@ __asm__(".symver _ZdlPvmSt11align_val_t_CXXABI_1_3_11,_ZdlPvmSt11align_val_t@CXX
 __asm__(".symver _ZdaPvmSt11align_val_t_CXXABI_1_3_11,_ZdaPvmSt11align_val_t@CXXABI_1.3.11");
 __asm__(".symver _ZnwmSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZnwmSt11align_val_tRKSt9nothrow_t@CXXABI_1.3.11");
 __asm__(".symver _ZnamSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZnamSt11align_val_tRKSt9nothrow_t@CXXABI_1.3.11");
+__asm__(".symver _ZdlPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZdlPvSt11align_val_tRKSt9nothrow_t@CXXABI_1.3.11");
+__asm__(".symver _ZdaPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11,_ZdaPvSt11align_val_tRKSt9nothrow_t@CXXABI_1.3.11");
 
 #endif // __linux__
