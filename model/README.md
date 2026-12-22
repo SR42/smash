@@ -383,6 +383,8 @@ TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
   an RW page still marked COMPRESSED); fix options.
 - `SmashUffdMoveBack` — uffd Phase B mismatch path when MOVE-back and COPY
   both fail (scratch frame dropped).
+- `SmashGateRetry` — EAGAIN on an external page's ioctl: retry outside every
+  section, give up only when nested.
 - `SmashLockToken` — PR #153's one-word page lock across fork on macOS
   (Mach port tokens reassigned in the child).
 - `run_all.sh` — re-runs every cfg (with `-deadlock` for the terminating
@@ -621,6 +623,7 @@ stated.
 | SmashSmallStackFault: alternate stack + `SA_ONSTACK` always, unless `SMASH_ALTSTACK=0` | `altStackWanted` / `installThreadAltStack` (vm/fault_handler.h:172, 190), `SA_ONSTACK` in both sigactions (781, 878), `SmashHeap::threadInit` (smash_heap.h:2530) | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread; an app `SS_DISABLE` is a residual: `_appdisable_residual_buggy`) |
 | SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
 | raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
+| EAGAIN on an ext_uffd_ ioctl (an unread event): retry or give up | the `nested` test before the shared section in `uffdCopy`, `uffdMove`, `zeroFillObservedLocked` (`gateNested`) | ✔ `SmashGateRetry` (see its section) |
 | the REMOVE-event reader's lifetime (destruction, stop(), fork) | `removeReaderLoop` (the eventfd `rm_wake_fd_`, `rm_stop_`), `stopRemoveReader` from `~CompressorThread`, `resetForFork` | ✔ `SmashReaderLifetime` (see its section) |
 | raw mremap / munmap of an external uffd page smash holds (UFFD_EVENT_REMAP / _UNMAP) | the remap note at `ext_uffd_`; the reader's re-key (`rekeyExternalRange`) and UNMAP drop; `extTarget` and the in-section `pageAddress` of `uffdCopy` / `uffdResolve` / `uffdMove` / `restoreScratchLocked`; the ext MOVE out into the twin scratch `ext_twin_`; `snapRead` (`vm::SnapGuard`); `vm::extChangeWait` in `ext::registerRange` / `ext::detachRange` | ✔ `SmashRawRemap` (protocol as encoded there; see its section) |
 | SmashAllocSettle: refill settle, alloc hold, stale lanes | `settleRefillBatch` (smash_heap.cpp) from `ThreadCache::refill` → `settleAllocPage`; `ThreadCache::markCachedLanes` → `holdCachedRange` (`scanThreadCaches`, after `scanFutexWaiters` in the tick); the stale bit in `ThreadCache::allocate` / `deallocate` (core/thread_cache.h) and `settleStaleLane` from `refill` / `drain`; `allocHeld` in `phase1Range` (uses the hold), `phase2Range`, `compressPage` (after the CAS, fenced), `armReadCheck`, `escalateToDeepMonitoring`, `flushPhase3Run` (compressor_thread.h) | ✔ refill path proven (Lean, every floor, Phase 3 on or off); cache path TLC only, with the residual windows below |
@@ -1464,3 +1467,37 @@ The fix: on a full table, an entry by a thread that already holds a slot (nested
 Not modeled: page locks (a holder waiting on a page lock that a thread outside the gate holds; every gated section takes its page lock after entering), and the slot-by-slot drain scan.
 
 Regression tests: `tests/test_fork_gate_slots.cpp` (header-only; `nested`, `threads`, `outsider`, `close`). On master all four spin until `alarm()` kills them (SIGALRM, macOS and the x86-64 test host); with the fix all pass.
+
+## EAGAIN on an external page's ioctl (SmashGateRetry)
+
+While an event on ext_uffd_ is unread, the kernel fails every UFFDIO_COPY / ZEROPAGE / MOVE on it with EAGAIN (`ctx->mmap_changing`; `userfaultfd_copy` writes `copy = -EAGAIN`). The events are REMOVE (a discard of a registered range, including smash's own `MADV_DONTNEED` of its twin scratch `ext_twin_`), REMAP and UNMAP; the arena's uffd_ has no event features, so it never sees this. `SmashRawDiscard` assumes the protocol's answer: leave the shared section and retry; give up only if the thread was already in a section before the effect began (the reader needs the gate exclusively to read the event, so a retry inside an outer section never ends).
+
+On master the "already in a section?" test was `gateNested()` asked inside the effect's own section (`uffdCopy`, `uffdMove`, `zeroFillObservedLocked`), where it is always true: every EAGAIN gave up at once. Measured on the x86-64 test host (Corretto 21, master plus logging, 8 G1 / JFR / Renaissance akka-uct runs that printed the message): all 151 failures logged (at most 40 per run) were on an external page, on the gated path, entered at gate depth 0. In the 54 logged with a twin counter, smash's own twin-scratch drop was in flight every time, and every REMOVE event read before them came from the twin (none named a tracked page). What a give-up costs:
+- fault-path restore COPY: the page stays COMPRESSED with its blob, unlocked; the access re-faults and retries (benign, one "[smash] UFFDIO_COPY failed (errno 11, ...)" line, `uffd_copy_fail_`);
+- prefetch / drain / pin settle: the page stays COMPRESSED (the whole-VMA fallback's /proc/self/mem write cannot fill a MISSING uffd page);
+- reclaim MOVE out: the shadow is discarded (`noteMoveRefused`), wasted work;
+- verify-mismatch MOVE back: `restoreScratchLocked`'s ~50 ms of COPY rounds hit the same EAGAIN, then abort() ("FATAL: uffd reclaim could not put page back"), if the reader is slower than that.
+
+The fix asks `gateNested()` before entering the section.
+
+`SmashGateRetry.tla`: NDisc discards, the reader (want exclusive, read every queued event, release), an app fault's restore COPY, the compressor's MOVE back with its fallback (MaxRound COPY rounds, then abort), and a thread whose effect is nested in an outer section of its own. A retry waits for mmc = 0. Deadlock checking on.
+
+| cfg | Variant | result |
+|---|---|---|
+| `_master_buggy` | test inside the section | NoAbort violated (10-state trace: discard queued, MOVE back EAGAIN gives up, three fallback rounds before the reader reads), 1342 distinct states |
+| `_masterapp_fixed` | master, AppData only | no error, 2892 distinct states (the fault-path give-up is benign) |
+| `_fixed` | test before the section | no error, 1444 distinct states, depth 14 |
+| `_nonest_buggy` | never give up | Deadlock reached (6-state trace: the nested thread waits for the reader inside its outer section) |
+
+NDisc = 2, MaxRound = 3, Nested = TRUE. `TMPDIR=<scratch> ONLY=SmashGateRetry bash model/run_all.sh <tla2tools.jar> <logdir> 4`.
+
+`SmashGateRetry.lean` (one discard; gate holders counted from the actors' program counters):
+- `fixed_safe`: the MOVE back never aborts, and a restored page holds the blob (inductive invariant `Inv`).
+- `fixed_no_stuck`: every reachable state is final or has a successor.
+- `master_app_safe`: on master too a restored page holds the blob.
+- `master_aborts`, `nonest_stuck`: the two traces.
+- Axioms: `propext` only (`master_aborts`: none). Checked with `~/.elan/bin/lean`, Lean 4.37.1.
+
+Not modeled: the page lock (each actor holds its own page's), several pages, the twin drop as a separate actor (it is a discard).
+
+Regression tests: `tests/ext_eagain_test.cpp` (`test_ext_eagain_copy`, `test_ext_eagain_moveback`; hooks `rm_delay_us`, `ext_mismatch`, `ext_moved_cb`). On master `copy` prints "UFFDIO_COPY failed (errno 11, copy -11 ...)" and `moveback` aborts; with the fix both pass.

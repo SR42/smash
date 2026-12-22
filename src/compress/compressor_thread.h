@@ -755,6 +755,13 @@ class CompressorThread {
         if (--t_gate_depth_ > 0) return;
         rm_gate_.fetch_sub(1, std::memory_order_seq_cst);
     }
+    // In a shared section already? An effect that gets EAGAIN retries only
+    // from outside every section: an outer section on this thread keeps the
+    // reader (which needs the gate exclusively to read the event that ends
+    // the EAGAIN) out, so retrying there would never end. Ask BEFORE entering
+    // the effect's own section: inside it this is always true, and asked
+    // there (as it was) it made every EAGAIN give up at once
+    // (model/SmashGateRetry.tla, tests/ext_eagain_test.cpp).
     bool gateNested() const { return t_gate_depth_ > 0; }
     void gateExclusive() {  // the reader only
         rm_gate_.fetch_or(kGateW, std::memory_order_seq_cst);
@@ -811,6 +818,7 @@ class CompressorThread {
         if (!a) return false;
         if (!extGated(i)) return uffdResolve(a);
 #ifdef __linux__
+        const bool nested = gateNested();  // before the section (see gateNested)
         for (unsigned spin = 0;; ++spin) {
             {
                 GateGuard g(this, true);
@@ -825,7 +833,7 @@ class CompressorThread {
                     rm_cleared_.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 }
-                if (errno != EAGAIN || gateNested() || t_rm_reader_) break;
+                if (errno != EAGAIN || nested || t_rm_reader_) break;
             }
             gateRelax(spin);
         }
@@ -1000,6 +1008,7 @@ class CompressorThread {
             // ext page: the check and the COPY in one shared section (see
             // ext_uffd_). Discarded: copy nothing; the page stays MISSING and
             // reads zero (ACTIVE: zero-filled on its next fault).
+            const bool nested = gateNested();  // before the section (see gateNested)
             for (unsigned spin = 0;; ++spin) {
                 {
                     GateGuard g(this, true);
@@ -1023,7 +1032,7 @@ class CompressorThread {
                         return true;
                     }
                     if (syscall(SYS_ioctl, ext_uffd_, UFFDIO_COPY, &c) == 0) return true;
-                    if (errno != EAGAIN || gateNested()) break;
+                    if (errno != EAGAIN || nested) break;
                     c.copy = 0;
                 }
                 gateRelax(spin);
@@ -1107,6 +1116,7 @@ class CompressorThread {
             // cleared: the caller drops the shadow). Back into one: a
             // removed_ page gets nothing (ECANCELED; the caller drops the
             // frame and the page stays MISSING, i.e. zero).
+            const bool nested = gateNested();  // before the section (see gateNested)
             for (unsigned spin = 0;; ++spin) {
                 {
                     GateGuard g(this, true);
@@ -1130,7 +1140,7 @@ class CompressorThread {
                     if (src_ext && ext_twin_ && !isTwin(dst)) { errno = EINVAL; return false; }
                     m.move = 0;
                     if (syscall(SYS_ioctl, fd, UFFDIO_MOVE, &m) == 0) return true;
-                    if (errno != EAGAIN || gateNested()) return false;
+                    if (errno != EAGAIN || nested) return false;
                 }
                 gateRelax(spin);
             }
@@ -1423,6 +1433,12 @@ private:
             if (rm_stop_.load(std::memory_order_acquire)) return;
             if (pr < 0 && errno != EINTR) return;
             if (pr <= 0 || pfd[0].revents == 0) continue;  // only the wake fd: spurious
+#ifdef SMASH_TEST_HOOKS
+            if (const uint32_t us = testHooks().rm_delay_us.load(std::memory_order_relaxed)) {
+                struct timespec ts{static_cast<time_t>(us / 1000000), static_cast<long>(us % 1000000) * 1000};
+                syscall(SYS_nanosleep, &ts, nullptr);  // the event stays unread (ext_eagain_test)
+            }
+#endif
             // Exclusive from before the read that releases the madvising
             // thread until every page of the event is flagged: no effect on
             // an ext page falls between the two (see ext_uffd_). No page lock
@@ -1655,6 +1671,11 @@ private:
         const bool m = shadowMatches(scratch, decompressed, i);
 #ifdef SMASH_TEST_HOOKS
         if (s_test_shadow_mismatch_.load(std::memory_order_relaxed)) return false;
+        if (extGated(i)) {
+            if (auto cb = testHooks().ext_moved_cb.load(std::memory_order_relaxed))
+                cb(reinterpret_cast<uintptr_t>(vm_->pageAddress(i)));
+            if (testHooks().ext_mismatch.load(std::memory_order_relaxed)) return false;
+        }
 #endif
         return m;
     }

@@ -383,6 +383,19 @@ if(NOT APPLE)
                        "SMASH_UFFD=0" "SMASH_GO_GUARD=0")
   set_tests_properties(test_raw_discard_nofix_fails test_raw_discard_go_classic_nofix_fails
                        PROPERTIES WILL_FAIL TRUE)
+  # ext_uffd_ ioctls while a discard event is unread (EAGAIN): the restore
+  # COPY and the reclaim's MOVE back wait for the read instead of giving up.
+  add_executable(ext_eagain_test ext_eagain_test.cpp)
+  set_target_properties(ext_eagain_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(ext_eagain_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  foreach(_ee copy moveback)
+    add_test(NAME test_ext_eagain_${_ee}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+        $<TARGET_FILE:ext_eagain_test> ${_ee})
+    set_tests_properties(test_ext_eagain_${_ee} PROPERTIES TIMEOUT 120
+      FAIL_REGULAR_EXPRESSION "UFFDIO_COPY failed|FATAL")
+  endforeach()
   # Raw mremap of a mapping with compressed pages: an inline syscall
   # (UFFD_EVENT_REMAP, uffd only) and libc's syscall() (dispatched to the
   # mremap interposer, both modes).

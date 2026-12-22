@@ -49,6 +49,19 @@ struct SmashTestHooks {
     std::atomic<void (*)(uintptr_t)> guard_window_cb{nullptr};
     std::atomic<int> guard_window_checks{0};
     std::atomic<int> guard_window_fired{0};
+    // tests/ext_eagain_test.cpp: an ioctl on ext_uffd_ fails EAGAIN while an
+    // event (a raw discard) is unread.
+    //   rm_delay_us:    the event reader sleeps this long after its poll
+    //                   wakes, before it takes the gate and reads: the
+    //                   discarding thread stays blocked and every ext ioctl
+    //                   meanwhile fails EAGAIN.
+    //   ext_mismatch:   the reclaim's shadow verify of an ext page always
+    //                   reports a write (the frame must be MOVEd back).
+    //   ext_moved_cb:   called (page lock held) once an ext page's frame has
+    //                   been MOVEd out by a reclaim, before the verify.
+    std::atomic<uint32_t> rm_delay_us{0};
+    std::atomic<int> ext_mismatch{0};
+    std::atomic<void (*)(uintptr_t)> ext_moved_cb{nullptr};
 };
 
 #ifdef SMASH_TEST_HOOKS
