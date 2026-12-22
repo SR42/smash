@@ -70,9 +70,9 @@ inline long syscallArg(T v) {
     else return static_cast<long>(v);
 }
 #if defined(__x86_64__) || defined(__aarch64__)
-// Out of line: with the instruction inlined into LargeAlloc::deallocate, whose
-// usual path makes no system call, 320 KiB malloc+free went 35.3 -> 37.6 ns.
-// Not `cold` either: 39.6, the compiler then lays its callers out for size.
+// Out of line: the block path (LargeAlloc::deallocate) usually makes no system
+// call. No speed is claimed for it: 64 and 320 KiB churn moves by up to 6 ns with
+// where the linker puts that path (agents/performance.md, "smash's own map calls").
 __attribute__((noinline)) inline long mapSyscall6(long nr, long a, long b, long c, long d, long e, long f) {
     return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
 }
