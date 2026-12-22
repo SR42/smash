@@ -80,7 +80,7 @@ How to read it:
 
 On Linux 6.8+, smash also compresses memory in programs that bundle their own allocator (jemalloc, mimalloc, tcmalloc) and CPython's object arenas.
 
-**Java and Go programs run correctly under smash.** That includes HotSpot (JDK 21 and 25) with its five production collectors, DaCapo and Renaissance, and a Go benchmark (go-ycsb). A JVM crash still writes its `hs_err` report. How much they save is not yet measured: a garbage collector touches live objects on every cycle, so less goes cold. Node is untested.
+**Java and Go programs run correctly under smash.** That includes HotSpot (JDK 21 and 25) with its five production collectors, DaCapo and Renaissance, and a Go benchmark (go-ycsb). A JVM crash still writes its `hs_err` report. But a busy Java or Go server saves little: −1% to −5% while serving, and memory rose 5–11% with Parallel GC and go-ycsb, because the garbage collector keeps touching the heap. Memory drops 34–56% once the server goes idle. For a busy JVM, a smaller `-Xmx` or lower G1 heap free ratios save more (24–30%, with no slowdown) ([details](docs/RESULTS.md#java-and-go-servers)). Node is untested.
 
 [docs/MEMORY.md](docs/MEMORY.md) lists exactly what smash compresses, including in Java and Go.
 

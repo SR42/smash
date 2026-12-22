@@ -26,7 +26,7 @@ On Amazon Linux 2023, for example, the default 6.1 kernel gets the classic path,
 
 ## Java and Go
 
-Java (HotSpot) and Go programs run correctly under smash. How much memory they save has not been measured yet. A garbage collector touches live objects on every cycle, so less of the heap goes cold than in a C or C++ server.
+Java (HotSpot) and Go programs run correctly under smash, but a busy server saves little. A garbage collector touches live objects on every cycle, so the heap rarely stays cold. Measured: −1% to −5% while serving (+5–11% with Parallel GC and go-ycsb), and −34% to −56% when idle. For a busy JVM, heap tuning saves more. See [RESULTS.md](RESULTS.md#java-and-go-servers).
 
 **Tested** on the x86-64 test host (Linux 6.12), with userfaultfd reclaim and with classic reclaim:
 - **HotSpot, JDK 21 and 25.**

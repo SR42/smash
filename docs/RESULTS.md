@@ -96,6 +96,40 @@ Notes:
 - **Jupyter:** smash is preloaded into the kernel only.
 - **clangd** peak RSS drops 43% (19.1 → 10.9 GiB). Definition requests stay under 3 ms at p99.
 
+## Java and Go servers
+
+Measured December 2026 with smash master 0c763ae (before #207, so each smash run logged one `UFFDIO_COPY failed (errno 11)` line; #207 fixes it). Same machine as above: Linux 6.12, so userfaultfd reclaim and external tracking are on. Java is Corretto 21 with `-Xmx3g`. There were 3 interleaved runs per configuration, and each cell is the median. Every run started with the 1-minute load below 4, and every run passed its health check: each GET or read returned its own record.
+
+Each server is filled, serves a skewed (Zipfian, θ 0.99) 95%-read mix for 30 s of warm-up plus 120 s measured, then sits idle for 60 s. "While serving" is the mean RSS over the measured 120 s. "Idle" is the mean RSS over the last 10 s of idle. The clients run in separate processes without smash. Values are JSON-like text, about 2.5× compressible per page.
+
+| Workload | RSS while serving (glibc → smash) | RSS idle | Peak RSS | Throughput | p99 |
+|---|---|---|---|---|---|
+| Java cache: Caffeine HTTP service, 1.5M values (≈1.5 GB), G1 | 3,332 → 3,284 MiB (−1%) | 3,332 → 1,807 MiB (−46%) | +6% | 0.85× | 201 → 274 µs |
+| same, Parallel GC | 2,403 → 2,670 MiB (+11%) | 2,413 → 1,585 MiB (−34%) | +50% | 0.84× | 224 → 284 µs |
+| same, ZGC (control) | 3,330 → 3,154 MiB (−5%) | 3,340 → 3,154 MiB (−6%) | −5% | 0.94× | 212 → 230 µs |
+| H2 2.2 server, in-memory, 1M rows, YCSB-B over JDBC, G1 | 3,310 → 3,169 MiB (−4%) | 3,316 → 1,979 MiB (−40%) | +3% | 0.92× | 116 → 136 µs |
+| Go HTTP cache (cgo), 1.5M values | 3,742 → 3,614 MiB (−3%) | 3,756 → 1,668 MiB (−56%) | −2% | 0.97× | 157 → 182 µs |
+| go-ycsb, in-memory SQLite, 1M records, YCSB-B | 1,546 → 1,620 MiB (+5%) | 1,545 → 913 MiB (−41%) | +36% | 0.77× | 49 → 118 µs |
+
+What the table shows:
+- **While serving there is almost no saving.** The garbage collector keeps touching the heap. G1 ran a concurrent marking cycle every few seconds, because the live cache sat above its marking threshold. Parallel GC ran full compactions. smash compressed 7–8 GB per run and decompressed 1.0–1.3M pages to get back 1–4%.
+- **Idle memory drops 34–56%.** Once requests stop, the collector stops too, and the cold heap gets compressed.
+- **ZGC's heap is never compressed** (a shared memory-file mapping). Its 5% comes from the JVM's own `malloc` memory.
+- **`SMASH_PROFILE=memory`** saves more when idle for H2 (−57%), but not for the others. It costs more throughput everywhere: 0.57× on go-ycsb.
+- **go-ycsb matches the C YCSB replay above:** +5% while running, −41% idle.
+
+### Against JVM tuning without smash
+
+| Java workload, glibc | RSS while serving | RSS idle | Throughput |
+|---|---|---|---|
+| Caffeine cache, `-Xmx2304m` instead of `3g` | −24% | −24% | 0.98× |
+| Caffeine cache, `-XX:G1PeriodicGCInterval=10000` | 0% | 0% | 1.01× |
+| Caffeine cache, the same plus `-XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20` | −30% | −29% | 0.99× |
+| H2, `-Xmx2560m` | −15% | −15% | 1.00× |
+| H2, periodic GC + free ratios 10/20 | −29% | −29% | 0.98× |
+
+A periodic GC alone gives nothing back. The live heap is about 60% of what is committed, and G1 only uncommits when more than 70% is free. With the free ratios lowered, plain JVM tuning saves about 30% while serving, at no cost in throughput. smash beats it only when the JVM is idle (−40 to −46%). For a Java service under steady load, size the heap first.
+
 ## Inside a memory-capped container, against zswap
 
 [ZSWAP.md](ZSWAP.md) covers this: smash against Linux's zswap under a cgroup memory cap, and against zswap at equal memory.
