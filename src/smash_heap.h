@@ -1725,6 +1725,7 @@ public:
                     migrate_page_pct_ = static_cast<unsigned>(std::atoi(e));
                 g_refault_probation = Slab::tapEnabled();
                 g_tag_density = Slab::densityEnabled();
+                g_tag_temperature = Slab::coldFreeEnabled();
                 for (int a = 0; a < total_arenas; ++a) {
                     // Hot sub-arenas (a < num_arenas): no per-page cap.
                     // Cold sub-arenas (a >= num_arenas, only when A3 on):
@@ -2067,7 +2068,7 @@ public:
         const auto sc = span->size_class;
         const uint8_t arena = span->arena_id;
         if ((Slab::ageOrderEnabled() && span->aged && !Slab::hotHoleReuse(span, ptr)) ||
-            (Slab::tapEnabled() && Slab::tapColdSlot(span, ptr)) ||
+            (Slab::coldFreeEnabled() && Slab::tapColdSlot(span, ptr)) ||
             (Slab::densityEnabled() && Slab::densityKeepHole(span, ptr))) [[unlikely]] {
             slab(arena, sc).deallocateDirect(span, ptr);
             return;
@@ -2185,6 +2186,12 @@ public:
         if (span->is_large) { large_alloc_.deallocate(span); return; }
         uint8_t sc = span->size_class;
         uint8_t arena = span->arena_id;
+        // A block on a cooling or compressed page must not enter the cache
+        // here either (see free(); this path serves the free diagnostics).
+        if (Slab::coldFreeEnabled() && Slab::tapColdSlot(span, ptr)) {
+            slab(arena, sc).deallocateDirect(span, ptr);
+            return;
+        }
         ThreadCache* tc = getOrCreateThreadCache();
         if (!tc->deallocate(sc, arena, ptr)) { tc->drain(sc, arena, slabs_, &page_map_); tc->deallocate(sc, arena, ptr); }
     }

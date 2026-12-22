@@ -15,7 +15,11 @@
 //           page (a span whose free slots are all on cold, sparse pages and no
 //           empty span to redirect to: Span::consumeFallback);
 // plus getattr (pthread_getattr_np in fresh threads, the JVM call) and large
-// (blocks above the slab sizes, which master already got right).
+// (blocks above the slab sizes, which master already got right). A third
+// way, under SMASH_AGE_ORDER other than 3 only, is its own case:
+//   coldfree  a block freed while its page was compressed, put in the cache
+//           lane by the lean free with no check, and popped by the next lean
+//           malloc of that size (no race needed).
 //
 // Each block is written first by an inline getrandom syscall, the way
 // glibc-internal code issues its syscalls, so no interposer (smash wraps
@@ -25,7 +29,7 @@
 // /proc/self/maps), which shows the mechanism in the negative control
 // (SMASH_ALLOC_SETTLE=0).
 //
-// usage: malloc_kernel_write_test [cache|refill|getattr|large|all]
+// usage: malloc_kernel_write_test [cache|coldfree|refill|getattr|large|all]
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -65,19 +69,22 @@ long rawGetrandom(void* p, size_t n) {
 // ── Page accessibility, without touching the page ───────────────────────
 char g_maps[1 << 21];
 
-// True if the page holding p is not plain resident writable memory.
-bool inaccessible(const void* p) {
+// The page holding p: present per /proc/self/pagemap (-1 if unknown), and
+// its VMA's permissions per /proc/self/maps ("?" if not found).
+void pageInfo(const void* p, int* present, char perms[8]) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    *present = -1;
+    strcpy(perms, "?");
     int fd = open("/proc/self/pagemap", O_RDONLY);
     if (fd >= 0) {
         uint64_t e = 0;
         const off_t off = static_cast<off_t>(a / 4096 * sizeof(e));
-        const bool ok = pread(fd, &e, sizeof(e), off) == static_cast<ssize_t>(sizeof(e));
+        if (pread(fd, &e, sizeof(e), off) == static_cast<ssize_t>(sizeof(e)))
+            *present = static_cast<int>((e >> 63) & 1);
         close(fd);
-        if (ok && !((e >> 63) & 1)) return true;  // not present (uffd MOVE'd, or dropped)
     }
     fd = open("/proc/self/maps", O_RDONLY);
-    if (fd < 0) return false;
+    if (fd < 0) return;
     size_t n = 0;
     for (;;) {
         ssize_t r = read(fd, g_maps + n, sizeof(g_maps) - 1 - n);
@@ -90,12 +97,22 @@ bool inaccessible(const void* p) {
     for (char* line = g_maps; line && *line;) {
         char* nl = strchr(line, '\n');
         unsigned long lo = 0, hi = 0;
-        char perms[8] = {0};
-        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && a >= lo && a < hi)
-            return perms[1] != 'w';
+        char pm[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, pm) == 3 && a >= lo && a < hi) {
+            strcpy(perms, pm);
+            return;
+        }
         line = nl ? nl + 1 : nullptr;
     }
-    return false;
+}
+
+// True if the page holding p is not plain resident writable memory.
+bool inaccessible(const void* p) {
+    int present;
+    char perms[8];
+    pageInfo(p, &present, perms);
+    if (present == 0) return true;  // not present (uffd MOVE'd, or dropped)
+    return perms[0] != '?' && perms[1] != 'w';
 }
 
 struct Tally {
@@ -109,7 +126,13 @@ void checkBlock(Tally& t, void* p, size_t n) {
     if (inaccessible(p)) ++t.at_return;
     const long r = rawGetrandom(p, n);
     if (r == -EFAULT) {
-        if (t.efault++ < 3) fprintf(stderr, "  %s: kernel write into fresh %zu-byte block %p: EFAULT\n", t.name, n, p);
+        if (t.efault++ < 3) {
+            int present;
+            char perms[8];
+            pageInfo(p, &present, perms);
+            fprintf(stderr, "  %s: kernel write into fresh %zu-byte block %p: EFAULT (page present %d, %s)\n",
+                    t.name, n, p, present, perms);
+        }
     }
 }
 
@@ -224,7 +247,8 @@ bool waitCold(void* const* sample, int n, int limit_s, bool all = false) {
     return false;
 }
 
-// SMASH_ALLOC_SETTLE=0 (the negative control, WILL_FAIL): the case must see
+// SMASH_ALLOC_SETTLE=0 or SMASH_COLD_FREE=0 (the negative controls,
+// WILL_FAIL): the case must see
 // a fresh block on an inaccessible page and its kernel write fail. The setup
 // forces that precondition: it waits until EVERY page a check block can come
 // from is inaccessible (the cached slots' pages for cache, every page of the
@@ -236,7 +260,8 @@ bool waitCold(void* const* sample, int n, int limit_s, bool all = false) {
 constexpr int kSkip = 77;
 bool nofix() {
     const char* e = getenv("SMASH_ALLOC_SETTLE");
-    return e && e[0] == '0';
+    const char* c = getenv("SMASH_COLD_FREE");
+    return (e && e[0] == '0') || (c && c[0] == '0');
 }
 enum Result { kPass, kFail, kSkipped };
 Result verdict(const Tally& t, bool ok, const char* name) {
@@ -281,6 +306,14 @@ constexpr int kTail = 64;
         }
         return nk;
     }
+    if (keep) {  // coldfree: free a kept block, then at once malloc the size
+        for (int k = 0; k < n; ++k) {
+            release(how, keep[k]);
+            keep[k] = site(how, s);
+            checkBlock(*t, keep[k], s);
+        }
+        return 0;
+    }
     for (int k = 0; k < n; ++k) {
         objs[k] = site(how, s);
         checkBlock(*t, objs[k], s);
@@ -315,6 +348,34 @@ Result caseCache() {
     for (int c = 0; c < kNumSizes; ++c)
         for (int i = 0; i < nk[c]; ++i) free(keep[c][i]);
     return verdict(t, report(t), "cache");
+}
+
+// ── coldfree: free a block whose page is compressed, malloc at once ──────
+// With SMASH_AGE_ORDER other than 3 (no TAP), the lean free on master put
+// such a block in this thread's cache lane without looking at its page, and
+// the next lean malloc of the size popped it straight back out, still on the
+// compressed page: no race and no scan in between. Under TAP (the default),
+// and with the fix in every order, the page tag is cold, so the free goes to
+// the span and the block comes back only through a refill, which settles it.
+Result caseColdFree() {
+    static void* keep[kNumSizes][kKeepPerSize];
+    int nk[kNumSizes];
+    for (int c = 0; c < kNumSizes; ++c) nk[c] = work(kMalloc, kSizes[c], true, 0, keep[c], nullptr);
+    if (!waitCold(keep[0], nk[0], 60)) {
+        printf("coldfree: setup failed: the heap never went cold\n");
+        return kFail;
+    }
+    // Negative control: no wait for every page here (unlike cache and
+    // refill). The default order's classic-mode mechanism needs pages armed
+    // PROT_NONE before any page is compressed; waiting until all are
+    // inaccessible lets the first compressions happen and hides it. Whether
+    // a block's page was inaccessible is recorded per block (at_return), and
+    // a run with none is a SKIP (verdict()).
+    Tally t{"coldfree (free, malloc)"};
+    for (int c = 0; c < kNumSizes; ++c) work(kMalloc, kSizes[c], false, nk[c], keep[c], &t);
+    for (int c = 0; c < kNumSizes; ++c)
+        for (int i = 0; i < nk[c]; ++i) free(keep[c][i]);
+    return verdict(t, report(t), "coldfree");
 }
 
 // ── refill: a fresh thread's first allocations ───────────────────────────
@@ -455,6 +516,7 @@ int main(int argc, char** argv) {
     bool ok = true, skipped = false;
     auto note = [&](Result r) { ok &= r != kFail; skipped |= r == kSkipped; };
     if (all || !strcmp(which, "cache")) note(caseCache());
+    if (all || !strcmp(which, "coldfree")) note(caseColdFree());
     if (all || !strcmp(which, "refill")) note(caseRefill());
     if (all || !strcmp(which, "getattr")) note(caseGetattr() ? kPass : kFail);
     if (all || !strcmp(which, "large")) note(caseLarge() ? kPass : kFail);

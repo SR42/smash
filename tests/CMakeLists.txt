@@ -637,6 +637,41 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64
       set_tests_properties(test_malloc_kernel_write_${_case}${_sfx}_nofix_fails
         PROPERTIES TIMEOUT 300 WILL_FAIL TRUE SKIP_RETURN_CODE 77)
     endforeach()
+    # coldfree: a block freed while its page is inaccessible, then malloc'd
+    # at once, under SMASH_AGE_ORDER 0, 2 and 4, and the default order in
+    # classic mode (order 1 has no lean paths and sends frees in aged spans
+    # to the span; it passed before the fix): before the fix a free cached
+    # it and the next malloc returned it. Negative controls (SMASH_COLD_FREE=0:
+    # this fix alone off, the refill settle still on): order 0 in both modes, and the default order in classic mode, whose
+    # slow-path re-check called a page warm until some page had been
+    # compressed (a read-check arm, PROT_NONE, comes first; uffd mode has no
+    # such arm).
+    foreach(_ord 0 2 4)
+      add_test(NAME test_malloc_kernel_write_coldfree_ageorder${_ord}${_sfx}
+        COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} "SMASH_AGE_ORDER=${_ord}"
+          $<TARGET_FILE:malloc_kernel_write_test> coldfree)
+      set_tests_properties(test_malloc_kernel_write_coldfree_ageorder${_ord}${_sfx}
+        PROPERTIES TIMEOUT 300)
+    endforeach()
+    add_test(NAME test_malloc_kernel_write_coldfree_ageorder0${_sfx}_nofix_fails
+      COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} "SMASH_AGE_ORDER=0" "SMASH_COLD_FREE=0"
+        $<TARGET_FILE:malloc_kernel_write_test> coldfree)
+    set_tests_properties(test_malloc_kernel_write_coldfree_ageorder0${_sfx}_nofix_fails
+      PROPERTIES TIMEOUT 300 WILL_FAIL TRUE SKIP_RETURN_CODE 77)
+    if(_uffd STREQUAL "0")
+      # The default order on its own: in "all" the earlier cases have
+      # compressed a page by then, which hid the re-check's short cut.
+      add_test(NAME test_malloc_kernel_write_coldfree_ageorder3${_sfx}
+        COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env}
+          $<TARGET_FILE:malloc_kernel_write_test> coldfree)
+      set_tests_properties(test_malloc_kernel_write_coldfree_ageorder3${_sfx}
+        PROPERTIES TIMEOUT 300)
+      add_test(NAME test_malloc_kernel_write_coldfree${_sfx}_nofix_fails
+        COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} "SMASH_COLD_FREE=0"
+          $<TARGET_FILE:malloc_kernel_write_test> coldfree)
+      set_tests_properties(test_malloc_kernel_write_coldfree${_sfx}_nofix_fails
+        PROPERTIES TIMEOUT 300 WILL_FAIL TRUE SKIP_RETURN_CODE 77)
+    endif()
   endforeach()
 endif()
 

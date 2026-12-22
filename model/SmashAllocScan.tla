@@ -27,8 +27,21 @@
  * The fix makes every store to a slot an atomic store, which rules "torn"
  * out (C++: a relaxed atomic load returns some value stored to it).
  *
- * Tap: a lean free puts a block in the lane only while its page tag is warm
- * (ACTIVE, cold < Close at the last Phase 1; the default SMASH_AGE_ORDER=3).
+ * WarmTag: a free puts a block in the lane only while its page is warm: the
+ * lean free reads the page tag (ACTIVE, cold < Close at the last Phase 1),
+ * and a free whose tag is cold re-checks the page on the slow path
+ * (SmashHeap::free, Slab::tapColdSlot: ACTIVE and cold < Close now), else it
+ * goes straight to the span (FreeDirect). TRUE: TAP (SMASH_AGE_ORDER=3, the
+ * default), and since the fix every order (the compressor publishes the tag
+ * and SmashHeap::free re-checks in every order, Slab::coldFreeEnabled).
+ * FALSE: the other orders before the fix (or with SMASH_ALLOC_SETTLE=0): no
+ * tag, so a free caches the block whatever its page state.
+ * Latch: the slow path's re-check calls every page warm until some page has
+ * been COMPRESSED (master's Span::classifySlotPage g_any_page_compressed
+ * short cut; SMASH_ALLOC_SETTLE=0). Phase 2 makes a page inaccessible ("X")
+ * either by compressing it (anyc) or, in classic mode, by a read-check arm
+ * (PROT_NONE, ACTIVE_MONITORING), which is not a compression. The fix
+ * (Span::slotPageWarmForCache) has no short cut: Latch = FALSE.
  * Straddle: 0 = no owner operation spans a Phase 1 pass (it may span every
  * step of the scan and Phase 2 of a tick); 1 = it may (preempted a tick).
  *
@@ -46,9 +59,15 @@
  *     the OR leave a cached block unheld two ticks running)  -> violated
  *   _straddle_residual_buggy (an operation preempted across
  *     a Phase 1 pass: SmashAllocSettle's documented residual) -> violated
- *   _notap_buggy (SMASH_AGE_ORDER != 3: a block on a page
- *     compressed while live is freed into the lane and popped
- *     again before any scan)                                 -> violated
+ *   _notap_buggy (SMASH_AGE_ORDER != 3 before the fix: a
+ *     block on a page compressed while live is freed into the
+ *     lane and popped again before any scan)                 -> violated
+ *   _notap_fixed (the same constants with the fix: the warm
+ *     rule in every order)                                   -> holds
+ *   _latch_buggy (SMASH_AGE_ORDER=3, classic mode, before the
+ *     fix: a page read-check armed before any page was
+ *     compressed passes the re-check, its block is cached and
+ *     popped)                                                -> violated
  * SmashAllocScan.lean proves the fixed configuration for unbounded ticks
  * (one tracked block, the others abstracted).
  *)
@@ -63,7 +82,8 @@ CONSTANTS D,         \* lane depth (slots)
           Window,    \* Phase 1 passes the kernel write may trail (0 or 1)
           Straddle,  \* 0 | 1
           Read,      \* "sc" | "weak" | "torn"
-          Tap,       \* lean free only on a warm page
+          WarmTag,   \* a free caches a block only on a warm page
+          Latch,     \* the re-check calls a page warm while ~anyc
           MaxTicks
 
 ASSUME D >= 1 /\ NB >= 1 /\ Floor >= 1 /\ Close >= 1 /\ Close <= Floor
@@ -79,10 +99,10 @@ VARIABLES st, cold, hold, acc, tag, loc,
           slot, seen, cnt, sbit,
           apc, aN, aB,
           fresh, p1s,
-          cpc, cN, cK, ticks, efault
+          cpc, cN, cK, ticks, efault, anyc
 
 vars == <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
-          fresh, p1s, cpc, cN, cK, ticks, efault>>
+          fresh, p1s, cpc, cN, cK, ticks, efault, anyc>>
 pageVars == <<st, cold, hold, acc, tag>>
 laneVars == <<slot, seen, cnt, sbit>>
 
@@ -105,6 +125,7 @@ Init == /\ st = [b \in Blocks |-> "A"]
         /\ fresh = 0 /\ p1s = 0
         /\ cpc = "p1" /\ cN = 0 /\ cK = 0 /\ ticks = 0
         /\ efault = FALSE
+        /\ anyc = FALSE
 
 \* Make the pages of the blocks in set S ACTIVE with a settle's hold.
 Settle(S) == \E h \in {Hold - 1, Hold} :
@@ -125,19 +146,19 @@ P1 == /\ cpc = "p1" /\ ~efault
       /\ p1s' = IF fresh # 0 THEN Min(p1s + 1, 2) ELSE p1s
       /\ seen' = slot
       /\ cpc' = "sl"
-      /\ UNCHANGED <<st, loc, slot, cnt, sbit, apc, aN, aB, fresh, cN, cK, ticks, efault>>
+      /\ UNCHANGED <<anyc, st, loc, slot, cnt, sbit, apc, aN, aB, fresh, cN, cK, ticks, efault>>
 
 SL == /\ cpc = "sl"
       /\ cN' = cnt
       /\ cpc' = IF cnt = 0 \/ sbit THEN "p2" ELSE "so"
-      /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
+      /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
                      fresh, p1s, cK, ticks, efault>>
 
 SO == /\ cpc = "so"
       /\ sbit' = TRUE
       /\ cK' = 0
       /\ cpc' = "sr"
-      /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, apc, aN, aB,
+      /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, apc, aN, aB,
                      fresh, p1s, cN, ticks, efault>>
 
 ReadVals(k) == CASE Read = "sc"   -> {slot[k]}
@@ -152,13 +173,15 @@ SR == /\ cpc = "sr"
                 /\ st' \in {[st EXCEPT ![v] = "A"], st}   \* tryLock may fail
       /\ cK' = cK + 1
       /\ cpc' = IF cK + 1 >= Min(cN, D) THEN "p2" ELSE "sr"
-      /\ UNCHANGED <<cold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
+      /\ UNCHANGED <<anyc, cold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
                      fresh, p1s, cN, ticks, efault>>
 
-\* Phase 2: any subset of the unheld ACTIVE pages at the floor.
+\* Phase 2: any subset of the unheld ACTIVE pages at the floor. With Latch
+\* (only then does it matter) each is compressed or read-check armed.
 P2 == /\ cpc = "p2"
       /\ \E S \in SUBSET {b \in Blocks : st[b] = "A" /\ cold[b] >= Floor /\ hold[b] = 0} :
-           st' = [b \in Blocks |-> IF b \in S THEN "X" ELSE st[b]]
+           /\ st' = [b \in Blocks |-> IF b \in S THEN "X" ELSE st[b]]
+           /\ anyc' \in IF Latch /\ S # {} THEN {anyc, TRUE} ELSE {anyc}
       /\ cpc' = "end"
       /\ cN' = 0 /\ cK' = 0      \* dead after the scan (fewer states)
       /\ UNCHANGED <<cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
@@ -167,7 +190,7 @@ P2 == /\ cpc = "p2"
 EndTick == /\ cpc = "end" /\ ticks < MaxTicks
            /\ ticks' = ticks + 1
            /\ cpc' = "p1"
-           /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
+           /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
                           fresh, p1s, cN, cK, efault>>
 
 \* ---------------- owner thread ----------------
@@ -182,12 +205,12 @@ PopStale == /\ Idle /\ fresh = 0 /\ sbit /\ cnt > 0
                  /\ fresh' = b /\ p1s' = 0
                  /\ loc' = [loc EXCEPT ![b] = "fresh"]
             /\ cnt' = cnt - 1 /\ sbit' = FALSE
-            /\ UNCHANGED <<cold, tag, slot, seen, apc, aN, aB, cpc, cN, cK, ticks, efault>>
+            /\ UNCHANGED <<anyc, cold, tag, slot, seen, apc, aN, aB, cpc, cN, cK, ticks, efault>>
 
 \* Lean pop: load the count (not stale, not empty) ...
 PopLoad == /\ Idle /\ fresh = 0 /\ ~sbit /\ cnt > 0
            /\ apc' = "popL" /\ aN' = cnt
-           /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aB,
+           /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aB,
                           fresh, p1s, cpc, cN, cK, ticks, efault>>
 \* ... store count - 1 (drops a bit set in between), return the slot.
 PopStore == /\ apc = "popL"
@@ -197,13 +220,13 @@ PopStore == /\ apc = "popL"
                  /\ loc' = [loc EXCEPT ![b] = "fresh"]
             /\ apc' = "idle"
             /\ aN' = 0
-            /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, aB, cpc, cN, cK, ticks, efault>>
+            /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, aB, cpc, cN, cK, ticks, efault>>
 
 \* Empty lane: refill. Load the count (0) ...
 RefillLoad == /\ Idle /\ fresh = 0 /\ ~sbit /\ cnt = 0
               /\ \E b \in Blocks : loc[b] = "slab"
               /\ apc' = "refillL"
-              /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aN, aB,
+              /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aN, aB,
                              fresh, p1s, cpc, cN, cK, ticks, efault>>
 \* ... settle the batch, store its slots and the count, return the last.
 RefillStore == /\ apc = "refillL"
@@ -223,7 +246,7 @@ RefillStore == /\ apc = "refillL"
                     /\ fresh' = r /\ p1s' = 0
                /\ sbit' = FALSE
                /\ apc' = "idle"
-               /\ UNCHANGED <<cold, tag, aN, aB, cpc, cN, cK, ticks, efault>>
+               /\ UNCHANGED <<anyc, cold, tag, aN, aB, cpc, cN, cK, ticks, efault>>
 
 \* deallocate() on a stale lane: drain() settles the lane and clears the
 \* bit (one step, as PopStale); the free then retries.
@@ -231,23 +254,26 @@ PushStale == /\ Idle /\ sbit
              /\ \E b \in Blocks : loc[b] = "app"
              /\ Settle(LaneSet)
              /\ sbit' = FALSE
-             /\ UNCHANGED <<cold, tag, loc, slot, seen, cnt, apc, aN, aB, fresh, p1s,
+             /\ UNCHANGED <<anyc, cold, tag, loc, slot, seen, cnt, apc, aN, aB, fresh, p1s,
                             cpc, cN, cK, ticks, efault>>
 
-\* Lean free: load the count ...
+\* Free into the lane (the lean free, or SmashHeap::free after its
+\* re-check): load the count ...
 PushLoad == /\ Idle /\ ~sbit /\ cnt < D
             /\ \E b \in Blocks :
-                 /\ loc[b] = "app" /\ (~Tap \/ tag[b])
+                 /\ loc[b] = "app"
+                 /\ (~WarmTag \/ tag[b] \/ (Latch /\ ~anyc) \/
+                     (st[b] = "A" /\ cold[b] < Close))
                  /\ aB' = b /\ loc' = [loc EXCEPT ![b] = "pushing"]
             /\ apc' = "pushL" /\ aN' = cnt
-            /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, cnt, sbit, fresh, p1s,
+            /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, cnt, sbit, fresh, p1s,
                            cpc, cN, cK, ticks, efault>>
 \* ... store the slot ...
 PushSlot == /\ apc = "pushL"
             /\ slot' = [slot EXCEPT ![aN] = aB]
             /\ seen' = IF Read = "sc" THEN slot' ELSE seen
             /\ apc' = "pushW"
-            /\ UNCHANGED <<st, cold, hold, acc, tag, loc, cnt, sbit, aN, aB, fresh, p1s,
+            /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, cnt, sbit, aN, aB, fresh, p1s,
                            cpc, cN, cK, ticks, efault>>
 \* ... store count + 1 (drops a bit set since the load).
 PushStore == /\ apc = "pushW"
@@ -255,14 +281,14 @@ PushStore == /\ apc = "pushW"
              /\ loc' = [loc EXCEPT ![aB] = "lane"]
              /\ apc' = "idle"
              /\ aN' = 0 /\ aB' = 0
-             /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, fresh, p1s,
+             /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, fresh, p1s,
                             cpc, cN, cK, ticks, efault>>
 
 \* Full lane: drain() loads the count ...
 DrainLoad == /\ Idle /\ ~sbit /\ cnt = D
              /\ \E b \in Blocks : loc[b] = "app"
              /\ apc' = "drainL" /\ aN' = cnt
-             /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aB,
+             /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, seen, cnt, sbit, aB,
                             fresh, p1s, cpc, cN, cK, ticks, efault>>
 \* ... returns the top half to the slab and stores the count.
 DrainStore == /\ apc = "drainL"
@@ -273,13 +299,13 @@ DrainStore == /\ apc = "drainL"
               /\ sbit' = FALSE
               /\ apc' = "idle"
               /\ aN' = 0
-              /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, aB, fresh, p1s,
+              /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, aB, fresh, p1s,
                              cpc, cN, cK, ticks, efault>>
 
-\* Any other free (TAP cold page, aged span, ...): straight to the slab.
+\* Any other free (cold page, aged span, ...): straight to the slab.
 FreeDirect == /\ Idle
               /\ \E b \in Blocks : loc[b] = "app" /\ loc' = [loc EXCEPT ![b] = "slab"]
-              /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, cnt, sbit, apc, aN, aB,
+              /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, cnt, sbit, apc, aN, aB,
                              fresh, p1s, cpc, cN, cK, ticks, efault>>
 
 \* A user-mode access of an allocated block (a fault restores its page).
@@ -287,7 +313,7 @@ Touch == /\ ~efault
          /\ \E b \in Blocks :
               /\ loc[b] = "app"
               /\ st' = [st EXCEPT ![b] = "A"] /\ acc' = [acc EXCEPT ![b] = TRUE]
-         /\ UNCHANGED <<cold, hold, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
+         /\ UNCHANGED <<anyc, cold, hold, tag, loc, slot, seen, cnt, sbit, apc, aN, aB,
                         fresh, p1s, cpc, cN, cK, ticks, efault>>
 
 KernelWrite == /\ fresh # 0 /\ p1s <= Window /\ ~efault
@@ -295,21 +321,21 @@ KernelWrite == /\ fresh # 0 /\ p1s <= Window /\ ~efault
                /\ acc' = [acc EXCEPT ![fresh] = TRUE]
                /\ loc' = [loc EXCEPT ![fresh] = "app"]
                /\ fresh' = 0
-               /\ UNCHANGED <<st, cold, hold, tag, slot, seen, cnt, sbit, apc, aN, aB,
+               /\ UNCHANGED <<anyc, st, cold, hold, tag, slot, seen, cnt, sbit, apc, aN, aB,
                               cpc, cN, cK, ticks>>
                /\ p1s' = 0
 
 Expire == /\ fresh # 0 /\ p1s > Window
           /\ loc' = [loc EXCEPT ![fresh] = "app"]
           /\ fresh' = 0
-          /\ UNCHANGED <<st, cold, hold, acc, tag, slot, seen, cnt, sbit, apc, aN, aB,
+          /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, slot, seen, cnt, sbit, apc, aN, aB,
                          cpc, cN, cK, ticks, efault>>
           /\ p1s' = 0
 
 \* "weak"/"torn": a slot store becomes visible to the scan's core.
 Flush == /\ Read # "sc"
          /\ \E k \in Idx : seen[k] # slot[k] /\ seen' = [seen EXCEPT ![k] = slot[k]]
-         /\ UNCHANGED <<st, cold, hold, acc, tag, loc, slot, cnt, sbit, apc, aN, aB,
+         /\ UNCHANGED <<anyc, st, cold, hold, acc, tag, loc, slot, cnt, sbit, apc, aN, aB,
                         fresh, p1s, cpc, cN, cK, ticks, efault>>
 
 Next == \/ P1 \/ SL \/ SO \/ SR \/ P2 \/ EndTick

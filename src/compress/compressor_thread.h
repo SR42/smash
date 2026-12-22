@@ -153,6 +153,10 @@ inline bool g_refault_probation = false;
 // SMASH_AGE_ORDER=4: publish "dense page of an aged span" in the page tag
 // (VmRegion::kPageTagCold, read by the lean free as "do not cache").
 inline bool g_tag_density = false;
+// Publish "cooling or compressed" in the page tag (VmRegion::kPageTagCold):
+// TAP, and every other SMASH_AGE_ORDER unless SMASH_COLD_FREE=0 or
+// SMASH_ALLOC_SETTLE=0 (Slab::coldFreeEnabled). Set by SmashHeap at init.
+inline bool g_tag_temperature = false;
 
 
 // Compressor thread bypass flag. inline thread_local (C++17) gives a single
@@ -3849,27 +3853,32 @@ private:
                     cold_count_[i] = 0;
                 }
             }
-            if (g_tag_density && page_map_) {
-                // Density mode: frees on a dense page of an aged span must not
-                // be cached. Approximate (bitmap read without the slab lock;
-                // a stale bit costs one cached or one slow free).
+            if (g_tag_temperature || (g_tag_density && page_map_)) {
+                // Temperature: frees on a cooling or compressed page must not
+                // be cached (TAP, and every order unless SMASH_COLD_FREE=0:
+                // a cached block on a compressed page is handed out by the
+                // lean malloc with no settle).
                 bool keep = false;
-                if (void* pa = vm_->pageAddress(i)) {
-                    Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(pa));
-                    if (sp && !sp->is_large && sp->object_size && sp->bitmap && sp->aged) {
-                        const size_t po = reinterpret_cast<uintptr_t>(pa) -
-                                          reinterpret_cast<uintptr_t>(sp->base);
-                        keep = sp->pageLiveBytes(po) >= Span::dense_bytes_;
+                if (g_tag_temperature) {
+                    const PageState s2 = states_->get(i);
+                    keep = s2 == PageState::COMPRESSED || s2 == PageState::COMPRESSING ||
+                           s2 == PageState::COMPRESSED_SHADOW ||
+                           cold_count_[i] >= static_cast<uint8_t>(getCoolingCloseTicks());
+                }
+                // Density mode: frees on a dense page of an aged span must not
+                // be cached either. Approximate (bitmap read without the slab
+                // lock; a stale bit costs one cached or one slow free).
+                if (!keep && g_tag_density && page_map_) {
+                    if (void* pa = vm_->pageAddress(i)) {
+                        Span* sp = page_map_->get(reinterpret_cast<uintptr_t>(pa));
+                        if (sp && !sp->is_large && sp->object_size && sp->bitmap && sp->aged) {
+                            const size_t po = reinterpret_cast<uintptr_t>(pa) -
+                                              reinterpret_cast<uintptr_t>(sp->base);
+                            keep = sp->pageLiveBytes(po) >= Span::dense_bytes_;
+                        }
                     }
                 }
                 vm_->markPageCold(i, keep);
-            } else if (g_refault_probation) {
-                // TAP: publish page temperature in its tag for the lean free.
-                const PageState s2 = states_->get(i);
-                const bool cold = s2 == PageState::COMPRESSED || s2 == PageState::COMPRESSING ||
-                                  s2 == PageState::COMPRESSED_SHADOW ||
-                                  cold_count_[i] >= static_cast<uint8_t>(getCoolingCloseTicks());
-                vm_->markPageCold(i, cold);
             }
         });
     }

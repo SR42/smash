@@ -27,10 +27,13 @@
       out): the pending read of s may return a value that is not s.
   Owner operations do not span a Phase 1 pass (Straddle = 0 in the TLA+
   model): they may span every scan step and Phase 2 of a tick. A slot store
-  becomes visible to the scan by the next Phase 1 pass at the latest. A lean
-  free puts s in the lane only while s's page tag is warm (TAP, the default
-  SMASH_AGE_ORDER=3). Settles (refill batch, settleStaleLane) leave the page
-  ACTIVE with a 2- or 3-tick hold (SmashAllocSettle.lean proves that loop).
+  becomes visible to the scan by the next Phase 1 pass at the latest. A free
+  puts s in the lane only while s's page tag is warm (the lean free) or, on
+  the slow path (SmashHeap::free's re-check, Slab::tapColdSlot), while the
+  page is ACTIVE below close now. That is TAP (the default SMASH_AGE_ORDER=3)
+  and, since the fix, every order (Cfg.warmTag; before it the other orders
+  had no tag and cached any block: notapCfg). Settles (refill batch,
+  settleStaleLane) leave the page ACTIVE with a 2- or 3-tick hold (SmashAllocSettle.lean proves that loop).
   Constants: floor 4, close 2 (the default is floor 10, close 5), scan hold
   1, kernel write up to one Phase 1 pass after malloc returns (Window 1).
 
@@ -38,7 +41,12 @@
   slot store atomic), in every reachable state, for UNBOUNDED ticks, no
   kernel write of a block in its window finds its page compressed. The
   invariant is checked by kernel evaluation over every (state, action)
-  pair. `torn_violates`: a concrete trace with one torn read. Axioms: see
+  pair. `torn_violates`: a concrete trace with one torn read.
+  `notap_violates`: the non-TAP trace before the fix (no race), and
+  `notap_fixed_same_schedule_blocked`: the fix rules it out.
+  `latch_violates` / `latch_fixed_same_schedule_blocked`: the same for the
+  default order in classic mode, whose slow-path re-check called a page
+  warm until some page had been compressed. Axioms: see
   the #print axioms lines at the end.
 -/
 
@@ -95,7 +103,9 @@ inductive CPC where
   deriving DecidableEq, Repr
 
 structure Cfg where
-  torn : Bool   -- a slot load may return a value no store wrote
+  torn    : Bool   -- a slot load may return a value no store wrote
+  warmTag : Bool   -- a free caches s only while its page is warm
+  latch   : Bool   -- master's re-check: warm while no page was compressed
 
 structure State where
   x     : Bool   -- s's page compressed (PROT_NONE / uffd MISSING)
@@ -156,7 +166,8 @@ def enabled (c : Cfg) (s : State) : Act → Bool
   | .refillLane _  => s.apc == .refill && s.loc == .slab
   | .refillOther   => s.apc == .refill
   | .pushStale _   => s.apc == .idle && !s.ef && s.sbit
-  | .pushLoadS  => s.apc == .idle && !s.ef && !s.sbit && s.loc == .app && s.tag
+  | .pushLoadS  => s.apc == .idle && !s.ef && !s.sbit && s.loc == .app &&
+                   (!c.warmTag || s.tag || c.latch || (!s.x && s.cold.warm))
   | .pushSlotS  => s.apc == .pushS && s.loc == .push1
   | .pushStoreS => s.apc == .pushS && s.loc == .push2
   | .pushLoadO  => s.apc == .idle && !s.ef && !s.sbit
@@ -235,8 +246,17 @@ inductive Reachable (c : Cfg) : State → Prop where
 
 def NoKernelEfault (s : State) : Prop := s.ef = false
 
-def fixedCfg : Cfg := { torn := false }
-def tornCfg  : Cfg := { torn := true }
+def fixedCfg : Cfg := { torn := false, warmTag := true, latch := false }
+def tornCfg  : Cfg := { torn := true, warmTag := true, latch := false }
+/-- SMASH_AGE_ORDER other than 3 before the fix: no page tag, no re-check. -/
+def notapCfg : Cfg := { torn := false, warmTag := false, latch := false }
+/-- SMASH_AGE_ORDER=3 in classic mode before the fix: the slow path's
+    re-check (Span::classifySlotPage) called every page warm until some page
+    had been COMPRESSED. This abstraction has no "some page was compressed"
+    bit, so `latch` lets the re-check pass at any time; the trace below is
+    real because its only Phase 2 step is a read-check arm (PROT_NONE,
+    ACTIVE_MONITORING), not a compression. -/
+def latchCfg : Cfg := { torn := false, warmTag := true, latch := true }
 
 -- ── The invariant ────────────────────────────────────────────────────────
 
@@ -523,6 +543,46 @@ theorem fixed_same_schedule_blocked :
     (run fixedCfg (initOf false .c0 .app) tornSchedule).isNone = true := by
   decide +kernel
 
+/-- SMASH_AGE_ORDER other than 3 before the fix (no tag, no re-check): s's
+    page was compressed while s was live; s is freed into the lane and a
+    lean malloc pops it at once (no scan in between, no race); the kernel
+    writes the block: EFAULT. -/
+def notapSchedule : List Act :=
+  [.pushLoadS, .pushSlotS, .pushStoreS, .popLoadS, .popStore, .kwrite]
+
+theorem notap_violates :
+    (run notapCfg (initOf true .c4 .app) notapSchedule).map (·.ef) = some true := by
+  decide +kernel
+
+/-- With the fix (the warm rule in every order) the free cannot cache s:
+    its tag is cold and its page is compressed. -/
+theorem notap_fixed_same_schedule_blocked :
+    (run fixedCfg (initOf true .c4 .app) notapSchedule).isNone = true := by
+  decide +kernel
+
+/-- SMASH_AGE_ORDER=3, classic mode, before the fix: s's page reaches the
+    floor and Phase 2 read-check arms it PROT_NONE (the first page to go
+    inaccessible: no page has been compressed). s's tag is cold, so the
+    lean free takes the slow path, whose re-check calls the page warm
+    (latch); s enters the lane and a lean malloc pops it: EFAULT. -/
+def latchSchedule : List Act :=
+  [.p1, .slSkip, .p2c, .endt,
+   .pushLoadS, .pushSlotS, .pushStoreS, .popLoadS, .popStore, .kwrite]
+
+theorem latch_violates :
+    (run latchCfg (initOf false .c4 .app) latchSchedule).map (·.ef) = some true := by
+  decide +kernel
+
+/-- With the fix (the re-check reads the page state, no short cut) the free
+    cannot cache s. -/
+theorem latch_fixed_same_schedule_blocked :
+    (run fixedCfg (initOf false .c4 .app) latchSchedule).isNone = true := by
+  decide +kernel
+
 #print axioms fixed_no_kernel_efault
 #print axioms torn_violates
 #print axioms fixed_same_schedule_blocked
+#print axioms notap_violates
+#print axioms notap_fixed_same_schedule_blocked
+#print axioms latch_violates
+#print axioms latch_fixed_same_schedule_blocked

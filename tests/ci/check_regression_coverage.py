@@ -67,6 +67,9 @@ REQUIRED = [
     ("smash-estimate: unmanaged thread stacks counted in the projection", r"test_smash_estimate_stack", "linux", 1),
     ("JVM 'pthread_getattr_np failed with error = 14': malloc / realloc returned blocks on compressed "
      "pages, the kernel's first write got EFAULT", r"test_malloc_kernel_write(_nouffd)?", "linux", 2),
+    ("malloc returned a block freed while its page was inaccessible (SMASH_AGE_ORDER != 3; default order "
+     "in classic mode), the kernel's first write got EFAULT",
+     r"test_malloc_kernel_write_coldfree_ageorder[0-9](_nouffd)?", "linux", 7),
     ("clangd EFAULT: stdio calls blocked in glibc's internal read() while their buffer goes cold",
      r"test_stdio_blocked_read.*", "linux", 6),
     ("stdio (fscanf, fprintf, fputs, setvbuf buffers) blocked in the kernel while the buffer goes cold",

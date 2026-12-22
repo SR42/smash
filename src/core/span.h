@@ -300,6 +300,32 @@ struct Span {
         cold_counts[page_idx] = 0;
     }
 
+    // Free routing (Slab::tapColdSlot): may a block freed at this offset go
+    // to a thread cache, from which the lean malloc hands it out with no
+    // settle? Only if its page is warm by the rule of the page tag the
+    // compressor publishes (kPageTagCold): not COMPRESSED, COMPRESSING or
+    // COMPRESSED_SHADOW, and below the cooling threshold. Unlike
+    // classifySlotPage there is no g_any_page_compressed short cut: a page can
+    // be inaccessible before any page was ever compressed (a Phase 2 read
+    // check arms a cold ACTIVE page PROT_NONE, as ACTIVE_MONITORING, in
+    // classic mode), and the short cut let such a block into the cache.
+    inline bool slotPageWarmForCache(size_t slot_byte_offset, int close_ticks) const {
+        if (!vm_tracked) return true;
+        const PageStateTable* page_states = g_span_vm.page_states.load(std::memory_order_relaxed);
+        if (!page_states) return true;
+        const size_t page_idx = firstPageVmIdx() + slot_byte_offset / kPageSize;
+        const PageState st = page_states->get(page_idx);
+        if (st == PageState::COMPRESSED || st == PageState::COMPRESSING ||
+            st == PageState::COMPRESSED_SHADOW)
+            return false;
+        if (st == PageState::EMPTY) return true;
+        if (close_ticks > 0) {
+            const Relaxed<uint8_t>* cold_counts = coldCounts();
+            if (cold_counts && cold_counts[page_idx] >= close_ticks) return false;
+        }
+        return true;
+    }
+
     // Allocation preference class of the page holding a free slot.
     enum class SlotPageClass : uint8_t {
         WARM = 0,       // recently touched, or EMPTY (nothing live to protect)

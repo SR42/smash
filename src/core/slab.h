@@ -768,6 +768,24 @@ public:
     //     refilling it bounds growth.
     // Warm pages behave exactly as without the flag, so churn reuses slots.
     static inline bool tap_ = false;
+    // TAP's free rule (1) in every SMASH_AGE_ORDER: a free on a cooling or
+    // compressed page bypasses the thread cache. The compressor publishes the
+    // page temperature in the page tag (kPageTagCold) whenever this is set,
+    // and SmashHeap::free re-checks the page (tapColdSlot). Without it, under
+    // a non-TAP order the lean free cached a block whose page was compressed
+    // while the block was live, and the next lean malloc of the size returned
+    // it on that page with no settle: a kernel first write (glibc
+    // pthread_getattr_np's sched_getaffinity) got EFAULT. TAP itself already
+    // did this. SMASH_COLD_FREE=0 (this alone: the negative control) or
+    // SMASH_ALLOC_SETTLE=0 (with the settles) turns it off for the non-TAP
+    // orders; TAP keeps it, as before.
+    static inline bool cold_free_ = false;
+    // tapColdSlot's re-check: Span::slotPageWarmForCache (the page tag's
+    // rule, no short cut). SMASH_COLD_FREE=0 / SMASH_ALLOC_SETTLE=0:
+    // classifySlotPage, as before,
+    // which called every page warm until some page had been COMPRESSED, so a
+    // block on a page armed PROT_NONE before that went to the cache.
+    static inline bool cold_free_exact_ = false;
     static inline int tap_sparse_pct_ = 25;
     static constexpr int kTapScan = 4;
     // Default: TAP (3). SMASH_AGE_ORDER=0 turns placement policy off.
@@ -777,6 +795,10 @@ public:
         age_order_ = v && (v[0] == '1' || v[0] == '2');
         age_hot_reuse_ = v && v[0] == '2';
         tap_ = v && v[0] == '3';
+        const char* settle = std::getenv("SMASH_ALLOC_SETTLE");
+        const char* cold_free = std::getenv("SMASH_COLD_FREE");
+        cold_free_exact_ = !(settle && settle[0] == '0') && !(cold_free && cold_free[0] == '0');
+        cold_free_ = tap_ || cold_free_exact_;
         if (const char* p = std::getenv("SMASH_AGE_SPARSE_PCT")) tap_sparse_pct_ = std::atoi(p);
         density_ = v && v[0] == '4';
         int pct = 50;
@@ -807,10 +829,14 @@ public:
         return live >= obj && live - obj >= Span::dense_bytes_;
     }
     static bool tapEnabled() { return tap_; }
-    // TAP free routing: true if `ptr`'s page is not warm (cooling/compressed).
+    static bool coldFreeEnabled() { return cold_free_; }
+    // Cold-free routing (TAP, and every order with cold_free_): true if
+    // `ptr`'s page is not warm (cooling/compressed).
     static bool tapColdSlot(const Span* span, const void* ptr) {
         const size_t off = static_cast<size_t>(
             static_cast<const char*>(ptr) - static_cast<const char*>(span->base));
+        if (cold_free_exact_) [[likely]]
+            return !span->slotPageWarmForCache(off, getCoolingCloseTicks());
         return span->classifySlotPage(off, getCoolingCloseTicks()) !=
                Span::SlotPageClass::WARM;
     }
