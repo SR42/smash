@@ -2838,3 +2838,30 @@ Test: `test_fork_gate_slots` ([tests.md](tests.md)). Upstream's model
 (`model/SmashForkGate.tla`, `.lean`) came with the port and was not run
 here.
 
+
+## mmap, madvise, mprotect and mremap through syscall() went past smash (fixed 2026-12-22, from upstream #200/#202)
+
+Upstream's finds: Go's heap, tracked as an external mapping, was discarded by
+raw `madvise(MADV_DONTNEED)` calls and came back with its old contents, and a
+raw `mremap` moved compressed pages to an address smash did not know.
+
+**How far the branch had it: further than upstream describes.** Upstream's
+tests, run here on tracked mappings, failed the same way. The same calls
+through libc's `syscall()` on **malloc'd** memory were wrong too, in the
+default configuration and both modes: `syscall()` is libsmash's function here
+since the futex port, it looked at futex and descriptor calls, and passed the
+rest to the kernel. The wrappers of `mprotect` and `madvise` that bring a
+compressed block back first (2026-12-11) were never reached.
+
+**Fix.** `syscall()` hands `SYS_mmap`, `SYS_munmap`, `SYS_mremap`,
+`SYS_madvise` and `SYS_mprotect` to the wrappers, as upstream's does. smash's
+own calls of the five, 27 of them, went through `syscall()` as well, which
+inside libsmash is the exported function; they are `mapSyscall()` now
+(`src/util/raw_syscall.h`).
+
+**Not here:** a call made by a `syscall` instruction in the program. Upstream
+hears of those from userfaultfd events, in a reclaim mode this branch does not
+have ([external-tracking.md](external-tracking.md), "Not covered").
+
+Tests: `test_arena_app_calls_syscall*`, `test_raw_discard_libc`,
+`test_raw_mremap_*` ([tests.md](tests.md)).

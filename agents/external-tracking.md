@@ -118,6 +118,13 @@ a page lock.
 | `ioctl(UFFDIO_REGISTER)` on a userfaultfd of the application's | `kRestore` | restored and untracked (from upstream #141) |
 | liburing's `io_uring_register_buffers`, `_tags`, `_update_tag` | `kRestore` | every buffer restored and untracked (from upstream #141) |
 
+The same calls through libc's `syscall()` take the same way since 2026-12-22
+(from upstream #202; `wrappedMapCall`, [syscall-compat.md](syscall-compat.md)).
+Before, with every page compressed: `syscall(SYS_madvise, MADV_DONTNEED)`
+left the old contents on 128 of 128 pages, and a `syscall(SYS_mremap)` that
+moved the mapping ended in SIGSEGV at the new address, which smash did not
+know (`test_raw_discard_libc`, `test_raw_mremap_libc_*`).
+
 What went wrong without each, on this branch before the port
 (`test_external_patterns`' cases, [tests.md](tests.md); the first is from
 the code and this file's earlier text, the rest were run):
@@ -288,6 +295,13 @@ only), which is how the tests wait for compression.
   fork safety) is untracked by that call.
 - An application that uses userfaultfd on its own mappings and registers
   them with a raw system call instead of libc's `ioctl`.
+- A discard, `mremap` or `munmap` made by a `syscall` instruction of the
+  program's own. A discarded page that was compressed reads its old contents,
+  and a compressed page that is moved faults at an address smash does not
+  know (SIGSEGV); `munmap` and an in-place shrink are right
+  (`test_raw_mremap_unmap`, `_shrink`). Upstream learns of these from events
+  of its userfaultfd reclaim (#200, #202), which is not here; with that
+  reclaim off it has the same two holes.
 - GC runtimes (JVM, Go, V8): a collector touches every live object each
   cycle, installs its own SIGSEGV handler, and Go maps with raw system calls
   that no interposer sees.

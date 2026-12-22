@@ -7204,7 +7204,7 @@ private:
         void* m = vm::mapPages(bytes);
         if (!m) return nullptr;
         if (!vm::bindPagesToNode(m, bytes, node) ||
-            syscall(SYS_mprotect, m, guard, PROT_NONE) != 0) {
+            mapSyscall(SYS_mprotect, m, guard, PROT_NONE) != 0) {
             vm::unmapPages(m, bytes);
             return nullptr;
         }
@@ -8124,7 +8124,7 @@ private:
         if (simulateOldKernel()) return false;
         if (!ensureSoftDirtyFds()) return false;
         const size_t ps = runtimePageSize();
-        void* m = reinterpret_cast<void*>(syscall(SYS_mmap, nullptr, ps,
+        void* m = reinterpret_cast<void*>(mapSyscall(SYS_mmap, nullptr, ps,
             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (m == MAP_FAILED) return false;
         auto bit = [&]() -> int {
@@ -8140,7 +8140,7 @@ private:
         const int after_clear = bit();
         p[0] = 2;
         const int after_write = bit();
-        syscall(SYS_munmap, m, ps);
+        mapSyscall(SYS_munmap, m, ps);
         return after_clear == 0 && after_write == 1;
 #else
         return false;
@@ -8210,7 +8210,7 @@ private:
         if (syscall(SYS_ioctl, fd, UFFDIO_API, &api) != 0) { close(fd); return false; }
 
         const size_t ps = runtimePageSize();
-        void* m = reinterpret_cast<void*>(syscall(SYS_mmap, nullptr, ps,
+        void* m = reinterpret_cast<void*>(mapSyscall(SYS_mmap, nullptr, ps,
             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         bool ok = m != MAP_FAILED && uffdRegisterWp(fd, m, ps);
         if (ok) {
@@ -8223,7 +8223,7 @@ private:
             static_cast<volatile char*>(m)[0] = 1;
             ok = ok && uffdScan(lo, hi, false, count) && seen == 1;  // write seen
         }
-        if (m != MAP_FAILED) syscall(SYS_munmap, m, ps);
+        if (m != MAP_FAILED) mapSyscall(SYS_munmap, m, ps);
         if (!ok || !uffdRegisterWp(fd, vm_->base(), vm_->contigPages() * kPageSize)) {
             close(fd);
             return false;

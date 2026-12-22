@@ -566,6 +566,20 @@ dropped, and the page marked so that no worker claims it before its next
 scan. A range outside the arena costs two compares. `test_arena_app_calls`
 and `_large_only` ([tests.md](tests.md)).
 
+**Through `syscall()` as well (fixed 2026-12-22, from upstream #202).**
+`syscall()` is libsmash's own function and passed these numbers straight to
+the kernel, so `syscall(SYS_mprotect, ...)` and `syscall(SYS_madvise, ...,
+MADV_DONTNEED)` still did what the table says, on 2048 of 2048 pages, both
+modes, nothing switched on. `SYS_mmap`, `SYS_munmap`, `SYS_mremap`,
+`SYS_madvise` and `SYS_mprotect` are now the wrappers' (`wrappedMapCall`).
+smash's own calls of the five are made with `mapSyscall()`
+(`src/util/raw_syscall.h`), never `syscall()`: inside libsmash that name is
+the exported function, and the wrapper's own call would come back to the
+wrapper. Upstream tells its own calls by their return address, which a call
+in tail position does not have. `syscall(SYS_mlock)`, `SYS_mlock2` and
+`SYS_mlockall` are not among them, and a system call made by an instruction
+of the program's own is seen by nobody (`test_arena_app_calls_syscall*`).
+
 **Not fixed: the pages stay smash's.** smash keeps no record that the
 application protected or locked a page, and treats it as any page from the
 next tick on. Measured on the fixed library (three 8 MiB blocks, cold

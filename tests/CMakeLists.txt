@@ -1999,6 +1999,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   smash_add_preload_test(test_arena_app_calls_large_only arena_app_calls_test
     ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
   set_tests_properties(test_arena_app_calls test_arena_app_calls_large_only PROPERTIES TIMEOUT 120)
+  # The same calls through syscall(), which is libsmash's too.
+  smash_add_preload_test(test_arena_app_calls_syscall arena_app_calls_test
+    ARGS syscall ENV "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_arena_app_calls_syscall_large_only arena_app_calls_test
+    ARGS syscall ENV "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1")
+
+  # Calls on tracked external mappings that no mmap / madvise / mremap wrapper
+  # sees: through syscall(), and (unmap, shrink) by an instruction of the
+  # program's own. From upstream #200 and #202 (agents/tests.md).
+  add_executable(raw_discard_test raw_discard_test.cpp)
+  add_executable(raw_mremap_test raw_mremap_test.cpp)
+  foreach(_rt raw_discard_test raw_mremap_test)
+    set_target_properties(${_rt} PROPERTIES CXX_STANDARD 20)
+    target_link_libraries(${_rt} PRIVATE ${CMAKE_DL_LIBS})
+  endforeach()
+  set(_rt_env "SMASH_TRACK_EXTERNAL=1" "SMASH_COLD_TIMEOUT_SEC=1")
+  smash_add_preload_test(test_raw_discard_libc raw_discard_test ARGS libc ENV ${_rt_env})
+  foreach(_rt move grow unmap shrink pingpong)
+    smash_add_preload_test(test_raw_mremap_libc_${_rt} raw_mremap_test ARGS ${_rt} libc ENV ${_rt_env})
+  endforeach()
+  foreach(_rt unmap shrink)
+    smash_add_preload_test(test_raw_mremap_${_rt} raw_mremap_test ARGS ${_rt} ENV ${_rt_env})
+  endforeach()
 endif()
 
 # A fault slot's zstd context is built at the slot's first use, and a thread

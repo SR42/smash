@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,6 +45,17 @@ PageInfoFn g_info;
 int g_failures = 0;
 
 #define FAIL(...) do { fprintf(stderr, "FAIL " __VA_ARGS__); fprintf(stderr, "\n"); ++g_failures; } while (0)
+
+// "syscall" as the first argument: the calls are made through libc's
+// syscall(), which is libsmash's own function and used to pass them straight
+// to the kernel (the same pages wrong as before the wrappers).
+bool g_via_syscall = false;
+int appMprotect(void* a, size_t n, int prot) {
+    return g_via_syscall ? static_cast<int>(syscall(SYS_mprotect, a, n, prot)) : mprotect(a, n, prot);
+}
+int appMadvise(void* a, size_t n, int advice) {
+    return g_via_syscall ? static_cast<int>(syscall(SYS_madvise, a, n, advice)) : madvise(a, n, advice);
+}
 
 double nowSec() {
     timespec ts;
@@ -92,7 +104,8 @@ size_t nonZeroPages(const char* p) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    g_via_syscall = argc > 1 && !strcmp(argv[1], "syscall");
     g_info = reinterpret_cast<PageInfoFn>(dlsym(RTLD_DEFAULT, "smash_page_info"));
     if (!g_info) {
         fprintf(stderr, "FAIL not running under libsmash (smash_page_info not found)\n");
@@ -128,21 +141,21 @@ int main() {
 
     // mprotect(PROT_READ): the contents are there, and after going back to
     // read-write the block can be written.
-    if (mprotect(p[kRo], kLen, PROT_READ) != 0) FAIL("[%s]: errno=%d", name[kRo], errno);
+    if (appMprotect(p[kRo], kLen, PROT_READ) != 0) FAIL("[%s]: errno=%d", name[kRo], errno);
     if (size_t n = wrongPages(p[kRo], kRo + 1)) FAIL("[%s]: %zu of %zu pages wrong", name[kRo], n, kPages);
-    if (mprotect(p[kRo], kLen, PROT_READ | PROT_WRITE) != 0) FAIL("[%s]: back to RW errno=%d", name[kRo], errno);
+    if (appMprotect(p[kRo], kLen, PROT_READ | PROT_WRITE) != 0) FAIL("[%s]: back to RW errno=%d", name[kRo], errno);
     memset(p[kRo], 0x5c, kLen);
     for (size_t i = 0; i < kLen; i += kPage)
         if (p[kRo][i] != 0x5c) { FAIL("[%s]: write after it lost at page %zu", name[kRo], i / kPage); break; }
 
     // mprotect to what the pages already are.
-    if (mprotect(p[kRw], kLen, PROT_READ | PROT_WRITE) != 0) FAIL("[%s]: errno=%d", name[kRw], errno);
+    if (appMprotect(p[kRw], kLen, PROT_READ | PROT_WRITE) != 0) FAIL("[%s]: errno=%d", name[kRw], errno);
     if (size_t n = wrongPages(p[kRw], kRw + 1)) FAIL("[%s]: %zu of %zu pages wrong", name[kRw], n, kPages);
 
     // madvise(MADV_DONTNEED): zero, as the kernel gives it for private
     // anonymous memory, and no page is left compressed (a copy kept would be
     // restored over what is written next).
-    if (madvise(p[kPurge], kLen, MADV_DONTNEED) != 0) FAIL("[%s]: errno=%d", name[kPurge], errno);
+    if (appMadvise(p[kPurge], kLen, MADV_DONTNEED) != 0) FAIL("[%s]: errno=%d", name[kPurge], errno);
     if (size_t n = compressedPages(p[kPurge])) FAIL("[%s]: %zu pages still compressed", name[kPurge], n);
     if (size_t n = nonZeroPages(p[kPurge])) FAIL("[%s]: %zu of %zu pages not zero", name[kPurge], n, kPages);
     for (size_t i = 0; i < kPages; ++i) memset(p[kPurge] + i * kPage, want(i, 77), kPage);

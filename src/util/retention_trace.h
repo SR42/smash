@@ -35,6 +35,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#include "raw_syscall.h"
 #endif
 
 namespace smash::rtrace {
@@ -44,7 +45,7 @@ namespace smash::rtrace {
 // be neither tracked nor compressed.
 inline void* rawMap(size_t len) {
 #ifdef __linux__
-    return reinterpret_cast<void*>(syscall(SYS_mmap, nullptr, len, PROT_READ | PROT_WRITE,
+    return reinterpret_cast<void*>(mapSyscall(SYS_mmap, nullptr, len, PROT_READ | PROT_WRITE,
                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
 #else
     return mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -52,7 +53,7 @@ inline void* rawMap(size_t len) {
 }
 inline void rawDiscard(void* p, size_t len) {
 #ifdef __linux__
-    syscall(SYS_madvise, p, len, MADV_DONTNEED);
+    mapSyscall(SYS_madvise, p, len, MADV_DONTNEED);
 #else
     madvise(p, len, MADV_DONTNEED);
 #endif

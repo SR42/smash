@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cerrno>
 #include "../util/safe_printf.h"  // allocation-free snprintf
+#include "../util/raw_syscall.h"  // mapSyscall: past libsmash's own syscall()
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -87,11 +88,11 @@ inline bool vmAddrAllowed(uintptr_t a, size_t size) {
 // (same rationale as SYS_mprotect in protectPages below).
 #if defined(__linux__)
 inline void* rawMmap(void* addr, size_t size, int prot, int flags) {
-    long r = syscall(SYS_mmap, addr, size, prot, flags, -1, 0);
+    long r = mapSyscall(SYS_mmap, addr, size, prot, flags, -1, 0);
     return (r == -1) ? MAP_FAILED : reinterpret_cast<void*>(r);
 }
 inline int rawMunmap(void* addr, size_t size) {
-    return static_cast<int>(syscall(SYS_munmap, addr, size));
+    return static_cast<int>(mapSyscall(SYS_munmap, addr, size));
 }
 // libsmash also exports madvise/mprotect (SMASH_TRACK_EXTERNAL lifecycle
 // hooks); smash's own calls must not re-enter them.
@@ -107,10 +108,10 @@ inline std::atomic<MadviseHook> g_madvise_hook{nullptr};
 inline int rawMadvise(void* addr, size_t size, int advice) {
     if (MadviseHook h = g_madvise_hook.load(std::memory_order_relaxed)) [[unlikely]]
         return h(addr, size, advice);
-    return static_cast<int>(syscall(SYS_madvise, addr, size, advice));
+    return static_cast<int>(mapSyscall(SYS_madvise, addr, size, advice));
 }
 inline int rawMprotect(void* addr, size_t size, int prot) {
-    return static_cast<int>(syscall(SYS_mprotect, addr, size, prot));
+    return static_cast<int>(mapSyscall(SYS_mprotect, addr, size, prot));
 }
 #elif !defined(_WIN32)
 // macOS: DYLD __interpose rewrites callers OUTSIDE the interposing image only;
@@ -442,7 +443,7 @@ inline bool protectPages(void* addr, size_t size, bool read, bool write) {
     // Direct syscall: the libc mprotect wrapper may access TLS (for errno)
     // which can live on a smash-compressed page — causing infinite SIGSEGV
     // recursion when called from the fault handler.
-    if (syscall(SYS_mprotect, addr, size, prot) == 0) return true;
+    if (mapSyscall(SYS_mprotect, addr, size, prot) == 0) return true;
 #else
     if (mprotect(addr, size, prot) == 0) return true;
 #endif
@@ -551,7 +552,7 @@ inline bool swapInPage(void* addr, const void* src, size_t size) {
     void* s = rawMmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
     if (s == MAP_FAILED) return false;
     __builtin_memcpy(s, src, size);
-    const long r = syscall(SYS_mremap, s, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
+    const long r = mapSyscall(SYS_mremap, s, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
     if (r == -1) {
         const int e = errno;
         rawMunmap(s, size);

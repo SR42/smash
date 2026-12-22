@@ -31,6 +31,7 @@
 #endif
 #include "smash/config.h"
 #include "../util/safe_printf.h"  // signal-handler-safe snprintf
+#include "../util/raw_syscall.h"
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -833,7 +834,7 @@ public:
             g_app_altstack_size = cur.ss_size;
             g_app_altstack_flags = 0;
         }
-        void* m = reinterpret_cast<void*>(syscall(SYS_mmap, nullptr, kAltStackBytes,
+        void* m = reinterpret_cast<void*>(mapSyscall(SYS_mmap, nullptr, kAltStackBytes,
                                                   PROT_READ | PROT_WRITE,
                                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
         if (m == MAP_FAILED) return;
@@ -842,7 +843,7 @@ public:
         ss.ss_size = kAltStackBytes;
         ss.ss_flags = 0;
         if (syscall(SYS_sigaltstack, &ss, nullptr) != 0) {
-            syscall(SYS_munmap, m, kAltStackBytes);
+            mapSyscall(SYS_munmap, m, kAltStackBytes);
             return;
         }
         g_altstack_base = m;
@@ -888,7 +889,7 @@ public:
             if (!(cur.ss_flags & SS_DISABLE) && cur.ss_sp == m) return;
         }
         g_altstack_base = nullptr;
-        syscall(SYS_munmap, m, kAltStackBytes);
+        mapSyscall(SYS_munmap, m, kAltStackBytes);
     }
 
     // sigaltstack() for the application. On a thread with smash's stack the

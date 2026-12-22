@@ -340,7 +340,7 @@ public:
             // pages (would cause infinite recursion or corruption).
 #ifdef __linux__
             void* p = reinterpret_cast<void*>(
-                syscall(SYS_mmap, nullptr, rounded, PROT_READ | PROT_WRITE,
+                mapSyscall(SYS_mmap, nullptr, rounded, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANON, -1, 0));
             if (p == MAP_FAILED) return nullptr;
 #else

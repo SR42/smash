@@ -2720,40 +2720,9 @@ __asm__(".symver sem_clockwait_234,sem_clockwait@GLIBC_2.34");
 // and smash's own syscall() calls, which bind here, stay safe wherever
 // they are made from, the fault handler included.
 #if defined(__x86_64__) || defined(__aarch64__)
+using smash::rawSyscall6;
+using smash::syscallResult;
 namespace {
-inline long rawSyscall6(long n, long a, long b, long c, long d, long e, long f) {
-#if defined(__x86_64__)
-    long ret;
-    register long r10 __asm__("r10") = d;
-    register long r8 __asm__("r8") = e;
-    register long r9 __asm__("r9") = f;
-    __asm__ volatile("syscall"
-                     : "=a"(ret)
-                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    return ret;
-#else
-    register long x8 __asm__("x8") = n;
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    __asm__ volatile("svc 0"
-                     : "+r"(x0)
-                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
-                     : "memory");
-    return x0;
-#endif
-}
-inline long syscallResult(long r) {
-    if (static_cast<unsigned long>(r) > static_cast<unsigned long>(-4096L)) {
-        errno = static_cast<int>(-r);
-        return -1;
-    }
-    return r;
-}
 #ifndef SYS_futex_waitv
 #define SYS_futex_waitv 449
 #endif
@@ -2902,6 +2871,41 @@ __asm__(".symver dup3_29,dup3@GLIBC_2.9");
 __asm__(".symver close_range_234,close_range@GLIBC_2.34");
 __asm__(".symver closefrom_234,closefrom@GLIBC_2.34");
 
+// The calls that change the memory map, made through syscall(), are the
+// wrappers' below (from upstream #202; there for tracked external mappings).
+// Measured before, every page compressed: on a malloc'd block, in either mode
+// and with nothing switched on, mprotect made 2048 of 2048 pages read zero
+// and MADV_DONTNEED left all 2048 with their old contents; on a tracked
+// mapping (SMASH_TRACK_EXTERNAL=1) MADV_DONTNEED did the same and a moving
+// mremap ended in SIGSEGV. A system call made by an instruction of the
+// program's own is seen by nobody. smash's own five are mapSyscall()
+// (util/raw_syscall.h) and never come here.
+static void* mmapFor(const void* caller, void* addr, size_t len, int prot, int flags, int fd, off_t offset);
+namespace {
+inline bool isMapCall(long nr) {
+    return nr == SYS_mmap || nr == SYS_munmap || nr == SYS_mremap || nr == SYS_madvise || nr == SYS_mprotect;
+}
+__attribute__((noinline)) long wrappedMapCall(long nr, long a, long b, long c, long d, long e, long f,
+                                              const void* caller) {
+    void* const p = reinterpret_cast<void*>(a);
+    const auto len = static_cast<size_t>(b);
+    switch (nr) {
+    case SYS_mmap:
+        return reinterpret_cast<long>(mmapFor(caller, p, len, static_cast<int>(c), static_cast<int>(d),
+                                              static_cast<int>(e), static_cast<off_t>(f)));
+    case SYS_munmap:
+        return munmap(p, len);
+    case SYS_mremap:
+        return reinterpret_cast<long>(mremap(p, len, static_cast<size_t>(c), static_cast<int>(d),
+                                             reinterpret_cast<void*>(e)));
+    case SYS_madvise:
+        return madvise(p, len, static_cast<int>(c));
+    default:
+        return mprotect(p, len, static_cast<int>(c));
+    }
+}
+}  // namespace
+
 SMASH_VISIBLE long syscall(long nr, ...) noexcept {
     va_list ap;
     va_start(ap, nr);
@@ -2919,6 +2923,8 @@ SMASH_VISIBLE long syscall(long nr, ...) noexcept {
         if (a && b > 0 && b <= 128 && smash::g_smash_vm_region) return futexWaitvPinned(nr, a, b, c, d, e, f);
     } else if (__builtin_expect(isFdCall(nr), 0)) {
         return guardedFdCall(nr, a, b, c);
+    } else if (__builtin_expect(isMapCall(nr), 0)) {
+        if (smash::g_smash_vm_region) return wrappedMapCall(nr, a, b, c, d, e, f, __builtin_return_address(0));
     }
     return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
 }
@@ -3572,10 +3578,12 @@ SMASH_VISIBLE int fstatfs64(int fd, struct statfs64* st) __THROW {
 // Unresolved (a dlsym recursion on this thread): the raw syscall. Returning
 // MAP_FAILED here failed an application's own mmap once, with a stale errno.
 static void* rawMmap(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
-    return reinterpret_cast<void*>(syscall(SYS_mmap, addr, len, prot, flags, fd, offset));
+    return reinterpret_cast<void*>(smash::mapSyscall(SYS_mmap, addr, len, prot, flags, fd, offset));
 }
 
-SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+// mmap() for the code at `caller`: libc's name, and syscall(SYS_mmap).
+static void* mmapFor(const void* caller, void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    (void)caller;
     using fn_t = void*(*)(void*, size_t, int, int, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, mmap);
     auto* vm = smash::g_smash_vm_region;
@@ -3590,6 +3598,9 @@ SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, of
     if (vm && smash::ext::eligibleMapping(prot, flags))
         smash::ext::registerRange(vm, ret, len);
     return ret;
+}
+SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    return mmapFor(__builtin_return_address(0), addr, len, prot, flags, fd, offset);
 }
 
 // mmap64 is the LFS (Large File Support) version used internally by glibc
@@ -3615,7 +3626,7 @@ SMASH_VISIBLE int munmap(void* addr, size_t len) {
     // so that no compressor thread is reading a page as it goes away; no
     // system call runs under a page lock.
     if (vm && addr && len) smash::ext::detachRange(vm, addr, len, smash::ext::kUnmap);
-    if (!real_munmap) return static_cast<int>(syscall(SYS_munmap, addr, len));
+    if (!real_munmap) return static_cast<int>(smash::mapSyscall(SYS_munmap, addr, len));
     return real_munmap(addr, len);
 }
 
@@ -3686,13 +3697,13 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
     // Direct syscall (glibc's madvise is a bare syscall wrapper): no dlsym
     // resolution window in which the call could fail.
     auto* vm = smash::g_smash_vm_region;
-    if (!vm || !addr || !len) return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+    if (!vm || !addr || !len) return static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
     if (smash::ext::discardAdvice(advice)) {
         smash::ext::detachRange(vm, addr, len, smash::ext::kPurge);
         settleArenaRange(vm, addr, len);
     } else if (const int bits = smash::ext::holdAdvice(advice)) {
         guardRange(vm, addr, len, bits);
-        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        const int rc = static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
         if (rc != 0) {   // a kernel without the advice: nothing to hold for
             const int e = errno;
             holdArenaRange(vm, addr, len, bits, false);
@@ -3700,7 +3711,7 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
         }
         return rc;
     } else if (const int back = smash::ext::unholdAdvice(advice)) {
-        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        const int rc = static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
         if (rc == 0) holdArenaRange(vm, addr, len, back, false);
         return rc;
     } else if (smash::ext::populateAdvice(advice)) {
@@ -3708,7 +3719,7 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
         // first, and stays smash's (an external range is tracked again).
         const size_t tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
         settleArenaRange(vm, addr, len);
-        const int rc = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+        const int rc = static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
         if (tracked &&
             tracked == (smash::ext::pageUp(addr, len) - smash::ext::pageDown(addr)) / smash::kPageSize) {
             const int e = errno;
@@ -3717,7 +3728,7 @@ SMASH_VISIBLE int madvise(void* addr, size_t len, int advice) {
         }
         return rc;
     }
-    return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+    return static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
 }
 
 // mprotect: the app takes over the protection of these pages (guard pages,
@@ -3730,7 +3741,7 @@ SMASH_VISIBLE int mprotect(void* addr, size_t len, int prot) {
         tracked = smash::ext::detachRange(vm, addr, len, smash::ext::kRestore);
         settleArenaRange(vm, addr, len);
     }
-    int rc = static_cast<int>(syscall(SYS_mprotect, addr, len, prot));
+    int rc = static_cast<int>(smash::mapSyscall(SYS_mprotect, addr, len, prot));
     // Only re-track a range that was wholly tracked before (so it is known
     // private anonymous memory).
     if (rc == 0 && tracked && prot == (PROT_READ | PROT_WRITE) &&
@@ -3802,7 +3813,7 @@ SMASH_VISIBLE void* mremap(void* old_addr, size_t old_size, size_t new_size, int
 
     void* ret;
     if (!real_mremap) {   // a dlsym recursion on this thread: the raw syscall
-        ret = reinterpret_cast<void*>(syscall(SYS_mremap, old_addr, old_size, new_size, flags, new_addr));
+        ret = reinterpret_cast<void*>(smash::mapSyscall(SYS_mremap, old_addr, old_size, new_size, flags, new_addr));
     } else if (flags & MREMAP_FIXED) {
         ret = real_mremap(old_addr, old_size, new_size, flags, new_addr);
     } else {

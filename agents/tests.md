@@ -726,6 +726,23 @@ doubling loop with a bound of 64 rounds).
 
 ## The application's calls on malloc'd memory (2026-12-11)
 
+**`test_arena_app_calls_syscall`, `_syscall_large_only`, `test_raw_discard_libc`, `test_raw_mremap_libc_{move,grow,unmap,shrink,pingpong}`, `test_raw_mremap_{unmap,shrink}`**
+
+The calls that change the memory map, made through libc's `syscall()`, which
+is libsmash's own (from upstream #200 and #202; `wrappedMapCall`). The first
+two are `arena_app_calls_test.cpp` with its `mprotect` and `madvise` calls made
+that way, on malloc'd blocks with external tracking off; the others are
+upstream's `raw_discard_test.cpp` and `raw_mremap_test.cpp` on tracked
+mappings, asking `smash_page_info` for the state. Each waits until every page
+it acts on is COMPRESSED (30 to 60 s, then a failure). `pingpong` moves a
+mapping back and forth for 8 s against the running compressor and maps
+something else at every address left. Against the library before the change:
+`arena_app_calls_syscall*` 2048 of 2048 pages wrong in three cases, the discard
+128 of 128 stale, `move`, `grow` and `pingpong` SIGSEGV. **`unmap` and `shrink`
+pass there too**, through `syscall()` and inline: they hold what was right
+already. The inline forms of the others are not registered: they fail here
+([external-tracking.md](external-tracking.md), "Not covered").
+
 **`test_arena_app_calls`, `test_arena_app_calls_large_only`**
 (`tests/arena_app_calls_test.cpp`; preloaded, cold timeout 1 s; 4 s each).
 Five 8 MiB page-aligned stretches of malloc'd blocks are waited into the
