@@ -446,6 +446,8 @@ CXXABI_1.3.11 {
     _ZdaPvmSt11align_val_t;
     _ZnwmSt11align_val_tRKSt9nothrow_t;
     _ZnamSt11align_val_tRKSt9nothrow_t;
+    _ZdlPvSt11align_val_tRKSt9nothrow_t;
+    _ZdaPvSt11align_val_tRKSt9nothrow_t;
     _ZnwmSt11align_val_t_CXXABI_1_3_11;
     _ZnamSt11align_val_t_CXXABI_1_3_11;
     _ZdlPvSt11align_val_t_CXXABI_1_3_11;
@@ -454,6 +456,8 @@ CXXABI_1.3.11 {
     _ZdaPvmSt11align_val_t_CXXABI_1_3_11;
     _ZnwmSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11;
     _ZnamSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11;
+    _ZdlPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11;
+    _ZdaPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11;
 } CXXABI_1.3.9;
 
 # liburing fixed-buffer registration: untrack the buffers before the kernel
