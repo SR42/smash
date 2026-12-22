@@ -2870,3 +2870,30 @@ have ([external-tracking.md](external-tracking.md), "Not covered").
 
 Tests: `test_arena_app_calls_syscall*`, `test_raw_discard_*`,
 `test_raw_mremap_*` ([tests.md](tests.md)).
+
+## An unowned fault went round between smash's handler and the application's (fixed 2026-12-22, from upstream #203)
+
+Upstream's find: a genuine JVM crash wrote no `hs_err` file and the process
+spun. HotSpot had been told smash's handler was the old one and chained to
+it; smash had taken the signal back and chained to HotSpot's.
+
+**How far the branch had it.** Not through `sigaction()` or `signal()`: both
+are interposed here and report the application's own previous handler, and a
+JVM crash (OpenJDK, at once and after 5 s) wrote its report and exited as it
+does without smash. A handler installed with the raw `rt_sigaction` system
+call was in the loop: the kernel reports smash's handler to it, the next tick
+takes the signal back (`ensureInstalled`), and upstream's test counted 32
+entries of the application's handler for one fault before it gave up.
+
+**Fix (upstream's chain-cycle breaker).** smash records each call it makes of
+an application's handler, by the siginfo it passes on and its own frame.
+Entered again with that siginfo from deeper on the stack, it takes the
+default action of the fault (`dieOfFault`): an application whose handler goes
+on after the chained call reaches its own fatal path, one that returns dies of
+the fault. Upstream's other half, a virtual disposition behind `sigaction()`,
+is what `interposedSigaction` has been here. A handler that passes on a copy
+of the siginfo is not recognised. Upstream's models came with its virtual
+disposition and are not taken.
+
+Tests: `test_signal_chain_raw_late`, `_raw_late_hotspot` and four that passed
+before ([tests.md](tests.md)). Upstream's test with a real JVM was run by hand.

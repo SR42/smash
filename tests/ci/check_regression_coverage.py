@@ -40,6 +40,8 @@ REQUIRED = [
     ("fork child faulting before its atfork handler", r"test_fork_cold_stdio", "linux", 1),
     ("fork child's compressor (upstream #164)", r"test_fork_child_compressor_.*", "linux", 8),
     ("declined fault and the disposition (upstream #166)", r"test_fault_decline_.*", "linux", 4),
+    ("an unowned fault between smash's handler and the application's (upstream #203)",
+     r"test_signal_chain_(late.*|early_.*|raw_.*)", "linux", 6),
     ("SIGSYS on smash's threads (upstream #163)", r"test_seccomp_trap(_large_only)?", "linux", 2),
     ("calls a system call filter forbids (upstream #176)", r"test_seccomp_socket_.*", "linux", 6),
     ("smash's descriptors closed or taken by the program", r"test_fd_guard_.*", "linux", 16),

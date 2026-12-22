@@ -1536,6 +1536,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# A fault that neither smash nor the application owns reaches the
+# application's fatal path, or the default action, and does not go round
+# between the two handlers (from upstream #203). The application chains to the
+# old handler it was told of, as HotSpot does. raw_*: installed with the
+# system call, behind smash's sigaction().
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(signal_chain_cycle_test signal_chain_cycle_test.cpp)
+  set_target_properties(signal_chain_cycle_test PROPERTIES CXX_STANDARD 20)
+  target_include_directories(signal_chain_cycle_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  target_link_libraries(signal_chain_cycle_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  foreach(_sc late late_hotspot early_hotspot late_bus raw_late raw_late_hotspot)
+    smash_add_preload_test(test_signal_chain_${_sc} signal_chain_cycle_test
+      ARGS ${_sc} ENV "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 180)
+  endforeach()
+endif()
+
 # fork() against a restore in flight (from upstream #165): a parent thread
 # that had restored a page but not yet stored ACTIVE when fork() ran left the
 # child an accessible page still marked COMPRESSED, and a later restore in

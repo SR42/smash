@@ -194,6 +194,61 @@ class FaultHandler {
     void* callback_ctx_ = nullptr;
     std::atomic<bool> running_{false};
 
+    // ── A handler that chains back to smash's (from upstream #203) ─────────
+    // The application is told of smash's handler only if it asks the kernel
+    // itself (a raw rt_sigaction; sigaction() and signal() are interposed).
+    // It then has smash's as the old handler, and ensureInstalled() takes the
+    // signal back with the application's as the one to chain to: a fault
+    // neither owns went smash -> application -> smash ... for ever.
+    //
+    // Each call of an application's handler is recorded: the siginfo it was
+    // given and the frame of smash's handler. smash's handler entered with a
+    // recorded siginfo from deeper on the stack is inside that call, for the
+    // same fault: nobody owns it, and it gets the default action. A siginfo
+    // is part of a live signal frame, so its address names the thread and no
+    // TLS is needed. A record left by a handler that ended in siglongjmp
+    // does no harm: a later signal frame at the same address has smash's
+    // frame at the same place too, which is not deeper, and that call takes
+    // the record over. With every slot taken a call goes unrecorded, and its
+    // cycle unseen, as before.
+    static constexpr int kChainSlots = 64;
+    struct ChainRecord {
+        std::atomic<const void*> info;   // null: free; kClaiming: being filled
+        std::atomic<uintptr_t> frame;
+    };
+    static inline ChainRecord chain_records_[kChainSlots];
+    static inline const void* const kClaiming = reinterpret_cast<const void*>(1);
+    static bool inChainCycle(const void* info, uintptr_t frame) {
+        for (auto& r : chain_records_)
+            if (r.info.load(std::memory_order_acquire) == info &&
+                frame < r.frame.load(std::memory_order_relaxed))
+                return true;
+        return false;
+    }
+    class ChainScope {
+        ChainRecord* rec_ = nullptr;
+        bool claim(ChainRecord& r, const void* from) {
+            if (!r.info.compare_exchange_strong(from, kClaiming, std::memory_order_acq_rel)) return false;
+            rec_ = &r;
+            return true;
+        }
+    public:
+        ChainScope(const void* info, uintptr_t frame) {
+            for (auto& r : chain_records_)   // one left behind at this address first
+                if (r.info.load(std::memory_order_acquire) == info && claim(r, info)) break;
+            for (int i = 0; !rec_ && i < kChainSlots; ++i)
+                if (!chain_records_[i].info.load(std::memory_order_relaxed)) claim(chain_records_[i], nullptr);
+            if (!rec_) return;
+            rec_->frame.store(frame, std::memory_order_relaxed);
+            rec_->info.store(info, std::memory_order_release);
+        }
+        ~ChainScope() {
+            if (rec_) rec_->info.store(nullptr, std::memory_order_release);
+        }
+        ChainScope(const ChainScope&) = delete;
+        ChainScope& operator=(const ChainScope&) = delete;
+    };
+
     // The handler a fault smash does not resolve is passed on to, per signal
     // ([0] SIGSEGV, [1] SIGBUS): whatever was installed before smash, or what
     // the application has installed since through sigaction()/signal(),
@@ -432,10 +487,15 @@ private:
         // KNOWN ISSUE on macOS with SpiderMonkey/V8/wasm: those engines
         // install their own SIGBUS handler in a way that, combined with
         // ensureInstalled() re-claiming, can recurse smash → engine →
-        // smash. The clean fix is task-level Mach exception ports
+        // smash (ended since 2026-12-22, see ChainScope: the fault gets the
+        // default action). The clean fix is task-level Mach exception ports
         // instead of POSIX signal handlers. Tracked in FIREFOX_PLAN.md.
         struct sigaction chained = instance_->readChain(sig);
         struct sigaction* old = &chained;
+        // Entered from inside the application's handler for this very fault:
+        // it chained back to us, and calling it again would not end.
+        const uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        if (inChainCycle(info, frame)) chained.sa_handler = SIG_DFL;
 
         // SMASH_SIGTRACE=1 — async-signal-safe one-line trace per chain.
         // Flag cached at install time; getenv() here would not be
@@ -496,7 +556,7 @@ private:
         // (test_fault_decline_chain).
         if (!isKernelFault(info)) {
             if (old->sa_handler == SIG_DFL) terminateWithSignal(sig);   // what the sender asked for
-            if (old->sa_handler != SIG_IGN) callAppHandler(old, sig, info, ucontext);
+            if (old->sa_handler != SIG_IGN) callAppHandler(old, sig, info, ucontext, frame);
             errno = saved_errno;
             return;
         }
@@ -541,7 +601,7 @@ private:
             // instruction for ever; the kernel kills in that case too.
             dieOfFault(sig, info, ucontext);
         } else {
-            callAppHandler(old, sig, info, ucontext);
+            callAppHandler(old, sig, info, ucontext, frame);
         }
         errno = saved_errno;
     }
@@ -550,7 +610,9 @@ private:
     // with its sa_mask (plus the signal itself unless SA_NODEFER)
     // blocked, and reset to SIG_DFL first if it asked for SA_RESETHAND
     // (only the handler, as the kernel resets it; the flags stay).
-    static void callAppHandler(const struct sigaction* old, int sig, siginfo_t* info, void* ucontext) {
+    static void callAppHandler(const struct sigaction* old, int sig, siginfo_t* info, void* ucontext,
+                               uintptr_t frame) {
+        ChainScope scope(info, frame);
         if (old->sa_flags & SA_RESETHAND) {
             struct sigaction reset = *old;
             reset.sa_handler = SIG_DFL;
