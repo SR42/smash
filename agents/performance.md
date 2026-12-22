@@ -2193,13 +2193,13 @@ start).
 `SMASH_ALLOC_SETTLE=2`.** The second is the state of every process older
 than its cold floor.
 
-## smash's own map calls stay out of line (2026-12-22)
+## smash's own map calls are one out-of-line function (2026-12-22)
 
 `mapSyscall()` (`src/util/raw_syscall.h`) makes smash's own `mmap`, `munmap`,
-`madvise`, `mprotect` and `mremap`. As first written it put the system call
-instruction into its callers, `LargeAlloc::deallocate` among them, whose usual
-path (the block cache) makes no system call. Medians of 7 to 9 interleaved
-runs, ns per malloc+free:
+`madvise`, `mprotect` and `mremap`. As first written (e769d36) it put the system
+call instruction into its callers, `LargeAlloc::deallocate` among them, whose
+usual path (the block cache) makes no system call. Since 5fc2f95 it is a call.
+Medians of 7 to 9 interleaved runs, one build per row, ns per malloc+free:
 
 | | 64 KiB | 320 KiB |
 |---|---|---|
@@ -2207,6 +2207,31 @@ runs, ns per malloc+free:
 | instruction inlined | 36.5 | 37.8 |
 | one function, `noinline, cold` | 36.9 | 39.6 |
 | one function, `noinline` (kept) | 35.1 | 35.2 |
+
+**That table does not show what the inlined instruction costs.** 5fc2f95's
+message takes it so; the sweep over the commits (medians of 3 to 6 runs) says
+otherwise:
+
+| build | instruction | 64 KiB | 320 KiB |
+|---|---|---|---|
+| 20c310e | a call | 34.7 | 35.1 |
+| e769d36 | inlined | 41.3 | 37.6 |
+| 60094e2 | inlined | 34.9 | 35.3 |
+| 50d14fe | inlined | 36.5 | 37.6 |
+| fb51802 | inlined | 36.5 | 37.4 |
+| 5fc2f95 | a call | 35.0 | 35.3 |
+
+In the four builds with the instruction inlined, the functions such a block
+passes through (`xxmalloc`, `xxfree`, `mallocFull`, `freeFull`,
+`LargeAlloc::allocate` and `deallocate`) have the same sequence of instructions
+and differ in address; each starts on a cache line in every build. The changes
+between those builds were reproduced against the parent, nine interleaved runs
+each (e769d36 to 60094e2, 64 KiB 41.0 -> 34.8 and 320 KiB 37.2 -> 35.0; 60094e2
+to 50d14fe, 320 KiB 34.9 -> 36.8). So up to 6 ns here is where the linker put
+the code, and 60094e2, with the instruction inlined, is as fast as the builds
+on either side of the ports. What about the addresses matters was not found,
+and whether the instruction costs anything besides was not separated. The
+function stays out of line: the tip is level with 20c310e that way.
 
 2 MiB churn, `calloc(4 MiB)`, threadtest, larson and linux-scalability were
 level throughout.
