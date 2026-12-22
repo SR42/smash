@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include "../src/util/raw_syscall.h"
 
 namespace {
 using in_arena_fn = int (*)(const void*);
@@ -139,6 +140,11 @@ int usleep(useconds_t us) {
 // calls raw, so a definition here is no longer found through its PLT.
 static int madviseHook(void* addr, size_t len, int advice) {
     probe(2);
+    // On the application's thread as libsmash makes it. On a thread of
+    // smash's through syscall(), as a SIGSYS handler that emulates a trapped
+    // call would: it must not come back to smash's madvise wrapper, which
+    // waits for the page lock this very thread can hold (it hung there).
+    if (t_app_thread) return static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
     return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
 }
 

@@ -2859,6 +2859,17 @@ own calls of the five, 27 of them, went through `syscall()` as well, which
 inside libsmash is the exported function; they are `mapSyscall()` now
 (`src/util/raw_syscall.h`).
 
+**A thread of smash's is not the application.** As first written every
+`syscall()` of the five went to the wrappers, and `test_smash_thread_alloc_*`
+hung: its hook on smash's own `madvise` makes the call with `syscall()`, on a
+compressor thread that holds the page's lock (`reclaimShadowRange`), and the
+wrapper waited for that lock. Outside a test the way in is a program's SIGSYS
+handler that runs on a smash thread and emulates the trapped call. On such a
+thread `syscall()` goes to the kernel as before. Not covered: the same handler
+on an application thread that is inside a restore, when the filter traps
+`mprotect` or `madvise`; a handler that calls libc's `mprotect` there had that
+problem already.
+
 **Go programs.** What a Go executable's own code maps is not registered any
 more ([external-tracking.md](external-tracking.md), "What is registered"),
 as in upstream without its userfaultfd reclaim: its runtime's discards cannot

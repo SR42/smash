@@ -576,7 +576,8 @@ smash's own calls of the five are made with `mapSyscall()`
 (`src/util/raw_syscall.h`), never `syscall()`: inside libsmash that name is
 the exported function, and the wrapper's own call would come back to the
 wrapper. Upstream tells its own calls by their return address, which a call
-in tail position does not have. `syscall(SYS_mlock)`, `SYS_mlock2` and
+in tail position does not have. On a thread of smash's `syscall()` goes
+straight to the kernel (`test_smash_thread_alloc_*`). `syscall(SYS_mlock)`, `SYS_mlock2` and
 `SYS_mlockall` are not among them, and a system call made by an instruction
 of the program's own is seen by nobody (`test_arena_app_calls_syscall*`).
 

@@ -49,6 +49,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../src/util/raw_syscall.h"
 
 namespace {
 constexpr size_t kObj = 256;
@@ -106,7 +107,9 @@ bool awaitBytes(uint64_t want, int seconds) {
 }
 }  // namespace
 
-// Where libsmash's own madvise calls go once main() has registered it.
+// Where libsmash's own madvise calls go once main() has registered it. It
+// makes them as libsmash does: through syscall() they would be taken for the
+// application's and wait for a page lock that this thread may hold.
 static int purgeHook(void* addr, size_t len, int advice) {
     const int mode = g_mode.load(std::memory_order_acquire);
     const auto a = reinterpret_cast<uintptr_t>(addr);
@@ -120,7 +123,7 @@ static int purgeHook(void* addr, size_t len, int advice) {
             g_run_hi.store(a + len);
             sem_post(&g_go);
             g_other_in_time.store(waitSem(&g_other_done, 10) ? 1 : 0);
-            const int r = static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+            const int r = static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
             sem_post(&g_resume);
             sem_post(&g_first_handled);
             return r;
@@ -130,7 +133,7 @@ static int purgeHook(void* addr, size_t len, int advice) {
             if (g_slow.load()) usleep(5000);
         }
     }
-    return static_cast<int>(syscall(SYS_madvise, addr, len, advice));
+    return static_cast<int>(smash::mapSyscall(SYS_madvise, addr, len, advice));
 }
 
 namespace {

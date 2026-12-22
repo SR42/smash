@@ -2927,7 +2927,10 @@ SMASH_VISIBLE long syscall(long nr, ...) noexcept {
     } else if (__builtin_expect(isFdCall(nr), 0)) {
         return guardedFdCall(nr, a, b, c);
     } else if (__builtin_expect(isMapCall(nr), 0)) {
-        if (smash::g_smash_vm_region) return wrappedMapCall(nr, a, b, c, d, e, f, __builtin_return_address(0));
+        // Not on a thread of smash's: a program's SIGSYS handler can run there
+        // and make the trapped call with syscall(), while the thread holds
+        // the lock of the page the wrapper would wait for.
+        if (smash::g_smash_vm_region && !smash::g_smash_thread) return wrappedMapCall(nr, a, b, c, d, e, f, __builtin_return_address(0));
     }
     return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
 }
