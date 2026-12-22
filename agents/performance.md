@@ -2192,3 +2192,21 @@ start).
 **Measure an allocator change twice: as built, and with
 `SMASH_ALLOC_SETTLE=2`.** The second is the state of every process older
 than its cold floor.
+
+## smash's own map calls stay out of line (2026-12-22)
+
+`mapSyscall()` (`src/util/raw_syscall.h`) makes smash's own `mmap`, `munmap`,
+`madvise`, `mprotect` and `mremap`. As first written it put the system call
+instruction into its callers, `LargeAlloc::deallocate` among them, whose usual
+path (the block cache) makes no system call. Medians of 7 to 9 interleaved
+runs, ns per malloc+free:
+
+| | 64 KiB | 320 KiB |
+|---|---|---|
+| before (`syscall()`, a call) | 35.4 | 35.3 |
+| instruction inlined | 36.5 | 37.8 |
+| one function, `noinline, cold` | 36.9 | 39.6 |
+| one function, `noinline` (kept) | 35.1 | 35.2 |
+
+2 MiB churn, `calloc(4 MiB)`, threadtest, larson and linux-scalability were
+level throughout.

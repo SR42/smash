@@ -69,6 +69,14 @@ inline long syscallArg(T v) {
     else if constexpr (std::is_pointer_v<T>) return reinterpret_cast<long>(v);
     else return static_cast<long>(v);
 }
+#if defined(__x86_64__) || defined(__aarch64__)
+// Out of line: with the instruction inlined into LargeAlloc::deallocate, whose
+// usual path makes no system call, 320 KiB malloc+free went 35.3 -> 37.6 ns.
+// Not `cold` either: 39.6, the compiler then lays its callers out for size.
+__attribute__((noinline)) inline long mapSyscall6(long nr, long a, long b, long c, long d, long e, long f) {
+    return syscallResult(rawSyscall6(nr, a, b, c, d, e, f));
+}
+#endif
 }  // namespace detail
 
 // syscall(nr, ...) for smash's own mmap, munmap, mremap, madvise and mprotect.
@@ -77,7 +85,7 @@ inline long mapSyscall(long nr, A... args) {
     static_assert(sizeof...(A) <= 6);
     const long v[6] = {detail::syscallArg(args)...};
 #if defined(__x86_64__) || defined(__aarch64__)
-    return syscallResult(rawSyscall6(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
+    return detail::mapSyscall6(nr, v[0], v[1], v[2], v[3], v[4], v[5]);
 #else
     return ::syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]);   // libc's: not wrapped here
 #endif
