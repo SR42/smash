@@ -73,7 +73,7 @@ REQUIRED = [
      "the kernel's first write was refused (upstream #201)", r"test_malloc_kernel_write(_protread|_uffd)?", "linux", 3),
     ("RSS parts scan (upstream #144)", r"test_rss_parts_external", "linux", 1),
     ("memory-map calls through syscall() (upstream #200/#202)",
-     r"test_(arena_app_calls_syscall(_large_only)?|raw_discard_libc|raw_mremap_libc_.*)", "linux", 8),
+     r"test_(arena_app_calls_syscall(_large_only)?|raw_discard_(libc|go.*)|raw_mremap_libc_.*)", "linux", 10),
     ("tracked external mappings (upstream #141)", r"test_external_patterns(_large_only)?", "linux", 2),
     ("calls on arena memory", r"test_arena_app_calls(_large_only)?", "linux", 2),
     ("paths and out-parameters on compressed pages", r"test_path_efault.*|test_syscall_side_effect", "linux", 3),

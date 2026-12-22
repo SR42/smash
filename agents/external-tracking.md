@@ -90,7 +90,18 @@ a page `PROT_RW`, which would take the exec bit from a JIT region.
   the wrapper;
 - `mach_vm_allocate` / `vm_allocate` in the process's own task (macOS);
 - not a mapping larger than the whole slot budget (one warning): such a
-  mapping is an application's own pool, kept warm.
+  mapping is an application's own pool, kept warm;
+- not a mapping made by the code of a **Go executable** (`ext::trackCaller`,
+  from upstream #200). A cgo build maps its heap through libc's `mmap` and
+  discards it with `madvise` calls made by an instruction of its own; a
+  compressed page then came back with its old contents, 128 of 128 in
+  `test_raw_discard_go`, and Go 1.26 takes such memory for zeroed. The
+  executable is recognised by its `.go.buildinfo` section, read once at
+  start-up and only with tracking on; the caller by the return address of
+  `mmap` or of `syscall()`. Mappings that shared libraries make in such a
+  process are tracked as before. Not recognised: a Go c-shared library in a
+  program that is not Go. Upstream tracks these mappings while its
+  userfaultfd reclaim runs. **No real Go program has been run here.**
 
 smash's own `mmap`, `madvise`, `mprotect`, `mremap`, `mlock` and
 `sigaltstack` are raw system calls (`vm::rawMadvise`, `rawMprotect`, ...), so

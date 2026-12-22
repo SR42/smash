@@ -16,7 +16,8 @@
 //   untracked  built as a fake Go executable (raw_discard_go_test has a
 //              .go.buildinfo section), inline discards: a mapping made by the
 //              executable's own code is never tracked, so never compressed,
-//              and a discarded page reads zero.
+//              and a discarded page reads zero. With "libc" as well the
+//              mapping is made with syscall(SYS_mmap).
 //
 // An inline discard in any other program is not covered.
 //
@@ -43,7 +44,8 @@ constexpr size_t kPages = 256;
 size_t g_page = 4096;
 using PageInfoFn = int (*)(const void*, int*, int*, int*);
 PageInfoFn g_info = nullptr;
-bool g_libc = false;
+bool g_libc = false;       // discard through syscall()
+bool g_map_libc = false;   // untracked: map through syscall()
 int pageState(const void* p) {   // 2 = COMPRESSED (smash_page_info, exported by libsmash)
     int st = -1;
     return g_info(p, &st, nullptr, nullptr) == 0 ? st : -1;
@@ -149,8 +151,11 @@ int testDiscard() {
 }
 
 int testUntracked() {
+    const size_t len = kPages * g_page;
     auto* b = static_cast<unsigned char*>(
-        mmap(nullptr, kPages * g_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        g_map_libc ? reinterpret_cast<void*>(syscall(SYS_mmap, nullptr, len, PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0))
+                   : mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (b == MAP_FAILED) { perror("mmap"); return 1; }
     for (size_t i = 0; i < kPages; ++i) fillPage(b, i, 1);
     const bool comp = waitCompressed(b, 1, 0, 8);  // smash compresses a tracked region in ~3 s
@@ -158,7 +163,7 @@ int testUntracked() {
     size_t stale = 0;
     for (size_t i = 0; i < kPages; i += 2) stale += !pageZero(b, i);
     if (comp || stale) {
-        fprintf(stderr, "FAIL [untracked]: a Go-executable mapping under classic reclaim was %s; %zu of %zu "
+        fprintf(stderr, "FAIL [untracked]: a Go executable's own mapping was %s; %zu of %zu "
                         "raw-discarded pages read old data\n",
                 comp ? "compressed" : "not compressed", stale, kPages / 2);
         return 1;
@@ -179,7 +184,8 @@ int main(int argc, char** argv) {
     }
     const char* which = argc > 1 ? argv[1] : "libc";
     if (!std::strcmp(which, "libc")) { g_libc = true; return testDiscard(); }
+    g_map_libc = argc > 2 && !std::strcmp(argv[2], "libc");
     if (!std::strcmp(which, "untracked")) return testUntracked();
-    fprintf(stderr, "usage: %s libc|untracked\n", argv[0]);
+    fprintf(stderr, "usage: %s libc|untracked [libc]\n", argv[0]);
     return 2;
 }

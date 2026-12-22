@@ -743,6 +743,17 @@ pass there too**, through `syscall()` and inline: they hold what was right
 already. The inline forms of the others are not registered: they fail here
 ([external-tracking.md](external-tracking.md), "Not covered").
 
+**`test_raw_discard_go`, `test_raw_discard_go_syscall`**
+
+`raw_discard_test.cpp` built with a `.go.buildinfo` section, which is how smash
+knows a Go executable (from upstream #200). A mapping the program makes itself
+must not be compressed within 8 s (a tracked one is in about 3), and pages
+discarded by an inline `madvise` read zero. Against the library before the
+change 128 of 128 read old data. The second makes the mapping with
+`syscall(SYS_mmap)`: it fails when `syscall()` lets the `mmap` wrapper take
+libsmash for the caller, and passes on the older library, where that call was
+not seen at all.
+
 **`test_arena_app_calls`, `test_arena_app_calls_large_only`**
 (`tests/arena_app_calls_test.cpp`; preloaded, cold timeout 1 s; 4 s each).
 Five 8 MiB page-aligned stretches of malloc'd blocks are waited into the

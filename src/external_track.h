@@ -8,8 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <elf.h>
+#include <fcntl.h>
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+#endif
 #include "smash_heap.h"
 
 namespace smash {
@@ -65,6 +72,80 @@ inline bool eligibleMapping(int prot, int flags) {
 #endif
     return prot == (PROT_READ | PROT_WRITE);
 }
+
+// ── Go programs (from upstream #200) ─────────────────────────────────────
+// The Go runtime maps its heap through libc's mmap in a cgo build
+// (x_cgo_mmap) and discards it with madvise calls made by an instruction of
+// its own, which no wrapper sees. On a page smash holds compressed there is
+// nothing to drop: the next access restores the old contents, and Go 1.26
+// takes such a span for zeroed. So a mapping made by the code of a Go
+// executable (its runtime, or C code linked into it) is not tracked. Upstream
+// tracks it while its userfaultfd reclaim runs, whose events report the
+// discards; this branch has no such reclaim.
+//
+// A Go executable has a section .go.buildinfo (since 1.13, stripped or not).
+// Not recognised: a Go c-shared library in a program that is not Go.
+#if defined(__linux__)
+inline bool exeHasGoBuildInfo() {
+    const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/exe", O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return false;
+    auto rd = [fd](void* b, size_t n, uint64_t off) {
+        return syscall(SYS_pread64, fd, b, n, off) == static_cast<long>(n);
+    };
+    bool found = false;
+    Elf64_Ehdr eh;
+    if (rd(&eh, sizeof(eh), 0) && std::memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0 &&
+        eh.e_ident[EI_CLASS] == ELFCLASS64 && eh.e_shentsize == sizeof(Elf64_Shdr) &&
+        eh.e_shstrndx < eh.e_shnum) {
+        Elf64_Shdr strs;
+        if (rd(&strs, sizeof(strs), eh.e_shoff + uint64_t{eh.e_shstrndx} * sizeof(Elf64_Shdr))) {
+            static const char kName[] = ".go.buildinfo";
+            for (unsigned k = 0; k < eh.e_shnum && !found; ++k) {
+                Elf64_Shdr sh;
+                if (!rd(&sh, sizeof(sh), eh.e_shoff + uint64_t{k} * sizeof(Elf64_Shdr))) break;
+                if (sh.sh_name >= strs.sh_size) continue;
+                char nm[sizeof(kName)] = {};
+                if (!rd(nm, sizeof(nm), strs.sh_offset + sh.sh_name)) continue;
+                found = std::memcmp(nm, kName, sizeof(kName)) == 0;   // the NUL included
+            }
+        }
+    }
+    syscall(SYS_close, fd);
+    return found;
+}
+struct GoText { uintptr_t lo = 0, hi = 0; };   // empty: not a Go executable
+inline const GoText& goText() {
+    static const GoText text = [] {
+        GoText t;
+        if (!exeHasGoBuildInfo()) return t;
+        const auto* ph = reinterpret_cast<const Elf64_Phdr*>(getauxval(AT_PHDR));
+        const size_t n = getauxval(AT_PHNUM);
+        bool have_bias = false;
+        uintptr_t bias = 0, lo = UINTPTR_MAX, hi = 0;
+        for (size_t k = 0; ph && k < n; ++k)
+            if (ph[k].p_type == PT_PHDR) {
+                bias = reinterpret_cast<uintptr_t>(ph) - ph[k].p_vaddr;
+                have_bias = true;
+            }
+        for (size_t k = 0; have_bias && k < n; ++k)
+            if (ph[k].p_type == PT_LOAD) {
+                const uintptr_t a = bias + ph[k].p_vaddr;
+                if (a < lo) lo = a;
+                if (a + ph[k].p_memsz > hi) hi = a + ph[k].p_memsz;
+            }
+        if (lo < hi) { t.lo = lo; t.hi = hi; }
+        else t.hi = UINTPTR_MAX;   // a Go program whose place is not known: every caller
+        return t;
+    }();
+    return text;
+}
+// May a new mapping made by the code at `caller` be tracked?
+inline bool trackCaller(const void* caller) {
+    const GoText& t = goText();
+    const auto c = reinterpret_cast<uintptr_t>(caller);
+    return c < t.lo || c >= t.hi;
+}
+#endif
 
 // madvise advice after which a compressed page breaks the rule the caller
 // asked the kernel for (from upstream #141; the hold bits are this

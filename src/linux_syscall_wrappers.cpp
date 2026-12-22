@@ -544,6 +544,9 @@ static void* resolveFortified(void* libc, const char* name, const void* self_bas
 __attribute__((constructor(102)))
 static void smash_resolve_fortified_syscalls() {
     smash::early::Window early_window;   // dlsym may calloc (glibc < 2.34)
+    // Reads the executable: now, not at a mapping made after the program has
+    // put itself under a system call filter.
+    if (smash::ext::enabled()) (void)smash::ext::goText();
     t_resolving_syscalls = true;
     Dl_info self{};
     const void* self_base =
@@ -3581,9 +3584,14 @@ static void* rawMmap(void* addr, size_t len, int prot, int flags, int fd, off64_
     return reinterpret_cast<void*>(smash::mapSyscall(SYS_mmap, addr, len, prot, flags, fd, offset));
 }
 
+// A new mapping made by the code at `caller`.
+static inline void registerMapping(smash::VmRegion* vm, const void* caller, void* p, size_t len, int prot, int flags) {
+    if (vm && smash::ext::enabled() && smash::ext::eligibleMapping(prot, flags) && smash::ext::trackCaller(caller))
+        smash::ext::registerRange(vm, p, len);
+}
+
 // mmap() for the code at `caller`: libc's name, and syscall(SYS_mmap).
 static void* mmapFor(const void* caller, void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
-    (void)caller;
     using fn_t = void*(*)(void*, size_t, int, int, int, off_t);
     SMASH_LAZY_RESOLVE(fn_t, mmap);
     auto* vm = smash::g_smash_vm_region;
@@ -3595,8 +3603,7 @@ static void* mmapFor(const void* caller, void* addr, size_t len, int prot, int f
     void* ret = real_mmap ? real_mmap(addr, len, prot, flags, fd, offset)
                           : rawMmap(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
-    if (vm && smash::ext::eligibleMapping(prot, flags))
-        smash::ext::registerRange(vm, ret, len);
+    registerMapping(vm, caller, ret, len, prot, flags);
     return ret;
 }
 SMASH_VISIBLE void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
@@ -3613,8 +3620,7 @@ SMASH_VISIBLE void* mmap64(void* addr, size_t len, int prot, int flags, int fd, 
     void* ret = real_mmap64 ? real_mmap64(addr, len, prot, flags, fd, offset)
                             : rawMmap(addr, len, prot, flags, fd, offset);
     if (ret == MAP_FAILED || len == 0) return ret;
-    if (vm && smash::ext::eligibleMapping(prot, flags))
-        smash::ext::registerRange(vm, ret, len);
+    registerMapping(vm, __builtin_return_address(0), ret, len, prot, flags);
     return ret;
 }
 

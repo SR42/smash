@@ -2859,9 +2859,14 @@ own calls of the five, 27 of them, went through `syscall()` as well, which
 inside libsmash is the exported function; they are `mapSyscall()` now
 (`src/util/raw_syscall.h`).
 
+**Go programs.** What a Go executable's own code maps is not registered any
+more ([external-tracking.md](external-tracking.md), "What is registered"),
+as in upstream without its userfaultfd reclaim: its runtime's discards cannot
+be seen here.
+
 **Not here:** a call made by a `syscall` instruction in the program. Upstream
 hears of those from userfaultfd events, in a reclaim mode this branch does not
 have ([external-tracking.md](external-tracking.md), "Not covered").
 
-Tests: `test_arena_app_calls_syscall*`, `test_raw_discard_libc`,
+Tests: `test_arena_app_calls_syscall*`, `test_raw_discard_*`,
 `test_raw_mremap_*` ([tests.md](tests.md)).
