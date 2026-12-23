@@ -429,3 +429,22 @@ chunks would hold the arena forever.
 LargeAlloc's path), `malloc_numa` (unaffected), and sizes between 1 MiB and a
 raised `SMASH_LARGE_ALLOC_VM_THRESHOLD` (no class covers them, so they take the
 direct mapping as before).
+
+## Large-only mode and resolving the system allocator (moved from CLAUDE.md, 2026-12-23)
+
+For applications with their own small-object allocator (e.g., Python 3.13+ uses mimalloc), set `SMASH_LARGE_ONLY=1` to only manage large allocations (> `kMaxSmallSize` = 16KB):
+
+- `malloc(size <= 16KB)` → system malloc passthrough
+- the band above that and below `SMASH_LARGE_ALLOC_VM_THRESHOLD` (default 1 MiB), which is never compressed → system malloc too (`largeOnlySystemSize`). It used to be a mapping per malloc: 80 page faults per churned 320 KiB block against 0, a syscall pair and a TLB shootdown. `SMASH_MID_BINS=1` keeps the band in the arena instead; lowering the threshold shrinks it
+- `malloc(size >= threshold)` → Smash's `LargeAlloc` → VmRegion (compressible)
+- `realloc` of a system block to a compressible size moves it to the arena, once; left with glibc, a buffer grown by realloc was never compressed
+- `free(ptr)` checks `page_map_`; non-Smash pointers forwarded to system free
+- `getSize(ptr)` checks `page_map_` first (returns Smash size class or `span->large_size`); falls back to system `malloc_size`/`malloc_usable_size` only for non-Smash pointers
+
+### Resolving original system malloc on macOS
+
+On macOS, `dlsym(RTLD_NEXT, "malloc")` returns the interposed wrapper — DYLD interposition is truly global and cannot be bypassed via dlsym (even `dlopen("libsystem_malloc.dylib") + dlsym` returns the wrapper). To get the real system malloc, `SystemAllocFns::findOriginal()` scans the `__interpose` Mach-O section at runtime. On ARM64e (Apple Silicon), this section lives in `__AUTH_CONST` (not `__DATA`) due to pointer authentication. Each entry is `{replacement, original}` — match by replacement address, read the original.
+
+### Resolving the system allocator on Linux
+
+`SystemAllocFns::resolve()` takes the next definitions of `malloc`, `free`, `calloc` and `realloc` (`dlsym(RTLD_NEXT, ...)`) when one object has all four: glibc, or an allocator loaded behind smash. When they come from different objects, a library of the program's defines some of them itself, and glibc's own names are taken instead (`__libc_malloc`, `__libc_free`, `__libc_calloc`, `__libc_realloc`; all four or none). libOpenFOAM.so defines `malloc`, alone, as a wrapper around `__libc_malloc`; `RTLD_NEXT "malloc"` was that wrapper, and its `__libc_malloc` is libsmash's own export, so what smash handed to the system allocator came back to smash. Under `SMASH_LARGE_ONLY=1` a small size was handed over again, without end: every OpenFOAM program died of SIGSEGV before `main`. In full mode the block was served from the arena under the wrapper's call site, so a stream's buffer and the loader's blocks were smash's after all, and a wrapper that ends in a jump never ended there either. **Never glibc's names first**: a distribution's jemalloc exports none of them, and `malloc` would be glibc's while `posix_memalign` and `malloc_usable_size`, asked for by their plain names, were jemalloc's. Not covered: a library that wraps all four. **What a wrapper does besides the call does not happen under the preload**: the program's own `malloc` calls bind to libsmash, and smash does not call the wrapper. OpenFOAM's is its `setNaN` debugging switch (`FOAM_SETNAN`: every block filled with signalling NaNs), which fills nothing under smash (`test_malloc_wrapper*`, `test_malloc_replacement*`; [agents/defect-history.md](defect-history.md)).

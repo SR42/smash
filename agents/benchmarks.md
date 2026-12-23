@@ -399,3 +399,11 @@ Every results JSON written by `bench/run_paper_experiments.py` (`ablation_result
 - **Per-(app, config) `provenance`**: `cmake_flags`, `smash_env`, `source_hash` (SHA-256 of `src/` + `include/` + top-level `CMakeLists.txt`; catches uncommitted edits), `libsmash_sha256` and `libsmash_mtime`, `git_head` and `git_dirty`.
 
 When `git_head` is `null` (e.g., directory populated via rsync), `source_hash` is the authoritative "what code was measured" value. Helpers live in the runner: `collect_system_info()`, `collect_source_hash()`, `collect_git_info()`, `collect_smash_env()`, `build_provenance()`.
+
+## Benchmark-only dependencies (moved from CLAUDE.md, 2026-12-23)
+
+Benchmark-only deps (built by `-DSMASH_BUILD_BENCH_DEPS=ON`, all vendored via
+ExternalProject into `build/bench/deps/`): Redis 8.0.2, Valkey 9.1.0,
+memcached 1.6.34, RocksDB v9.8.4, LevelDB 1.23, and **Snappy 1.2.1** — vendored
+so LevelDB builds with SST compression enabled and `bench_leveldb` links a
+static libsnappy.a (no reliance on a system libsnappy).

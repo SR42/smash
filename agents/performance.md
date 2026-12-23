@@ -6,7 +6,7 @@ Measured costs of the hot paths, compression throughput and its limits, codec an
 
 **Superseded twice.** 2026-11-06, the merge of upstream #93: 16 lanes x depth
 16 (counts split from the pointers), with lean `xxmalloc`/`xxfree` entry points
-in front of it (CLAUDE.md, "Allocation Fast Path"). Upstream measured the depth
+in front of it ([fast-path.md](fast-path.md)). Upstream measured the depth
 change on a Xeon 8175M: batch 1.58x -> 1.40x glibc, random replace 1.21x ->
 0.88x, 8-thread random 1.34x -> 1.04x. 2026-11-09: **the lanes follow the
 runtime arena count** (`ThreadCache::layout()`), the fix proposed at the end of

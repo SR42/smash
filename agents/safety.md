@@ -13,6 +13,16 @@ block in `src/compress/compressor_thread.h` (`killSwitchTick`, `makeInert`,
 `src/smash_heap.cpp` (`smash_disable`, `smash_enable`, `smash_safety_status`;
 declared in `include/smash/smash.h`).
 
+## Overview (moved from CLAUDE.md, 2026-12-23)
+
+From upstream #120 (interface and `safety.h`); the code in the compressor and the budget's rule are this branch's. Details and the list of differences: [agents/safety.md](safety.md).
+
+- **Triggers** (`smash_disable()`/`smash_enable()`, `SMASH_DISABLE_SIGNAL`/`SMASH_ENABLE_SIGNAL`, `SMASH_CONTROL_FILE`, the watchdog, `SMASH_START_DISABLED=1`) post to one mailbox, `safety::g_request`. **Only the coordinator acts on it, at the top of `tick()`** (`killSwitchTick`), so never while a worker is in a phase; its sleep ends when a request is posted, and a tick in flight ends early (`tickAbortRequested`).
+- **Off means inert**: no phase runs, and `makeInert()` leaves no page COMPRESSED, COMPRESSED_SHADOW or ACTIVE_MONITORING and no live page of the arena without read and write permission (`sweepProtectedActive` reads the kernel's map, because a page's state is not proof of its protection). The drain unprotects what it turns ACTIVE itself (a shadow page may be `PROT_READ`: the reclaim phase arms runs ahead of its compare); the sweep sees the arena only, not external pages. The allocator's per-tick housekeeping and the store trim go on. A new path that protects, drops or compresses a page must not run while `ks_disabled_` is set.
+- **The drain never waits for a page lock** (`drainLock`); what it could not take it comes back for, 10 ms later. **A restore by the drain is not an access**: no fault count, no back-off, no migration window. It resets every live page's idle count, read-check arm and placement tag, which is why the switch goes on again only from the inert state (`test_kill_switch_*`).
+- **Watchdog** (`SMASH_WATCHDOG_FAULT_RATE`, `_P99_US`, `_DECOMP_FAIL`; all off by default) reads the counters the stats line keeps (`pc_.f_compressed`, `FaultTimer`), never a second count. Every restore's decompression goes through `noteDecompressed`; a new restore path must too.
+- **Refault budget** (`SMASH_MAX_FAULT_RATE=N`): multiplies the cold floor, at most 254 ticks. **It decides once per page cycle (the floor plus 4 ticks) on the average rate.** Upstream's decides each tick, raises the floor on a burst and lowers it on the quiet ticks before the next, and so holds 342 faults/s whether the budget is 50, 200 or 800, which is the storm's rate with no budget; this branch's holds 46 at 50 and 118–182 at 200 (`test_slo_controller`, `test_safety`).
+
 ## Kill switch
 
 **Off and inert.** No phase runs: no idle counting, no arming, no

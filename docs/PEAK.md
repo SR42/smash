@@ -6,6 +6,17 @@ the peak. Both are **off unless set**. They come from upstream #125; how
 eager fill works here differs from upstream's, and the differences are
 listed below.
 
+## Overview (moved from CLAUDE.md, 2026-12-23)
+
+From upstream #125; both opt-in, both off unless set. Measurements on this branch and upstream's: [docs/PEAK.md](PEAK.md).
+
+- **Eager fill.** While the committed heap grows by at least max(4 MiB, 1/64 of it) a tick (`updateGrowth`), a page that a scan reports written for the first time is a fill page (`fill_mark_`, one byte per page, allocated only when the switch is set). **Written, not seen**: a block is live from its allocation, and marked when first seen (as upstream marks it) a block filled over 8 s was raised whole in its first tick, compressed unwritten, and every later write was a fault (`test_peak_fill_ahead`). Growth is the committed heap's, so a block allocated whole is a fill for its first tick or two only. A fill page that then goes one tick unwritten has its idle count **raised to the cold floor, once**, and from there it is any cold page: read check, every back-off, both gates. **Upstream compresses it at a floor of 1 through a flag carried into `compressPage`, without the read check**; here it takes the way a cold hint takes. The price is one tick (a paced fill peaks at 0.54 of the bytes written against upstream's 0.41); what it buys is that a fill page that is read all the time is not compressed.
+- A page compressed after the raise is an eager page until it has stayed compressed for `kRcDecayColdTicks` (it then counts as kept for its bucket, like any page) or is seen resident again. That is a page that came back: counted (`eager_refaulted_`), and its fault is **not counted against its bucket** (`eagerPage()` in the fault paths), since the bucket's verdict is about pages that waited out the floor. More than a quarter back (of at least 256) switches the raise off for the rest of the process. Upstream counts a fault back at any later time. A raised page that is not yet compressed stays one after the fill is over, until it is compressed or its count starts again; made an ordinary page at the fill's end, the last second of every fill came back against its bucket.
+- The mark of a page freed while compressed is cleared in `releaseCompressedPages` (Phase 1 visits live pages only, so nothing else would, and the page's next owner would count as a come-back); a page freed while ACTIVE keeps its mark, which costs the free nothing and changes nothing. The kill switch's drain makes every mark ordinary.
+- **Peak guard.** A tick may put into shadow only as many blob bytes as lie between RSS and the process's high-water mark (`armPeakGuard`: `VmHWM`, at least 4 MiB), beside the shadow cap's eighth of the heap, which at the end of a fill is all above the peak: a 256 MiB cold wave at 4:1 raised `VmHWM` by 36 MiB, 6.9 MiB with the guard. Deferred reclaim only; not in observe mode.
+- The first soft-dirty scan after the tracker's probe takes a page that is in memory for written (`sd_seed_present_`): the probe's clear took the bits, and pages written before it were raised by the scan that first saw them (`test_softdirty_first_scan`).
+- Tests: `test_peak_fill*`, `test_peak_guard`. `bench/run_peak_compare.py` measures peak, average and minimum RSS for glibc, smash and the two switches.
+
 ## Where the peak comes from
 
 1. **The fill.** Every page of a bulk load is written during the load, and

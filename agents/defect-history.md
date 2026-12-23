@@ -2832,7 +2832,8 @@ common path is as it was.
 slot is not waited for by `close()`. Upstream covers it with the prepare's
 wait for the tick, which has no bound there; here that wait is 2 s, the
 limit this branch already has ("A restore on an application thread runs
-inside the fork gate" in CLAUDE.md).
+inside the fork gate" in
+[conventions.md](conventions.md)).
 
 Test: `test_fork_gate_slots` ([tests.md](tests.md)). Upstream's model
 (`model/SmashForkGate.tla`, `.lean`) came with the port and was not run

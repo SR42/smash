@@ -16,6 +16,17 @@ Code: `src/util/cgroup_monitor.h` (finding the cgroup, parsing, the pure
 here; it downloads a release asset of the upstream repository, like the rest
 of the packaging: name the release that carries the library you mean).
 
+## Overview (moved from CLAUDE.md, 2026-12-23)
+
+From upstream #121 (monitor, policy, measurements); the compressor and store code is this branch's. Details: [agents/containers.md](containers.md).
+
+- `cgroupInit()` (in `start()`) finds the process's cgroup v2 chain and whether any level has `memory.high`/`memory.max`. **With no limit the policy is off and nothing below runs.** Otherwise `cgroupTick()` samples the chain at the top of each tick (`src/util/cgroup_monitor.h`: raw system calls, stack buffers, no malloc) and the pure `cgroup::decide()` gives a level that holds for 10 samples.
+- **Whenever a limit is found**, Phase 2 leaves alone a page `mincore` says is not in memory (`pageResident`, one call per 512-page window per worker per tick): the snapshot would bring it back in, and a page that is out costs the cgroup nothing. `SMASH_CGROUP_SKIP_SWAPPED=2`, the default since upstream #135; `1` is the rule before it, only at a pressure level, where the tick after the level's hold swapped every skipped page back in at once.
+- **Under 25 % headroom** every store's resident pages that hold live blobs are read, one byte each, so reclaim takes other pages (`CompressStore::keepWarm`: zswap rejects compressed data, so a reclaimed store page goes to the swap device), and while the level is none, store pages that are out are asked back with `MADV_WILLNEED` within a budget. **Under 10 %, or PSI memory `some avg10` at 10 % or more** is a pressure level; there `SMASH_CGROUP_WARM_MS=N` repeats the walk every N ms between ticks (`maybeSubTickWarm`, each pass followed by a pause of nine times its length). **Upstream defaults to 20; this branch to off**: a container whose page cache fills its limit is at a level for good, and the passes then cost up to a tenth of a CPU whether or not it has swap for a store page to go to.
+- `keepWarm` never reads a page that is not resident, and takes no lock (the chain is walked as `usage()` and `trim()` walk it). Nothing runs while the kill switch is off (no tick).
+- Upstream's opt-ins `SMASH_CGROUP_EARLY` and `SMASH_CGROUP_SPILL`, both measured worse there, are not here. `-DSMASH_FINE_1K_CLASSES=ON` (build option, off; from upstream #135) gives 60 size classes, 16 per doubling between 1 and 2 KiB: a Redis 1 KiB value takes 1088 B, not 1152.
+- **Verified here only against a fake cgroup directory** (`SMASH_CGROUP_ROOT`; `test_cgroup_*`). Behaviour under a real limit is upstream's measurement on its own library: a capped run needs root (`bench/run_cgroup_compare.py`).
+
 ## The problem
 
 A container's memory is charged to a cgroup: `memory.current` counts anonymous
