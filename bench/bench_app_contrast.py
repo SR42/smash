@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""The paper's applications, with and without replacing malloc.
+
+Configurations, all unmodified programs under LD_PRELOAD:
+  glibc, jemalloc, mimalloc         no smash
+  jemalloc+smash, mimalloc+smash    the allocator is preloaded AHEAD of
+        libsmash: it serves malloc, and smash only compresses the pages it maps
+        (external tracking)
+  smash-noopt                       smash's allocator, one arena, no zeroing
+  smash                             smash replaces malloc
+smash runs with its default settings and so do the servers (the older harness
+lowered the cold timeout and Redis's hz).
+
+Every run: fill, idle (--idle s), serve a hot 5% (--serve s), then touch cold
+data (in-process: the oldest 10% once; Redis/Valkey: uniform GETs). Memory is
+sampled once a second from /proc/<pid>/smaps_rollup; each phase reports its
+time average. A shuffled block holds every (app, config) pair once, and each
+lane takes the next job, so configurations are interleaved.
+
+    python3 bench/bench_app_contrast.py --build build --alloc-dir ~/alloc/lib \\
+        --memtier ~/memtier/memtier_benchmark --lanes "0-3:4-7 8-11:12-15" --json out.json
+"""
+import argparse
+import csv
+import json
+import os
+import random
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+APPS = ("sqlite", "rocksdb", "leveldb", "memcached", "memcached-json", "redis", "redis-del", "valkey")
+CONFIGS = ("glibc", "jemalloc", "mimalloc", "jemalloc+smash", "mimalloc+smash", "smash-noopt", "smash")
+
+
+def preload(a, cfg):
+    libs = {"jemalloc": f"{a.alloc_dir}/libjemalloc.so", "mimalloc": f"{a.alloc_dir}/libmimalloc.so",
+            "smash": f"{a.build}/libsmash.so", "smash-noopt": f"{a.build}/libsmash_noopt.so"}
+    return [] if cfg == "glibc" else [os.path.realpath(libs[x]) for x in cfg.split("+")]
+
+
+def cpu_s(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        v = f.read().rsplit(")", 1)[1].split()
+    return (int(v[11]) + int(v[12])) / os.sysconf("SC_CLK_TCK")
+
+
+class Sampler(threading.Thread):
+    """1 Hz memory samples, labelled with the current phase."""
+
+    def __init__(self, pid):
+        super().__init__(daemon=True)
+        self.pid, self.phase, self.rows, self.cpu, self.t = pid, "fill", [], {}, {}
+        self.stop = threading.Event()
+        self.mark("fill")
+        self.start()
+
+    def mark(self, phase):
+        now, cpu = time.time(), cpu_s(self.pid)
+        if self.phase in self.t:
+            self.t[self.phase] = now - self.t[self.phase]
+            self.cpu[self.phase] = cpu - self.cpu[self.phase]
+        self.phase, self.t[phase], self.cpu[phase] = phase, now, cpu
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                with open(f"/proc/{self.pid}/smaps_rollup") as f:
+                    m = dict(re.findall(r"^(Rss|Anonymous|Private_Dirty): +(\d+)", f.read(), re.M))
+                if m:
+                    self.rows.append((time.time(), self.phase, *(int(m[k]) / 1024 for k in
+                                                                 ("Rss", "Anonymous", "Private_Dirty"))))
+            except OSError:
+                return
+            self.stop.wait(1)
+
+    def summary(self):
+        with open(f"/proc/{self.pid}/status") as f:
+            r = {"peak_mb": int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) / 1024}
+        for p in dict.fromkeys(x[1] for x in self.rows):
+            xs = [x for x in self.rows if x[1] == p]
+            if p == "done":
+                continue
+            r[f"{p}_rss"], r[f"{p}_dirty"] = (statistics.mean(x[i] for x in xs) for i in (2, 4))
+            r[f"{p}_cpu_s"], r[f"{p}_s"] = self.cpu[p], self.t[p]
+            if p == "idle":
+                r["idle_end_rss"] = xs[-1][2]
+        r["timeline"] = [(round(x[0] - self.rows[0][0], 1), x[1], round(x[2], 1), round(x[4], 1)) for x in self.rows]
+        return r
+
+
+def check_libs(pid, libs):
+    with open(f"/proc/{pid}/maps") as f:
+        m = f.read()
+    for x in ("libjemalloc", "libmimalloc", "libsmash"):
+        if (x in m) != any(x in lib for lib in libs):
+            raise RuntimeError(f"{x} loaded does not match the configuration")
+
+
+def inprocess(a, app, pin, env, libs, d):
+    exe = {"rocksdb": "bench_rocksdb_builtin"}.get(app, f"bench_{app}")
+    cmd = [*pin, f"{a.build}/bench/{exe}", "--cool", str(a.idle), "--serve", str(a.serve)]
+    if app != "sqlite":
+        cmd += ["--db", f"{d}/db"]
+    p = subprocess.Popen(cmd, env=env, stdout=open(f"{d}/out", "w"), stderr=subprocess.PIPE, text=True)
+    s, r, err = None, None, []
+    marks = (("Cooling", "idle"), ("Serve phase", "serve"), ("Serving hot", "serve"), ("Cold re-access", "cold"))
+    for line in p.stderr:
+        err.append(line)
+        if s is None:  # the first line comes from the exec'ed program
+            s = Sampler(p.pid)
+            check_libs(p.pid, libs)
+        for m, ph in marks:
+            if line.startswith(m):
+                s.mark(ph)
+        if line.startswith(("Cold access", "Cold query p50")):
+            s.mark("done")
+            r = s.summary()
+    if p.wait() or r is None:
+        raise RuntimeError(f"exit {p.returncode}: {''.join(err)[-300:]}")
+    with open(f"{d}/out") as f:
+        m = dict(re.findall(r"^METRIC (\w+) ([\d.]+)", f.read(), re.M))
+    r.update(ops_s=float(m["ops_per_sec"]), p50_us=float(m["hot_p50_us"]), p99_us=float(m["hot_p99_us"]),
+             cold_p50_us=float(m["cold_p50_us"]), cold_p99_us=float(m["cold_p99_us"]))
+    return r
+
+
+WORDS = ("error pending shipped customer invoice retry region address delivered account "
+         "warehouse priority returned active").split()
+
+
+def record(rng, i):
+    v = f'{{"id":{i},"uuid":"{rng.getrandbits(128):032x}","ts":{1700000000 + rng.randrange(90000000)},"log":['
+    want = 150 + int(1100 * rng.random() ** 2)  # mean about 500 bytes
+    while len(v) < want:
+        v += f'{{"st":"{rng.choice(WORDS)}","who":"{rng.choice(WORDS)}","amt":{rng.randrange(10**8) / 100}}},'
+    return v + "null]}"
+
+
+def fill_memcached(port, n, rich):
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    rng = random.Random(7)
+    for lo in range(0, n, 200):
+        out = []
+        for i in range(lo, min(n, lo + 200)):
+            v = record(rng, i) if rich else (f"entry_{i:07d}_" + "abcdefghij" * 50)[:500]
+            out.append(f"set key:{i} 0 0 {len(v)}\r\n{v}\r\n")
+        s.sendall("".join(out).encode())
+        got = b""
+        while got.count(b"\r\n") < len(out):
+            got += s.recv(65536)
+        if got != b"STORED\r\n" * len(out):
+            raise RuntimeError(f"memcached fill: {got[:80]}")
+    s.close()
+
+
+def mc_stats(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(b"stats\r\n")
+        b = b""
+        while not b.endswith(b"END\r\n"):
+            b += s.recv(65536)
+    return {x.split()[1].decode(): x.split()[2].decode() for x in b.splitlines() if x.startswith(b"STAT")}
+
+
+def server(a, app, pins, port, env, libs, d):
+    pin_s, pin_c = pins
+    bins, kind = f"{a.build}/bench/deps/bin", app.split("-")[0]
+    if kind == "memcached":
+        cmd = [f"{bins}/memcached", "-p", str(port), "-m", "1024", "-l", "127.0.0.1"]
+    else:
+        cmd = [f"{bins}/{kind}-server-libc", "--port", str(port), "--save", "", "--appendonly", "no", "--dir", d]
+    p = subprocess.Popen([*pin_s, *cmd], env=env, stdout=open(f"{d}/out", "w"), stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("did not start: " + open(f"{d}/out").read()[-300:])
+        check_libs(p.pid, libs)
+        s, r = Sampler(p.pid), {}
+
+        def cli(*x):
+            return subprocess.run([f"{bins}/{kind}-cli", "-p", str(port), *x], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+
+        def rbench(test, n, keys):
+            """(requests/s, p50 us, p99 us) from the server's own benchmark tool."""
+            o = subprocess.run([*pin_c, f"{bins}/{kind}-benchmark", "-p", str(port), "-c", "50", "--threads", "4",
+                                "-n", str(n), "-d", "2000", "-r", str(keys), "-t", test, "--csv"],
+                               capture_output=True, text=True, check=True).stdout
+            row = list(csv.DictReader(o[o.index('"test"'):].splitlines()))[0]
+            return float(row["rps"]), 1000 * float(row["p50_latency_ms"]), 1000 * float(row["p99_latency_ms"])
+
+        def gets(secs, keys):
+            end, xs = time.time() + secs, []
+            while time.time() < end:
+                xs.append(rbench("get", 400000, keys))
+            return [statistics.median(x[i] for x in xs) for i in range(3)]
+
+        if kind == "memcached":
+            n = 500000
+            fill_memcached(port, n, app == "memcached-json")
+        else:
+            r["set_ops_s"] = rbench("set", 200000, 200000)[0]
+            if app == "redis-del":
+                n = int(cli("DBSIZE"))
+                for _ in range(100):
+                    cli("EVAL", f"for i=1,{n // 200} do redis.call('DEL', redis.call('RANDOMKEY')) end", "0")
+        s.mark("idle")
+        time.sleep(a.idle)
+        s.mark("serve")
+        if kind == "memcached":
+            o = subprocess.run([*pin_c, a.memtier, "-s", "127.0.0.1", "-p", str(port), "--protocol", "memcache_text",
+                                "--threads", "4", "--clients", "10", "--test-time", str(a.serve), "--ratio", "0:1",
+                                "--key-prefix", "key:", "--key-minimum", str(n - n // 20), "--key-maximum",
+                                str(n - 1), "--hide-histogram"], capture_output=True, text=True, check=True).stdout
+            lines = [re.split(r"\s{2,}", x.strip()) for x in o.splitlines() if x.startswith(("Type", "Totals"))]
+            v = dict(zip(*lines))
+            r.update(ops_s=float(v["Ops/sec"]), p50_us=1000 * float(v["p50 Latency"]),
+                     p99_us=1000 * float(v["p99 Latency"]))
+            s.mark("done")
+            st = mc_stats(port)
+            if int(st["get_misses"]) or int(st["evictions"]) or int(st["curr_items"]) != n:
+                raise RuntimeError(f"misses {st['get_misses']} evictions {st['evictions']} items {st['curr_items']}")
+        else:
+            r["ops_s"], r["p50_us"], r["p99_us"] = gets(a.serve, 10000)
+            s.mark("cold")
+            r["cold_ops_s"], r["cold_p50_us"], r["cold_p99_us"] = gets(a.serve, 200000)
+            s.mark("done")
+            r["keys"] = int(cli("DBSIZE"))
+        if p.poll() is not None:
+            raise RuntimeError("server died")
+        s.stop.set()
+        return {**r, **s.summary()}
+    finally:
+        p.kill()
+        p.wait()
+
+
+def one(a, app, cfg, rep, lane, pins):
+    libs = preload(a, cfg)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SMASH_") and k != "LD_PRELOAD"}
+    with tempfile.TemporaryDirectory(dir=a.tmp) as d:
+        if libs:
+            env["LD_PRELOAD"] = ":".join(libs)
+        if "smash" in cfg:
+            env["SMASH_METRICS_FILE"] = f"{d}/metrics"
+        r = {"app": app, "config": cfg, "rep": rep, "lane": lane}
+        t = time.time()
+        try:
+            if app in ("sqlite", "rocksdb", "leveldb"):
+                r.update(inprocess(a, app, pins[0], env, libs, d))
+            else:
+                r.update(server(a, app, pins, 17000 + lane, env, libs, d))
+            if os.path.exists(f"{d}/metrics"):
+                with open(f"{d}/metrics") as f:
+                    r["metrics"] = {k: float(v) for k, v in re.findall(r"^(smash_\w+) ([\d.e+-]+)$", f.read(), re.M)}
+        except Exception as e:  # recorded, reported at the end
+            r["error"] = f"{type(e).__name__}: {e}"
+        r["wall_s"] = time.time() - t
+        return r
+
+
+def table(a, res):
+    cols = ("idle_rss", "idle_end_rss", "serve_rss", "cold_rss", "peak_mb", "fill_s", "ops_s", "p50_us", "p99_us",
+            "cold_p99_us")
+    print(f"\n{'app':15s}{'config':16s}n" + "".join(f"{c:>13s}" for c in cols))
+    for app in a.apps.split(","):
+        for c in a.configs.split(","):
+            rs = [r for r in res if r["app"] == app and r["config"] == c and "error" not in r]
+            if rs:
+                print(f"{app:15s}{c:16s}{len(rs)}" + "".join(
+                    f"{statistics.median(r[k] for r in rs):13.1f}" if k in rs[0] else f"{'-':>13s}" for k in cols))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--build", default="build")
+    ap.add_argument("--alloc-dir", required=True, help="has libjemalloc.so and libmimalloc.so")
+    ap.add_argument("--memtier", default="memtier_benchmark")
+    ap.add_argument("--apps", default=",".join(APPS))
+    ap.add_argument("--configs", default=",".join(CONFIGS))
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--first-rep", type=int, default=1, help="to split repetitions between identical hosts")
+    ap.add_argument("--idle", type=int, default=60)
+    ap.add_argument("--serve", type=int, default=20)
+    ap.add_argument("--lanes", default=":", help='runs at a time, as serverCPUs:clientCPUs, e.g. "0-3:4-7 8-11:12-15"')
+    ap.add_argument("--tmp", default=None)
+    ap.add_argument("--json", required=True)
+    a = ap.parse_args()
+    a.build = os.path.abspath(a.build)
+    jobs = []
+    for rep in range(a.first_rep, a.first_rep + a.runs):
+        block = [(x, c, rep) for x in a.apps.split(",") for c in a.configs.split(",")]
+        random.Random(rep).shuffle(block)
+        jobs += block
+    res, todo, lock = [], iter(jobs), threading.Lock()
+
+    def worker(n, lane):
+        pins = [["taskset", "-c", c] if c else [] for c in lane.split(":")]
+        while True:
+            with lock:
+                job = next(todo, None)
+            if job is None:
+                return
+            r = one(a, *job, n, pins)
+            with lock:
+                res.append(r)
+                print({k: round(v, 1) if isinstance(v, float) else v for k, v in r.items()
+                       if k not in ("metrics", "timeline")}, flush=True)
+                with open(a.json, "w") as f:
+                    json.dump({"args": vars(a), "results": res}, f)
+
+    ts = [threading.Thread(target=worker, args=x) for x in enumerate(a.lanes.split())]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    table(a, res)
+    bad = [r for r in res if "error" in r]
+    for r in bad:
+        print("ERROR", r["app"], r["config"], r["rep"], r["error"])
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
