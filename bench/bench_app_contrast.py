@@ -8,6 +8,9 @@ Configurations, all unmodified programs under LD_PRELOAD:
         (external tracking)
   smash-noopt                       smash's allocator, one arena, no zeroing
   smash                             smash replaces malloc
+  smash@VAR=VALUE[@...]             smash with environment variables set (ablations)
+  smash-nozero                      smash built with -DSMASH_ABLATION_NO_ZERO_DEFERRED
+  smash-large16k                    ... with -DSMASH_LARGE_ALLOC_VM_THRESHOLD=16384
 smash runs with its default settings and so do the servers (the older harness
 lowered the cold timeout and Redis's hz).
 
@@ -45,7 +48,8 @@ CONFIGS = ("glibc", "jemalloc", "mimalloc", "jemalloc+smash", "mimalloc+smash", 
 
 def preload(a, cfg):
     libs = {"jemalloc": f"{a.alloc_dir}/libjemalloc.so", "mimalloc": f"{a.alloc_dir}/libmimalloc.so",
-            "smash": f"{a.build}/libsmash.so", "smash-noopt": f"{a.build}/libsmash_noopt.so"}
+            "smash": f"{a.build}/libsmash.so", **{f"smash-{x}": f"{a.build}/libsmash_{x}.so" for x in ("noopt", "nozero", "large16k")}}
+    cfg = cfg.split("@")[0]
     if cfg == "glibc":
         return []
     ls = [os.path.realpath(libs[x]) for x in cfg.split("+")]
@@ -260,7 +264,9 @@ def server(a, app, pins, port, env, libs, d):
         def gets(secs, keys):
             end, xs = time.time() + secs, []
             while time.time() < end:
-                xs.append(rbench("get", 400000, keys))
+                # The tool rounds the elapsed time to its 250 ms tick: long enough
+                # (about 20 s) that this is about 1 % of the rate.
+                xs.append(rbench("get", 4000000, keys))
             return [statistics.median(x[i] for x in xs) for i in range(3)]
 
         def mongo(op, lo, hi, secs=0):
@@ -324,6 +330,7 @@ def one(a, app, cfg, rep, lane, pins):
     with tempfile.TemporaryDirectory(dir=a.tmp) as d:
         if libs:
             env["LD_PRELOAD"] = ":".join(libs)
+        env.update(x.split("=", 1) for x in cfg.split("@")[1:])
         if "smash" in cfg:
             env["SMASH_METRICS_FILE"] = f"{d}/metrics"
         r = {"app": app, "config": cfg, "rep": rep, "lane": lane}
@@ -332,7 +339,7 @@ def one(a, app, cfg, rep, lane, pins):
             if app in ("sqlite", "rocksdb", "leveldb"):
                 r.update(inprocess(a, app, pins[0], env, libs, d))
             else:
-                r.update(server(a, app, pins, 17000 + lane, env, libs, d))
+                r.update(server(a, app, pins, a.port + lane, env, libs, d))
             if os.path.exists(f"{d}/metrics"):
                 with open(f"{d}/metrics") as f:
                     r["metrics"] = {k: float(v) for k, v in re.findall(r"^(smash_\w+) ([\d.e+-]+)$", f.read(), re.M)}
@@ -351,7 +358,8 @@ def table(a, res):
             rs = [r for r in res if r["app"] == app and r["config"] == c and "error" not in r]
             if rs:
                 print(f"{app:15s}{c:16s}{len(rs)}" + "".join(
-                    f"{statistics.median(r[k] for r in rs):13.1f}" if k in rs[0] else f"{'-':>13s}" for k in cols))
+                    f"{statistics.median(r[k] for r in rs if k in r):13.1f}" if any(k in r for r in rs)
+                    else f"{'-':>13s}" for k in cols))
 
 
 def main():
@@ -369,6 +377,7 @@ def main():
     ap.add_argument("--idle", type=int, default=60)
     ap.add_argument("--serve", type=int, default=20)
     ap.add_argument("--lanes", default=":", help='runs at a time, as serverCPUs:clientCPUs, e.g. "0-3:4-7 8-11:12-15"')
+    ap.add_argument("--port", type=int, default=17000, help="first lane's port; distinct for concurrent runs")
     ap.add_argument("--tmp", default=None)
     ap.add_argument("--json", required=True)
     a = ap.parse_args()
