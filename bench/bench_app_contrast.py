@@ -17,12 +17,17 @@ sampled once a second from /proc/<pid>/smaps_rollup; each phase reports its
 time average. A shuffled block holds every (app, config) pair once, and each
 lane takes the next job, so configurations are interleaved.
 
+MongoDB (--apps mongodb, needs pymongo and --mongod) must be built with
+--allocator=system: the released mongod defines malloc and mmap itself, so no
+preloaded library can replace either. --apps mongodb-stock runs that binary.
+
     python3 bench/bench_app_contrast.py --build build --alloc-dir ~/alloc/lib \\
         --memtier ~/memtier/memtier_benchmark --lanes "0-3:4-7 8-11:12-15" --json out.json
 """
 import argparse
 import csv
 import json
+import multiprocessing
 import os
 import random
 import re
@@ -41,7 +46,11 @@ CONFIGS = ("glibc", "jemalloc", "mimalloc", "jemalloc+smash", "mimalloc+smash", 
 def preload(a, cfg):
     libs = {"jemalloc": f"{a.alloc_dir}/libjemalloc.so", "mimalloc": f"{a.alloc_dir}/libmimalloc.so",
             "smash": f"{a.build}/libsmash.so", "smash-noopt": f"{a.build}/libsmash_noopt.so"}
-    return [] if cfg == "glibc" else [os.path.realpath(libs[x]) for x in cfg.split("+")]
+    if cfg == "glibc":
+        return []
+    ls = [os.path.realpath(libs[x]) for x in cfg.split("+")]
+    # strdup_shim.c: only for a libsmash without src/linux_foreign_malloc.cpp.
+    return [os.path.realpath(a.shim), *ls] if a.shim and "+" in cfg else ls
 
 
 def cpu_s(pid):
@@ -168,11 +177,59 @@ def mc_stats(port):
     return {x.split()[1].decode(): x.split()[2].decode() for x in b.splitlines() if x.startswith(b"STAT")}
 
 
+def mongo_doc(i):
+    v = json.dumps({"id": i, "name": f"user_{i}", "email": f"user{i}@example.com",
+                    "address": f"123 Main St, City {i % 100}, State {i % 50}", "phone": f"+1-555-{i % 10000:04d}",
+                    "notes": f"This is a note for user {i}. It contains some repetitive text that should "
+                             "compress well. "})
+    return v[:512].ljust(512)
+
+
+def mongo_part(port, op, lo, hi, secs, w, q):
+    import pymongo
+    c = pymongo.MongoClient("127.0.0.1", port).bench.data
+    if op == "fill":
+        for i in range(lo, hi, 5000):
+            c.insert_many([{"_id": k, "value": mongo_doc(k)} for k in range(i, min(hi, i + 5000))], ordered=False)
+        return q.put([])
+    rng, lat, end = random.Random(w), [], time.time() + secs
+    keys = iter(range(lo, hi)) if op == "scan" else iter(lambda: rng.randrange(lo, hi), None)
+    for k in keys:
+        if op == "hot" and time.time() > end:
+            break
+        t = time.perf_counter()
+        x = c.find_one({"_id": k})
+        lat.append(time.perf_counter() - t)
+        if x["value"] != mongo_doc(k):
+            sys.exit("wrong document")
+    q.put(lat)
+
+
+def mongo_client(port, op, lo, hi, secs):
+    """Four client processes; prints operations/s, p50 and p99 (us)."""
+    q, n, t = multiprocessing.Queue(), 4, time.time()
+    cut = [lo + (hi - lo) * i // n for i in range(n + 1)]
+    ps = [multiprocessing.Process(target=mongo_part, args=(
+        port, op, *((lo, hi) if op == "hot" else cut[w:w + 2]), secs, w, q)) for w in range(n)]
+    for p in ps:
+        p.start()
+    lat = sorted(x for _ in ps for x in q.get(timeout=600))
+    for p in ps:
+        p.join()
+        if p.exitcode:
+            sys.exit(1)
+    if lat:
+        print(len(lat) / (time.time() - t), 1e6 * lat[len(lat) // 2], 1e6 * lat[len(lat) * 99 // 100])
+
+
 def server(a, app, pins, port, env, libs, d):
     pin_s, pin_c = pins
     bins, kind = f"{a.build}/bench/deps/bin", app.split("-")[0]
     if kind == "memcached":
         cmd = [f"{bins}/memcached", "-p", str(port), "-m", "1024", "-l", "127.0.0.1"]
+    elif kind == "mongodb":
+        cmd = [a.mongod_stock if app == "mongodb-stock" else a.mongod, "--port", str(port), "--dbpath", d,
+               "--wiredTigerCacheSizeGB", "0.5"]
     else:
         cmd = [f"{bins}/{kind}-server-libc", "--port", str(port), "--save", "", "--appendonly", "no", "--dir", d]
     p = subprocess.Popen([*pin_s, *cmd], env=env, stdout=open(f"{d}/out", "w"), stderr=subprocess.STDOUT)
@@ -206,7 +263,17 @@ def server(a, app, pins, port, env, libs, d):
                 xs.append(rbench("get", 400000, keys))
             return [statistics.median(x[i] for x in xs) for i in range(3)]
 
-        if kind == "memcached":
+        def mongo(op, lo, hi, secs=0):
+            o = subprocess.run([*pin_c, sys.executable, __file__, "_mongo", str(port), op, str(lo), str(hi),
+                                str(secs)], capture_output=True, text=True, timeout=600)
+            if o.returncode:
+                raise RuntimeError(f"mongo {op}: {o.stderr[-300:]}")
+            return [float(x) for x in o.stdout.split()]
+
+        if kind == "mongodb":
+            n = 500000
+            mongo("fill", 0, n)
+        elif kind == "memcached":
             n = 500000
             fill_memcached(port, n, app == "memcached-json")
         else:
@@ -218,7 +285,12 @@ def server(a, app, pins, port, env, libs, d):
         s.mark("idle")
         time.sleep(a.idle)
         s.mark("serve")
-        if kind == "memcached":
+        if kind == "mongodb":
+            r["ops_s"], r["p50_us"], r["p99_us"] = mongo("hot", n - n // 20, n, a.serve)
+            s.mark("cold")
+            r["cold_ops_s"], r["cold_p50_us"], r["cold_p99_us"] = mongo("scan", 0, n // 10)
+            s.mark("done")
+        elif kind == "memcached":
             o = subprocess.run([*pin_c, a.memtier, "-s", "127.0.0.1", "-p", str(port), "--protocol", "memcache_text",
                                 "--threads", "4", "--clients", "10", "--test-time", str(a.serve), "--ratio", "0:1",
                                 "--key-prefix", "key:", "--key-minimum", str(n - n // 20), "--key-maximum",
@@ -286,7 +358,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", default="build")
     ap.add_argument("--alloc-dir", required=True, help="has libjemalloc.so and libmimalloc.so")
+    ap.add_argument("--shim", default="strdup_shim.so", help="built from bench/strdup_shim.c")
     ap.add_argument("--memtier", default="memtier_benchmark")
+    ap.add_argument("--mongod", help="mongod built with --allocator=system")
+    ap.add_argument("--mongod-stock", help="released mongod")
     ap.add_argument("--apps", default=",".join(APPS))
     ap.add_argument("--configs", default=",".join(CONFIGS))
     ap.add_argument("--runs", type=int, default=5)
@@ -333,4 +408,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["_mongo"]:
+        sys.exit(mongo_client(int(sys.argv[2]), sys.argv[3], *map(int, sys.argv[4:7])))
     sys.exit(main())
