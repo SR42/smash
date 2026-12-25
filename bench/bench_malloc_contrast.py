@@ -27,6 +27,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -61,7 +62,8 @@ def parse(line):
     return {k: float(v) for k, v in (x.split("=") for x in line.split())}
 
 
-def one(a, cfg, wl, seed):
+def one(a, cfg, wl, seed, port, lane):
+    pin_server, pin_client = (["taskset", "-c", c] if c else [] for c in lane)
     get, dist, dele = WORKLOADS[wl]
     vdir = a.valkey_je if cfg in ("jemalloc", "pipeline") else a.valkey_libc
     env = {k: v for k, v in os.environ.items() if not k.startswith("SMASH_") and k != "LD_PRELOAD"}
@@ -71,12 +73,12 @@ def one(a, cfg, wl, seed):
             env.update(LD_PRELOAD=os.path.abspath(a.lib), SMASH_METRICS_FILE=metrics)
         log = open(os.path.join(d, "log"), "w+")
         srv = subprocess.Popen(
-            [*a.pin_server.split(), os.path.join(vdir, "valkey-server"), "--port", str(a.port), "--save", "",
+            [*pin_server, os.path.join(vdir, "valkey-server"), "--port", str(port), "--save", "",
              "--appendonly", "no", "--dir", d], env=env, stdout=log, stderr=log)
-        load = [*a.pin_client.split(), a.kv_load, str(a.port)]
+        load = [*pin_client, a.kv_load, str(port)]
         pid = srv.pid
         try:
-            if not wait_port(a.port):
+            if not wait_port(port):
                 raise RuntimeError("server did not start")
             r = {"config": cfg, "workload": wl, "seed": seed}
             f = subprocess.Popen([*load, "fill", str(a.keys), str(a.conns)], stdout=subprocess.PIPE, text=True)
@@ -88,7 +90,7 @@ def one(a, cfg, wl, seed):
             if dele:
                 rng = random.Random(seed)
                 ks = rng.sample(range(a.keys), a.keys * dele // 100)
-                cli = subprocess.run([os.path.join(vdir, "valkey-cli"), "-p", str(a.port), "--pipe"],
+                cli = subprocess.run([os.path.join(vdir, "valkey-cli"), "-p", str(port), "--pipe"],
                                      input="".join(f"DEL rec:{k}\r\n" for k in ks), text=True, capture_output=True)
                 if "errors: 0" not in cli.stdout:
                     raise RuntimeError("delete failed: " + cli.stdout + cli.stderr)
@@ -110,7 +112,7 @@ def one(a, cfg, wl, seed):
             with open(f"/proc/{pid}/maps") as f:
                 if ("libsmash" in f.read()) != (cfg in ("pipeline", "smash")):
                     raise RuntimeError("libsmash presence does not match the config")
-            mem = subprocess.run([os.path.join(vdir, "valkey-cli"), "-p", str(a.port), "INFO", "memory"],
+            mem = subprocess.run([os.path.join(vdir, "valkey-cli"), "-p", str(port), "INFO", "memory"],
                                  capture_output=True, text=True).stdout
             r["mem_allocator"] = next(x.split(":")[1] for x in mem.splitlines() if x.startswith("mem_allocator"))
             if ("jemalloc" in r["mem_allocator"]) != (cfg in ("jemalloc", "pipeline")):
@@ -140,20 +142,37 @@ def main():
     ap.add_argument("--idle", type=int, default=30)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--port", type=int, default=16601)
-    ap.add_argument("--pin-server", default="", help='e.g. "taskset -c 0-3"')
-    ap.add_argument("--pin-client", default="", help='e.g. "taskset -c 4-7"')
+    ap.add_argument("--lanes", default=":", help='runs at a time, as serverCPUs:clientCPUs, e.g. "0-3:4-7 8-11:12-15"')
     ap.add_argument("--json", required=True)
     a = ap.parse_args()
-    res = []
+    # Every repetition is a shuffled block; a free lane takes the next job, so
+    # no configuration is tied to a lane or to a neighbor.
+    jobs = []
     for seed in range(1, a.runs + 1):
-        jobs = [(c, w) for c in a.configs.split(",") for w in a.workloads.split(",")]
-        random.Random(seed).shuffle(jobs)
-        for c, w in jobs:
-            r = one(a, c, w, seed)
-            res.append(r)
-            print({k: round(v, 1) if isinstance(v, float) else v for k, v in r.items() if k != "metrics"}, flush=True)
-            with open(a.json, "w") as f:
-                json.dump({"args": vars(a), "results": res}, f, indent=1)
+        block = [(c, w, seed) for c in a.configs.split(",") for w in a.workloads.split(",")]
+        random.Random(seed).shuffle(block)
+        jobs += block
+    res, todo, lock = [], iter(jobs), threading.Lock()
+
+    def worker(n, lane):
+        while True:
+            with lock:
+                job = next(todo, None)
+            if job is None:
+                return
+            r = {**one(a, *job, a.port + n, lane), "lane": n}
+            with lock:
+                res.append(r)
+                print({k: round(v, 1) if isinstance(v, float) else v for k, v in r.items() if k != "metrics"},
+                      flush=True)
+                with open(a.json, "w") as f:
+                    json.dump({"args": vars(a), "results": res}, f, indent=1)
+
+    ts = [threading.Thread(target=worker, args=(n, tuple(x.split(":")))) for n, x in enumerate(a.lanes.split())]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
     cols = ("serve_mb", "idle_mb", "peak_mb", "ops_s", "p50_us", "p99_us", "p999_us", "cpu_us_op")
     print("\nmedians\n" + f"{'workload':12s} {'config':9s} n " + " ".join(f"{c:>9s}" for c in cols))
     for w in a.workloads.split(","):
