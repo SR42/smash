@@ -101,6 +101,8 @@ REQUIRED = [
      r"test_trim_handoff(_off|_oversub)?", "all", 3),
     ("Chunked trim: candidate pages, split-remainder headers, stale walk cursor (data corruption)",
      r"(test_trim_stress|test_store_freelist_single_hold)", "all", 2),
+    ("Fault pairs from two call sites (Redis hash entry + key) taken for a sequential stream: useless prefetch",
+     r"test_prefetch", "all", 1),
 ]
 
 # A test output line that means "this case did not exercise its subject".
