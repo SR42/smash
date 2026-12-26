@@ -172,6 +172,30 @@ def fill_memcached(port, n, rich):
     s.close()
 
 
+def fill_redis(port, n, size, rich):
+    """redis-benchmark's key names, in key order, a different value for each key:
+    JSON records of about size bytes, or its random characters."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    rng = random.Random(7)
+    tr = bytes(48 + (i & 63) for i in range(256))
+    for lo in range(0, n, 500):
+        out = []
+        for i in range(lo, min(n, lo + 500)):
+            if not rich:
+                v = rng.randbytes(size).translate(tr)
+            elif size >= 500:
+                v = record(rng, i).encode()
+            else:
+                v = (f'{{"id":{i},"st":"{rng.choice(WORDS)}","who":"{rng.choice(WORDS)}","ts":{1700000000 + rng.randrange(90000000)},'
+                     f'"amt":{rng.randrange(10**8) / 100}}}').encode()
+            out.append(b"*3\r\n$3\r\nSET\r\n$16\r\nkey:%012d\r\n$%d\r\n%s\r\n" % (i, len(v), v))
+        s.sendall(b"".join(out))
+        got = 0
+        while got < 5 * len(out):
+            got += len(s.recv(65536))
+    s.close()
+
+
 def mc_stats(port):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
         s.sendall(b"stats\r\n")
@@ -228,6 +252,11 @@ def mongo_client(port, op, lo, hi, secs):
 
 def server(a, app, pins, port, env, libs, d):
     pin_s, pin_c = pins
+    num = re.findall(r"redis-(\d+)", app)
+    VAL = int(num[0]) if num else 2000
+    if num := re.findall(r"json(\d+)", app):
+        VAL = int(num[0])
+    KEYS = 200000 if VAL == 2000 else 500000 if VAL == 500 else 2000000
     bins, kind = f"{a.build}/bench/deps/bin", app.split("-")[0]
     if kind == "memcached":
         cmd = [f"{bins}/memcached", "-p", str(port), "-m", "1024", "-l", "127.0.0.1"]
@@ -256,7 +285,7 @@ def server(a, app, pins, port, env, libs, d):
         def rbench(test, n, keys):
             """(requests/s, p50 us, p99 us) from the server's own benchmark tool."""
             o = subprocess.run([*pin_c, f"{bins}/{kind}-benchmark", "-p", str(port), "-c", "50", "--threads", "4",
-                                "-n", str(n), "-d", "2000", "-r", str(keys), "-t", test, "--csv"],
+                                "-n", str(n), "-d", str(VAL), "-r", str(keys), "-t", test, "--csv"],
                                capture_output=True, text=True, check=True).stdout
             row = list(csv.DictReader(o[o.index('"test"'):].splitlines()))[0]
             return float(row["rps"]), 1000 * float(row["p50_latency_ms"]), 1000 * float(row["p99_latency_ms"])
@@ -283,8 +312,11 @@ def server(a, app, pins, port, env, libs, d):
             n = 500000
             fill_memcached(port, n, app == "memcached-json")
         else:
-            r["set_ops_s"] = rbench("set", 200000, 200000)[0]
-            if app == "redis-del":
+            if "json" in app or "distinct" in app:
+                fill_redis(port, KEYS, VAL, "json" in app)
+            else:
+                r["set_ops_s"] = rbench("set", KEYS, KEYS)[0]
+            if app.endswith("-del"):
                 n = int(cli("DBSIZE"))
                 for _ in range(100):
                     cli("EVAL", f"for i=1,{n // 200} do redis.call('DEL', redis.call('RANDOMKEY')) end", "0")
@@ -310,9 +342,9 @@ def server(a, app, pins, port, env, libs, d):
             if int(st["get_misses"]) or int(st["evictions"]) or int(st["curr_items"]) != n:
                 raise RuntimeError(f"misses {st['get_misses']} evictions {st['evictions']} items {st['curr_items']}")
         else:
-            r["ops_s"], r["p50_us"], r["p99_us"] = gets(a.serve, 10000)
+            r["ops_s"], r["p50_us"], r["p99_us"] = gets(a.serve, KEYS // 20)
             s.mark("cold")
-            r["cold_ops_s"], r["cold_p50_us"], r["cold_p99_us"] = gets(a.serve, 200000)
+            r["cold_ops_s"], r["cold_p50_us"], r["cold_p99_us"] = gets(a.serve, KEYS)
             s.mark("done")
             r["keys"] = int(cli("DBSIZE"))
         if p.poll() is not None:
