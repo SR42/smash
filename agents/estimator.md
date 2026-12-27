@@ -320,8 +320,8 @@ global page_idle bitmap. The layout walk only reads.
 
 **Classes and what smash would manage** (heuristic, from `/proc/pid/maps`):
 `heap` (brk; glibc small allocations: full mode; large-only only for
-allocations >= 1 MiB), `malloc-arena` (64 MiB-aligned glibc thread arenas:
-full mode only), `anon-mmap` (malloc allocations >= 1 MiB in both modes, or
+allocations >= 64 KiB), `malloc-arena` (64 MiB-aligned glibc thread arenas:
+full mode only), `anon-mmap` (malloc allocations >= 64 KiB in both modes, or
 direct mmaps, which need `SMASH_TRACK_EXTERNAL=1`), `stack` (from each task's
 `/proc/pid/task/*/syscall` stack pointer, else 8 MiB mappings above a guard
 page; never managed). The projection assumes every idle page of a class is

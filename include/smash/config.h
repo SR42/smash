@@ -36,8 +36,7 @@ inline constexpr size_t kMinAlignment = 16;
 // tracking separately. Buckets are bytewise floor(log2(num_pages)) on the
 // span's page count, with the top bucket saturating; eight slots cover [1
 // page, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, >=128 pages]. With
-// kLargeAllocVmThreshold ~= 1 MiB, the meaningful slots are the last three;
-// the lower five just stay empty for most workloads.
+// kLargeAllocVmThreshold = 64 KiB, the meaningful slots are the last four.
 inline constexpr int kNumLargeClasses = 8;
 inline constexpr int kTotalBucketsPerArena = kNumClasses + kNumLargeClasses;
 
@@ -735,14 +734,24 @@ inline constexpr int kChunkSize = 1 << kChunkBits;   // pages per chunk
 
 // ── Large allocation compression ────────────────────────────────────────────
 // Only large allocations >= this size are placed in the VmRegion for
-// compression tracking.  Smaller "large" allocs (16KB–256KB) are typically
-// internal engine buffers accessed frequently; compressing them causes
-// decompression storms when they're needed again.
+// compression tracking; smaller ones are direct mappings the compressor never
+// sees. Measured on Graviton4 (uffd): 64 KiB instead of 1 MiB cut MongoDB's
+// serving RSS 38% (most of its live bytes are in 64-256 KiB blocks) at the same
+// throughput; 128 KiB gained nothing; 17 KiB gained no more and cost Redis and
+// Valkey 3-4% throughput (short-lived 17-32 KiB buffers).
+// SMASH_LARGE_VM_KB=N overrides it at run time.
 #ifndef SMASH_LARGE_ALLOC_VM_THRESHOLD
-inline constexpr size_t kLargeAllocVmThreshold = 1024 * 1024;  // 1 MB
+inline constexpr size_t kLargeAllocVmThreshold = 64 * 1024;
 #else
 inline constexpr size_t kLargeAllocVmThreshold = SMASH_LARGE_ALLOC_VM_THRESHOLD;
 #endif
+inline size_t largeAllocVmThreshold() {
+    static const size_t t = [] {
+        const char* e = std::getenv("SMASH_LARGE_VM_KB");
+        return e && std::atol(e) > 0 ? static_cast<size_t>(std::atol(e)) << 10 : kLargeAllocVmThreshold;
+    }();
+    return t;
+}
 
 // ── Virtual memory region ────────────────────────────────────────────────────
 // Compile-time max. The runtime size is read from SMASH_VM_GIB at startup

@@ -14,7 +14,7 @@
 //   SMASH_DEFER_PHASES_MS=0
 //
 // Allocation mix (identical in both modes):
-//   - LARGE chunks (2 MiB each, >= kLargeAllocVmThreshold = 1 MiB) — these go
+//   - LARGE chunks (2 MiB each, >= kLargeAllocVmThreshold) — these go
 //     through smash's LargeAlloc -> compressible VmRegion in BOTH modes, so
 //     compressed>0 holds regardless of mode. (Sub-1 MiB large-allocs would
 //     fall to direct mmap and not compress, so the chunk size is deliberate.)
