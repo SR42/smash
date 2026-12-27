@@ -1487,9 +1487,9 @@ private:
     }
 
     // Release hook: called by slab when freeing spans that may be compressed
-    static void releaseHook(size_t page_idx, size_t page_count, void* ctx) {
+    static bool releaseHook(size_t page_idx, size_t page_count, void* ctx) {
         auto* self = static_cast<SmashHeap*>(ctx);
-        self->compressor_.releaseCompressedPages(page_idx, page_count);
+        return self->compressor_.releaseCompressedPages(page_idx, page_count);
     }
 
     void startCompression() {
