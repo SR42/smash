@@ -247,6 +247,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "LD_PRELOAD=$<TARGET_FILE:smash>"
       $<TARGET_FILE:test_cxx_operators>
   )
+  # Each operator new passes its caller's address to arena routing.
+  add_executable(operator_new_routing_test operator_new_routing_test.cpp)
+  set_target_properties(operator_new_routing_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(operator_new_routing_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(
+    NAME test_operator_new_routing
+    COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_CPU_ARENA=0"
+      $<TARGET_FILE:operator_new_routing_test>
+  )
+  set_tests_properties(test_operator_new_routing PROPERTIES TIMEOUT 30)
 endif()
 
 # External-mapping test: exercises the mmap / Mach VM interposers under

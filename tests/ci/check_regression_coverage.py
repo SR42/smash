@@ -93,6 +93,8 @@ REQUIRED = [
     ("#144 RSS_PARTS scan", r"test_rss_parts_external", "all", 1),
     ("#141 TE auto", r"test_te_auto.*", "macos", 2),
     ("#141 TE auto", r"test_te_auto.*", "linux", 4),
+    ("Linux operator new did not record its caller: one arena for every C++ new, or the system allocator",
+     r"test_operator_new_routing", "linux", 1),
     ("soak", r"test_soak(_large_only)?", "all", 2),
     ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
     ("CompressStore first-fit free-list walk under recompression churn (45% of Unbound's CPU)",
