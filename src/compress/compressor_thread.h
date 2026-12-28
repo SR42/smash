@@ -529,17 +529,10 @@ class CompressorThread {
         if (mig_bits_) mig_bits_[i >> 6].fetch_or(1ULL << (i & 63), std::memory_order_relaxed);
     }
 
-    // Adaptive idle wait (SMASH_ADAPTIVE_COLD=1). The cold threshold shrinks
-    // as the uncompressed resident heap grows: the memory a fixed wait
-    // costs scales with the heap, so a big heap compresses sooner, while a
-    // small one keeps the configured floor.  floor = clamp(base * ref /
-    // resident, kAdaptiveMinTicks, base), ref = SMASH_ADAPTIVE_COLD_REF_MB
-    // (default 64).  `resident` is ACTIVE/ACTIVE_MONITORING pages counted by
-    // phase 1 the tick before, so as compression shrinks the resident set
-    // the wait lengthens again and the hot working set is left alone.
+    // ACTIVE/ACTIVE_MONITORING pages counted by the last phase 1.
     std::atomic<size_t> p1_resident_acc_{0};
     size_t resident_pages_last_ = 0;
-    static constexpr uint32_t kAdaptiveMinTicks = 2;
+    static constexpr uint32_t kCgroupMinTicks = 2;  // SMASH_CGROUP_EARLY's shortest cold floor
     // Migration probing (SMASH_MIGRATE_PROBE_PCT, default 0 = off). A page
     // holding a few hot objects among many cold ones never goes cold, so it
     // is never compressed and smash_migrate_hint() never fires for it. Each
@@ -1991,20 +1984,11 @@ private:
         if (probe_level_[i] < 6) ++probe_level_[i];
         probe_skip_[i] = static_cast<uint8_t>((1u << probe_level_[i]) - 1);
     }
-    size_t adaptive_ref_pages_ = 0;  // 0 = off; set in init()
-    // SMASH_MAX_FAULT_RATE (safety.h HealthMonitor) then scales the result:
+    // SMASH_MAX_FAULT_RATE (safety.h HealthMonitor) scales the cold floor:
     // while refaults exceed the budget the multiplier doubles each tick, and
     // decays by 1/8 per tick once they are under half the budget.
     uint32_t effectiveColdFloor(uint32_t base) const {
-        return safety::HealthMonitor::scaleFloor(adaptiveColdFloor(base), health_.multX256());
-    }
-    uint32_t adaptiveColdFloor(uint32_t base) const {
-        const size_t ref_pages = adaptive_ref_pages_;
-        if (ref_pages == 0 || base <= kAdaptiveMinTicks) return base;
-        const size_t res = resident_pages_last_;
-        if (res <= ref_pages) return base;
-        const uint64_t f = static_cast<uint64_t>(base) * ref_pages / res;
-        return f < kAdaptiveMinTicks ? kAdaptiveMinTicks : static_cast<uint32_t>(f);
+        return safety::HealthMonitor::scaleFloor(base, health_.multX256());
     }
 
     // Per-page tier marker for tiered recompression.  0 = no blob (page in
@@ -9748,11 +9732,6 @@ public:
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
         }
         initPrefetchPolicy(max_pages);
-        if (const char* on = std::getenv("SMASH_ADAPTIVE_COLD"); on && std::atoi(on) != 0) {
-            const char* r = std::getenv("SMASH_ADAPTIVE_COLD_REF_MB");
-            const long mb = r ? std::atol(r) : 64;
-            adaptive_ref_pages_ = static_cast<size_t>(mb > 0 ? mb : 64) * 1024 * 1024 / kPageSize;
-        }
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
         mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
         recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
@@ -10166,7 +10145,7 @@ public:
         cg_last_ = cg_mon_.sample();
         const uint32_t base = ROIConfig::instance().cold_ticks_floor;
         cgroup::Decision d = cgroup::decide(cg_last_, cg_params_, cg_level_, &cg_hold_,
-                                            base, kAdaptiveMinTicks);
+                                            base, kCgroupMinTicks);
         if (!cfg_cgroup_warm_) d.keep_warm = d.warm_between_ticks = false;
         if (!cfg_cgroup_early_) d.cold_floor = 0;
         cg_level_ = d.level;
