@@ -1518,10 +1518,26 @@ struct SmashFastRedirect : SmashRedirect {
     // where the linker put them was 8 ns of a 64 KiB malloc+free pair (36.3
     // ns with the two 48 and 32 bytes into a line, 43.6 at 32 and 16, 35.3
     // at 0 and 0; agents/performance.md, "Large-block entries on a line").
+    //
+    // Both look at g_large_only_direct first: here, and not in the lean
+    // entries, whose code in full mode stays what it was. What they hand over
+    // is what mallocSlow and freeSlow would, and those look at the same things
+    // in the same order; the window is the early arena's (SmashRedirect).
     [[gnu::noinline]] __attribute__((aligned(64))) static void* mallocFull(size_t sz) {
+        using namespace smash;
+        if (const LargeOnlyDirect* d = g_large_only_direct.load(std::memory_order_acquire);
+            d && sz - 1 < d->max && !early::inWindow())
+            return g_system_alloc.malloc(sz);
         return SmashRedirect::malloc(sz);
     }
-    [[gnu::noinline]] __attribute__((aligned(64))) static void freeFull(void* p) { SmashRedirect::free(p); }
+    [[gnu::noinline]] __attribute__((aligned(64))) static void freeFull(void* p) {
+        using namespace smash;
+        if (const LargeOnlyDirect* d = g_large_only_direct.load(std::memory_order_acquire);
+            d && p && !d->page_map->get(reinterpret_cast<uintptr_t>(p)) && !early::owns(p) &&
+            !BootstrapAlloc::instance().owns(p))
+            return g_system_alloc.free(p);
+        SmashRedirect::free(p);
+    }
 
     // SmashHeap::noteBlockOnHeldPages for a block the lean malloc handed out
     // (see there): each page under the block must be vouched for by its
@@ -1923,6 +1939,14 @@ extern "C" __attribute__((visibility("default")))
 int smash_page_info(const void* ptr, int* state, int* cold, int* recompress) {
     auto* heap = SmashRedirect::getHeap();
     return heap && heap->pageInfo(ptr, state, cold, recompress) ? 0 : -1;
+}
+
+// Diagnostic / test hook (not public API): the largest block that goes straight
+// to the system allocator (SMASH_LARGE_ONLY_DIRECT), 0 while none does.
+extern "C" __attribute__((visibility("default")))
+size_t smash_large_only_direct_max(void) {
+    const auto* d = smash::g_large_only_direct.load(std::memory_order_acquire);
+    return d ? d->max : 0;
 }
 
 // Diagnostic / test hook (not public API): bytes held dirty in sub-arenas now

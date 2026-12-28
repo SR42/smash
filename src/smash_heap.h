@@ -464,6 +464,20 @@ inline bool largeOnlySystemSize(size_t size) {
     return size <= largeAllocVmThreshold() - kPageSize;
 }
 
+// Large-only mode's short way to the system allocator, for the blocks that
+// are the system allocator's anyway (SMASH_LARGE_ONLY_DIRECT=1). There is no
+// g_fast_tc in this mode, so every small malloc and free takes the full path,
+// with its look at each mode and diagnostic: 25 ns a pair where glibc takes
+// 12. Null means take the full path. Published by the first such allocation
+// that took it (SmashHeap::publishLargeOnlyDirect()), when all that a call
+// would have to look at has been decided for good; taken back in a fork child
+// until its compressor has been started again.
+struct LargeOnlyDirect {
+    size_t max = 0;                      // no larger block goes this way
+    const PageMap* page_map = nullptr;   // the blocks that are smash's
+};
+inline constinit std::atomic<const LargeOnlyDirect*> g_large_only_direct{nullptr};
+
 // One-shot cache of "full mode" (= not compress-only, not large-only, no
 // eager-zero, not passthrough).  If any of those env-var modes is on, the
 // malloc fast path has to bypass to the slow path; if none, the fast path
@@ -1615,6 +1629,13 @@ private:
     // allocation restarted it). Pages go cold over seconds, so a child that
     // lives loses nothing by the delay.
     static constexpr uint64_t kForkRespawnDelayNs = 100'000'000;
+    // SMASH_LARGE_ONLY_DIRECT (publishLargeOnlyDirect()). The interposed
+    // heap's only: it is what the entries that read the pointer serve.
+    const bool large_only_direct_on_ = [] {
+        const char* v = std::getenv("SMASH_LARGE_ONLY_DIRECT");
+        return v && v[0] == '1';
+    }();
+    LargeOnlyDirect large_only_direct_{};   // written by the constructor alone
     // SMASH_LARGE_STAGGER (allocateLarge()).
     const bool large_stagger_ = [] {
         const char* v = std::getenv("SMASH_LARGE_STAGGER");
@@ -1692,6 +1713,17 @@ private:
         if (!fork_respawn_pending_.exchange(false, std::memory_order_acq_rel)) return;
         startCompression();   // nothing if a thread's threadInit already did
         if (ThreadCache* tc = currentThreadCache(); tc && leanEntriesAllowed()) g_fast_tc = tc;
+    }
+
+    // Open the short way (g_large_only_direct). Called with the mode known to
+    // be large-only, not passthrough and not compress-only. Not while a fork
+    // child waits for its compressor, which only the full path starts, and
+    // not with a diagnostic that has to see every free.
+    [[gnu::noinline, gnu::cold]] void publishLargeOnlyDirect() {
+        if (!g_system_alloc.malloc || !g_system_alloc.free || freeDiagnosticsActive() ||
+            fork_respawn_pending_.load(std::memory_order_relaxed))
+            return;
+        g_large_only_direct.store(&large_only_direct_, std::memory_order_release);
     }
 
     // Whether `ra` is code of libc's or of the dynamic loader's, by the
@@ -1856,6 +1888,7 @@ public:
         // This thread, the child's only one, allocates through malloc()
         // until respawnAfterFork() opens the lean entries again.
         g_fast_tc = nullptr;
+        g_large_only_direct.store(nullptr, std::memory_order_relaxed);
     }
 
     // Stop compressor and drain compressed pages back to PROT_RW. Called
@@ -2145,6 +2178,14 @@ public:
                                 releaseHook, this);
         }
         log_time("large_alloc_init");
+        if (large_only_direct_on_) {
+            // Every size up to `max` is a largeOnlySystemSize(): the threshold,
+            // and the band above it where the two meet.
+            size_t max = largeOnlyThreshold();
+            if (max >= kMaxSmallSize && !midBinsEnabled() && max < largeAllocVmThreshold() - kPageSize)
+                max = largeAllocVmThreshold() - kPageSize;
+            large_only_direct_ = {max, &page_map_};
+        }
         log_time("TOTAL_CONSTRUCTOR");
     }
 
@@ -2331,6 +2372,8 @@ public:
             // Lazy-resolve system malloc if not done yet (can happen during
             // very early init before our constructor runs).
             if (!g_system_alloc.malloc) g_system_alloc.resolve();
+            if (large_only_direct_on_ && !g_large_only_direct.load(std::memory_order_relaxed)) [[unlikely]]
+                publishLargeOnlyDirect();
             if (g_system_alloc.malloc) return g_system_alloc.malloc(size);
             // If system malloc couldn't be resolved (during very early init before
             // dlsym is available), fall through to smash's slab allocator.

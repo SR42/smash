@@ -154,6 +154,7 @@
     smash_blob_usage;
     smash_subarena_info;
     smash_shared_arena_info;
+    smash_large_only_direct_max;
 
     # Public NUMA allocation API (include/smash/smash.h).
     malloc_numa;

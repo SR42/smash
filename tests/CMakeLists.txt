@@ -1507,6 +1507,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         TIMEOUT 90)
     endforeach()
   endforeach()
+  # With the short way to the system allocator open in the parent: only the
+  # full path starts the child's compressor.
+  foreach(how nothread short libc)
+    smash_add_preload_test(test_fork_child_compressor_${how}_direct fork_child_compressor_test
+      ARGS ${how}
+      ENV "SMASH_LARGE_ONLY=1" "SMASH_LARGE_ONLY_DIRECT=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
+      TIMEOUT 90)
+  endforeach()
 endif()
 
 # A fault smash declines is handled on the faulting thread only (from upstream
@@ -2938,6 +2946,25 @@ if(NOT APPLE)
     $<TARGET_FILE:large_only_band_test>)
   set_tests_properties(test_large_only_band test_large_only_band_subarenas test_large_only_band_mid_bins
     test_large_only_band_threshold test_large_only_band_full PROPERTIES TIMEOUT 60)
+
+  # The short way to the system allocator (SMASH_LARGE_ONLY_DIRECT,
+  # tests/large_only_direct_test.cpp): the argument is the largest block that
+  # may go it, 0 where the full path must stay in charge.
+  add_executable(large_only_direct_test large_only_direct_test.cpp)
+  set_target_properties(large_only_direct_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(large_only_direct_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_large_only_direct large_only_direct_test ARGS band
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_LARGE_ONLY_DIRECT=1" TIMEOUT 60)
+  smash_add_preload_test(test_large_only_direct_threshold large_only_direct_test ARGS 4096
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_LARGE_ONLY_DIRECT=1" "SMASH_LARGE_ONLY_THRESHOLD=4096" TIMEOUT 60)
+  smash_add_preload_test(test_large_only_direct_mid_bins large_only_direct_test ARGS 16384
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_LARGE_ONLY_DIRECT=1" "SMASH_MID_BINS=1" TIMEOUT 60)
+  smash_add_preload_test(test_large_only_direct_unset large_only_direct_test ARGS 0
+    ENV "SMASH_LARGE_ONLY=1" TIMEOUT 60)
+  smash_add_preload_test(test_large_only_direct_full large_only_direct_test ARGS 0
+    ENV "SMASH_LARGE_ONLY=0" "SMASH_LARGE_ONLY_DIRECT=1" TIMEOUT 60)
+  smash_add_preload_test(test_large_only_direct_trace large_only_direct_test ARGS 0
+    ENV "SMASH_LARGE_ONLY=1" "SMASH_LARGE_ONLY_DIRECT=1" "SMASH_COUNT_FREE=1" TIMEOUT 60)
 
   add_executable(realloc_test realloc_test.cpp)
   target_link_libraries(realloc_test PRIVATE ${CMAKE_DL_LIBS})

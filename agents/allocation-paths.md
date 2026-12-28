@@ -449,6 +449,15 @@ For applications with their own small-object allocator (e.g., Python 3.13+ uses 
 - `free(ptr)` checks `page_map_`; non-Smash pointers forwarded to system free
 - `getSize(ptr)` checks `page_map_` first (returns Smash size class or `span->large_size`); falls back to system `malloc_size`/`malloc_usable_size` only for non-Smash pointers
 
+### The short way to the system allocator (`SMASH_LARGE_ONLY_DIRECT=1`, 2026-12-28)
+
+Opt-in. The lean entries need `g_fast_tc`, which large-only mode never publishes, so every small `malloc` and `free` of this mode takes the full path (`mallocSlow`, `freeSlow`) with its look at each mode, diagnostic and early allocator, and only then reaches the system allocator. With the variable, `mallocFull` and `freeFull` look at `g_large_only_direct` first and hand the block over themselves. Numbers in [performance.md](performance.md), "Large-only mode's small blocks".
+
+- **It decides nothing new.** `max` is the largest size for which every size up to it is `largeOnlySystemSize()`: `SMASH_LARGE_ONLY_THRESHOLD`, and the band up to one page below the compressible sizes where that begins at the threshold (not with `SMASH_MID_BINS=1`, not with a threshold below 16 KiB). A pointer is freed this way only if the page map does not know it and neither the early arena nor the bootstrap allocator owns it, `freeSlow`'s own questions in its order.
+- **It opens late and closes in a fork child.** The first allocation that took the full path to the system allocator publishes it (`publishLargeOnlyDirect()`): the allocator is resolved then, and passthrough and compress-only mode are ruled out. `SMASH_COUNT_FREE` and `SMASH_TRACE_FOREIGN_FREE` keep it closed, they have to see every free. `resetForFork()` closes it, and it stays closed while `fork_respawn_pending_` is set, because only the full path starts a child's compressor.
+- The look is in `mallocFull`/`freeFull` and not in the lean entries, so `xxmalloc` and `xxfree` keep their instructions (compared with `objdump`), and full mode pays one load on the path past the small sizes.
+- `calloc`, `realloc` and the aligned entries keep the full path.
+
 ### Resolving original system malloc on macOS
 
 On macOS, `dlsym(RTLD_NEXT, "malloc")` returns the interposed wrapper — DYLD interposition is truly global and cannot be bypassed via dlsym (even `dlopen("libsystem_malloc.dylib") + dlsym` returns the wrapper). To get the real system malloc, `SystemAllocFns::findOriginal()` scans the `__interpose` Mach-O section at runtime. On ARM64e (Apple Silicon), this section lives in `__AUTH_CONST` (not `__DATA`) due to pointer authentication. Each entry is `{replacement, original}` — match by replacement address, read the original.

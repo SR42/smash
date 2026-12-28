@@ -2269,3 +2269,30 @@ catches before believing its result.
 
 The gain is for loops over several arrays. With the compressor on, the rest of
 the cost (faults, compression, memory handed back and taken again) is as it was.
+
+## Large-only mode's small blocks (2026-12-28)
+
+In large-only mode a small block took smash's full path on the way to the
+system allocator, both ways. `SMASH_LARGE_ONLY_DIRECT=1` shortens it
+([allocation-paths.md](allocation-paths.md)). One thread, 4096 live blocks of 16
+to 143 bytes, a random one freed and allocated again, two runs each (Zen 3):
+
+| | ns per `free` + `malloc` |
+|---|---|
+| glibc | 12.4, 12.1 |
+| large-only | 25.8, 26.0 |
+| large-only, `SMASH_LARGE_ONLY_DIRECT=1` | 16.4, 16.4 |
+| full mode, for comparison (before the change 8.8, 9.0) | 9.0, 9.1 |
+
+OpenFOAM's `snappyHexMesh` on the motorBike case, which allocates many small
+lists; compressor off, two rounds in opposite order, on the VM of the section
+above:
+
+| | wall | against glibc |
+|---|---|---|
+| glibc, huge pages | 114.3 s | |
+| large-only | 118.3 s | +3.3, +3.7 % |
+| large-only, `SMASH_LARGE_ONLY_DIRECT=1` | 115.5 s | +0.5, +1.5 % |
+
+All six runs print the same mesh and quality figures. What is left above glibc
+is the way through the preloaded entries and the look at the page map.
