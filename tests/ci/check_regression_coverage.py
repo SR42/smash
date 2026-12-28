@@ -56,6 +56,8 @@ REQUIRED = [
     ("Syscall guard: write-touch of a pinned PROT_READ page whose settle failed gave a page freed and "
      "decommitted in the window a hidden frame", r"test_guard_settle_retry_.*", "linux", 7),
     ("Syscall guard: quick scan of write() data agrees with a word-by-word loop", r"test_sysguard_scan", "all", 1),
+    ("Smash behind another malloc: strdup & co. freed by the other allocator; fork() lock-order deadlock",
+     r"test_foreign_malloc_(strings|fork)_te[01]", "linux", 4),
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
      r"test_symbol_versions", "linux", 1),
     ("Lazily resolved wrappers: ENOSYS on concurrent first calls", r"test_lazy_resolve_race", "linux", 1),
@@ -94,6 +96,8 @@ REQUIRED = [
     ("#144 RSS_PARTS scan", r"test_rss_parts_external", "all", 1),
     ("#141 TE auto", r"test_te_auto.*", "macos", 2),
     ("#141 TE auto", r"test_te_auto.*", "linux", 4),
+    ("Linux operator new did not record its caller: one arena for every C++ new, or the system allocator",
+     r"test_operator_new_routing", "linux", 1),
     ("soak", r"test_soak(_large_only)?", "all", 2),
     ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
     ("CompressStore first-fit free-list walk under recompression churn (45% of Unbound's CPU)",

@@ -247,6 +247,41 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "LD_PRELOAD=$<TARGET_FILE:smash>"
       $<TARGET_FILE:test_cxx_operators>
   )
+  # Each operator new passes its caller's address to arena routing.
+  add_executable(operator_new_routing_test operator_new_routing_test.cpp)
+  set_target_properties(operator_new_routing_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(operator_new_routing_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(
+    NAME test_operator_new_routing
+    COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_CPU_ARENA=0"
+      $<TARGET_FILE:operator_new_routing_test>
+  )
+  set_tests_properties(test_operator_new_routing PROPERTIES TIMEOUT 30)
+endif()
+
+# libsmash behind another malloc replacement (src/linux_foreign_malloc.cpp):
+# strdup & co. must allocate from the malloc that frees them, and fork() must
+# not deadlock with that allocator's fork handlers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  enable_language(C)
+  add_library(foreign_malloc SHARED foreign_malloc_lib.c)
+  target_compile_options(foreign_malloc PRIVATE -O2 -fno-builtin)
+  set_target_properties(foreign_malloc PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc PRIVATE pthread)
+  add_executable(foreign_malloc_test foreign_malloc_test.c)
+  target_compile_options(foreign_malloc_test PRIVATE -fno-builtin)
+  set_target_properties(foreign_malloc_test PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc_test PRIVATE pthread dl)
+  foreach(_fm_case strings fork)
+    foreach(_fm_te 0 1)
+      add_test(NAME test_foreign_malloc_${_fm_case}_te${_fm_te}
+        COMMAND ${CMAKE_COMMAND} -E env "SMASH_TRACK_EXTERNAL=${_fm_te}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1" "LD_PRELOAD=$<TARGET_FILE:foreign_malloc> $<TARGET_FILE:smash>"
+          $<TARGET_FILE:foreign_malloc_test> ${_fm_case})
+      set_tests_properties(test_foreign_malloc_${_fm_case}_te${_fm_te} PROPERTIES TIMEOUT 120)
+    endforeach()
+  endforeach()
 endif()
 
 # The syscall guard's quick scan of write() data agrees with a word-by-word loop.
