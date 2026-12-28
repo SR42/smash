@@ -2235,3 +2235,37 @@ function stays out of line: the tip is level with 20c310e that way.
 
 2 MiB churn, `calloc(4 MiB)`, threadtest, larson and linux-scalability were
 level throughout.
+
+## Where a large block starts (2026-12-28)
+
+A compressible block is a run of whole pages and its pointer the start of the
+run, so every large array of a program has the same low 12 address bits at the
+same index. OpenFOAM's rotorDisk (`simpleFoam`, 10 iterations, one process, a
+4-CPU VM on a Zen 3 host) lost 6 to 8 % to glibc with huge pages with the
+compressor switched off. A sampling profile put about half of that into one
+loop, `lduMatrix::residual` (+49 %), most of the rest into two gradient loops
+and next to nothing into smash. `SMASH_LARGE_STAGGER=1` starts the blocks at 15
+different offsets (`SmashHeap::allocateLarge`,
+[allocation-paths.md](allocation-paths.md)). Compressor off, two rounds in
+opposite order, time against glibc with `glibc.malloc.hugetlb=1`:
+
+| | wall | against glibc | mean RSS |
+|---|---|---|---|
+| glibc, huge pages | 45.0 s | | 1647 MiB |
+| smash | 48.3 s | +8.0, +6.4 % | 1528 |
+| smash, `SMASH_LARGE_STAGGER=1` | 45.5 s | +1.7, +0.5 % | 1533 |
+
+smash with `SMASH_SUBARENAS=1 SMASH_THP=1 SMASH_DIRTY_MAX_MIB=1024`. The
+residuals of all six runs are identical.
+
+**Why the offset matters is not established.** The likely reason is a load held
+up by an earlier store whose address has the same low 12 bits. But glibc with
+every block of 1 MiB or more forced onto a page boundary lost only 1.4 % (one
+run), so equal offsets alone do not explain it; what else differs (which
+physical pages, the distance between the blocks) was not separated. A first
+try with that library showed no effect at all, because it did not cover the
+aligned `operator new[]` OpenFOAM's fields come from: count what an interposer
+catches before believing its result.
+
+The gain is for loops over several arrays. With the compressor on, the rest of
+the cost (faults, compression, memory handed back and taken again) is as it was.

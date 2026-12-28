@@ -1615,6 +1615,12 @@ private:
     // allocation restarted it). Pages go cold over seconds, so a child that
     // lives loses nothing by the delay.
     static constexpr uint64_t kForkRespawnDelayNs = 100'000'000;
+    // SMASH_LARGE_STAGGER (allocateLarge()).
+    const bool large_stagger_ = [] {
+        const char* v = std::getenv("SMASH_LARGE_STAGGER");
+        return v && v[0] == '1';
+    }();
+    std::atomic<uint32_t> stagger_turn_{0};
     static uint64_t coarseNs() {
         timespec ts;
 #ifdef CLOCK_MONOTONIC_COARSE
@@ -2385,12 +2391,46 @@ public:
                 return p;
             }
         }
-        void* ptr = large_alloc_.allocate(size, kMinAlignment, arena, zeroed);
+        void* ptr = allocateLarge(size, kMinAlignment, arena, zeroed);
         if (!ptr) [[unlikely]]
             reportAllocFailure("large (VmRegion and direct mmap)", size, 0,
                                vm_region_.rawNextPage(), vm_region_.contigPages());
         if (ptr && isEagerZeroMode()) __builtin_memset(ptr, 0, size);
         return ptr;
+    }
+
+    // SMASH_LARGE_STAGGER=1: a compressible block starts 256 to 3840 bytes
+    // into its first page, the next block somewhere else; every one starts
+    // at 0 without it. The arrays a loop walks together are then not
+    // all at the same offset in their pages, which cost an OpenFOAM solver 6 %
+    // (measured; that a load is held up by an earlier store with the same low
+    // 12 address bits is the likely reason, not an established one:
+    // agents/performance.md, "Where a large block starts").
+    //
+    // The block holds kStaggerReserve bytes more than the caller asked for,
+    // whatever its offset: blocks of one size keep one page count, so a freed
+    // one fits the next. Never offset 0, by which realloc tells a staggered
+    // block from the others. All of them are inside the first page, the only
+    // one a large block's span is recorded for.
+    static constexpr size_t kStaggerStep = 256;
+    static constexpr size_t kStaggerReserve = 4096 - kStaggerStep;
+    static_assert(kStaggerReserve < kPageSize);
+
+    void* allocateLarge(size_t size, size_t alignment, uint8_t arena, bool* zeroed) {
+        if (!large_stagger_ || alignment > kStaggerStep || size < largeAllocVmThreshold() ||
+            size > SIZE_MAX - kStaggerReserve) [[likely]]
+            return large_alloc_.allocate(size, alignment, arena, zeroed);
+        void* base = large_alloc_.allocate(size + kStaggerReserve, alignment, arena, zeroed);
+        if (!base) return nullptr;
+        // The size getSize() answers and realloc() copies is the caller's.
+        const auto addr = reinterpret_cast<uintptr_t>(base);
+        Span* sp = vm_region_.inContigArena(addr) && vm_region_.hasSpanTable()
+            ? vm_region_.getSpan(vm_region_.contigPageIndex(addr))
+            : page_map_.get(addr);
+        sp->large_size = size;
+        // 7 and 15 have no common factor: 15 blocks in a row, 15 offsets.
+        const uint32_t turn = stagger_turn_.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<char*>(base) + (1 + turn % 15 * 7 % 15) * kStaggerStep;
     }
 
     // A small block just handed out is memory the kernel can write (from
@@ -2756,7 +2796,7 @@ public:
 
         uintptr_t caller_ra = appCallerRA();
         uint8_t arena = callsiteArenaForLarge(caller_ra);
-        void* ptr = large_alloc_.allocate(size, alignment, arena);
+        void* ptr = allocateLarge(size, alignment, arena, nullptr);
         if (!ptr) [[unlikely]]
             reportAllocFailure("aligned (direct mmap)", size, alignment,
                                vm_region_.rawNextPage(), vm_region_.contigPages());
@@ -2940,7 +2980,9 @@ public:
         // Every realloc used to be malloc + memcpy + free, so shrinking a
         // 1 GiB block to 512 MiB copied 512 MiB and briefly held 1.5 GiB.
         if (sp->is_large) {
-            if (large_alloc_.resizeInPlace(sp, size)) return old_ptr;
+            // Off the start of its first page: a staggered block.
+            const size_t lead = old_ptr == sp->base ? 0 : kStaggerReserve;
+            if (large_alloc_.resizeInPlace(sp, size, lead)) return old_ptr;
         } else if (size <= old_size && size * 2 > old_size) {
             return old_ptr;
         }

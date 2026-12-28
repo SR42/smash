@@ -373,6 +373,14 @@ sizes above `kMaxSmallSize`, still go to `LargeAlloc` — as does everything in
 large-only mode, where small aligned requests pass through to the system
 allocator (2.1×).
 
+## Where a large block starts (`SMASH_LARGE_STAGGER=1`, opt-in, 2026-12-28)
+
+A large block is a run of whole pages, and the caller's pointer is the start of the run, so all large blocks of a program have the same low 12 address bits at the same index. glibc's do not: its blocks sit behind each other at any multiple of 16. With the variable, `SmashHeap::allocateLarge()` starts a compressible block 256 to 3840 bytes into its first page, 15 offsets in turn. What it is worth: [performance.md](performance.md), "Where a large block starts".
+
+- **The pointer is no longer the span's `base`.** Freeing needs no change (the span is looked up by page and frees its whole run). `realloc` does: `resizeInPlace` is told the bytes the block has beside the caller's (`lead`), or a block grown in place would end 3840 bytes into its neighbour. The offset is never 0, which is how `realloc` tells a staggered block from the others. Every offset is inside the first page, the only page of a large block that is recorded for its span.
+- **Every staggered block holds 3840 bytes more, whatever its offset.** Reserving only the block's own offset gave blocks of one size two different page counts, and a freed run then did not fit the next block. The price is one page for a size that fills its pages (0.4 % of a 1 MiB block), at most one for any other.
+- Not staggered: sizes below `SMASH_LARGE_ALLOC_VM_THRESHOLD`, an alignment above 256, `malloc_numa`. `malloc_usable_size` answers the size asked for, as for every large block.
+
 ## Mid-size bins (`SMASH_MID_BINS=1`, opt-in)
 
 Serves the (16 KiB, 1 MiB) band from size-binned chunks carved out of the arena

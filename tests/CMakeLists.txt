@@ -2963,6 +2963,20 @@ if(NOT APPLE)
   target_link_libraries(realloc_direct_test PRIVATE ${CMAKE_DL_LIBS})
   smash_add_preload_test(test_realloc_direct realloc_direct_test
     ENV "SMASH_LARGE_ONLY=0" TIMEOUT 60)
+
+  # Compressible blocks that start off their page's boundary
+  # (SMASH_LARGE_STAGGER, tests/large_stagger_test.cpp).
+  add_executable(large_stagger_test large_stagger_test.cpp)
+  set_target_properties(large_stagger_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(large_stagger_test PRIVATE ${CMAKE_DL_LIBS})
+  smash_add_preload_test(test_large_stagger large_stagger_test
+    ENV "SMASH_LARGE_STAGGER=1" "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
+  smash_add_preload_test(test_large_stagger_large_only large_stagger_test
+    ENV "SMASH_LARGE_STAGGER=1" "SMASH_LARGE_ONLY=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
+  smash_add_preload_test(test_large_stagger_subarenas large_stagger_test
+    ENV "SMASH_LARGE_STAGGER=1" "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1" "SMASH_COLD_TIMEOUT_SEC=1" TIMEOUT 120)
+  smash_add_preload_test(test_large_stagger_off large_stagger_test
+    ENV "SMASH_LARGE_STAGGER=0" "SMASH_LARGE_ONLY=0" "SMASH_COLD_TIMEOUT_SEC=1" "STAGGER_EXPECT=off" TIMEOUT 120)
 endif()
 
 # exit() leaves the compressed set compressed and the handler installed

@@ -543,9 +543,13 @@ public:
     // the block has just changes its size. False, with nothing changed, when
     // the block cannot be resized where it is: the caller copies, as every
     // realloc of a smash block used to.
-    bool resizeInPlace(Span* span, size_t new_size) {
-        const size_t asked_bytes = roundUp(new_size, kPageSize);
-        if (asked_bytes < new_size || asked_bytes / kPageSize > UINT32_MAX) return false;
+    //
+    // `lead`: what the block has beside the caller's bytes (a staggered
+    // block's kStaggerReserve; SmashHeap::allocateLarge), kept as it was.
+    bool resizeInPlace(Span* span, size_t new_size, size_t lead = 0) {
+        const size_t with_lead = new_size + lead;
+        const size_t asked_bytes = roundUp(with_lead, kPageSize);
+        if (with_lead < new_size || asked_bytes < with_lead || asked_bytes / kPageSize > UINT32_MAX) return false;
         uint32_t new_pages = static_cast<uint32_t>(asked_bytes / kPageSize);
         // A cacheable block keeps its size on the cache's grid: within the
         // grid step the block just changes size, and a resize that moves it

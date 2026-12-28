@@ -20,6 +20,7 @@ Key constants in `include/smash/config.h`:
 
 Runtime environment variables:
 - `SMASH_LARGE_ONLY=1`: Large-only mode — small allocations (≤16KB) pass through to system malloc. Production-supported config for concurrent workloads
+- `SMASH_LARGE_STAGGER=1` (opt-in): a compressible block starts 256 to 3840 bytes into its first page (`SmashHeap::allocateLarge`). See "Where a large block starts" in [allocation-paths.md](allocation-paths.md)
 - `SMASH_DEFER_MADVISE=1`: Default ON. Defers `madvise(MADV_DONTNEED)` to a per-tick sweeper after `SMASH_DEFER_MADVISE_TICKS` quiescent ticks (default 50). Load-bearing for correctness; do not disable in production
 - `SMASH_DEFER_MADVISE_TICKS=N`: Number of ticks (default 50, ≈500 ms) a page must be quiescent before sweeper madvises it
 - `SMASH_MODE=compress_only`: Compress-only mode — track pages without replacing malloc
