@@ -476,6 +476,10 @@ class CompressorThread {
     // a last-page/strict-direction rule never confirms. Guarded by pf_lock_,
     // taken with tryLock only (the fault path never waits on it: contention
     // just means no prefetch this fault).
+    // Two adjacent faults from different buckets are not yet a stream: one
+    // operation that reads two objects from two call sites (a Redis lookup:
+    // hash entry, then key) faults on neighbouring spans every time, at random
+    // places. Such a pair prefetches nothing until a third fault joins it.
     struct PfStream {
         size_t lo = 0, hi = 0;
         uint32_t stamp = 0;  // 0 = empty
@@ -483,7 +487,7 @@ class CompressorThread {
         int8_t last_dir = 0; // direction of the latest range extension
         uint8_t depth = 0;
         uint8_t probe = 0;   // created by a probe fault, not yet credited
-        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault
+        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault (UINT32_MAX: none)
     };
     PfStream pf_streams_[kPrefetchStreams] = {};
     uint32_t pf_clock_ = 0;
@@ -5601,7 +5605,8 @@ private:
     // Returns true if the fault joined a stream (adaptive mode). `bucket` /
     // `probe`: the fault's pfBucketOf() and whether it is a probe (see
     // pf_adj_); a probe that starts a stream is charged a miss now and
-    // credited if the stream later gets a fault.
+    // credited if the next fault to join the stream is from its bucket
+    // (speculation prefetches only within the span).
     bool prefetchWindow(size_t page_idx, int* back, int* fwd,
                         size_t bucket = SIZE_MAX, bool probe = false) {
         *back = *fwd = 0;
@@ -5631,9 +5636,12 @@ private:
         int fwd_n = 0, back_n = 0;
         if (hit >= 0) {
             PfStream& s = pf_streams_[hit];
+            // A page without a bucket (the interior of a large block) matches any.
+            const bool same_bucket = bucket == SIZE_MAX || s.bucket == UINT32_MAX || s.bucket == bucket;
+            const bool pair = s.depth == 0 && !same_bucket;
             if (s.probe) {  // the probe fault was followed by an adjacent one
                 s.probe = 0;
-                if (pf_adj_ && s.bucket < kBucketTableLen) {
+                if (same_bucket && pf_adj_ && s.bucket < kBucketTableLen) {
                     const int a = pf_adj_[s.bucket].load(std::memory_order_relaxed);
                     pf_adj_[s.bucket].store(static_cast<uint8_t>(a + 16 > 255 ? 255 : a + 16),
                                             std::memory_order_relaxed);
@@ -5656,10 +5664,11 @@ private:
             const int holes = static_cast<int>(behind < static_cast<size_t>(w) ? behind : static_cast<size_t>(w));
             if (dir >= 0) { fwd_n = w; back_n = holes; }
             else { back_n = w; fwd_n = holes; }
+            if (pair) { fwd_n = back_n = 0; hit = -1; }
         } else {
             const bool counted = probe && pf_adj_ && bucket < kBucketTableLen;
             pf_streams_[victim] = PfStream{p, p, now, 0, 0, 0, static_cast<uint8_t>(counted),
-                                           counted ? static_cast<uint32_t>(bucket) : UINT32_MAX};
+                                           bucket == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(bucket)};
             if (counted) {  // charge a miss; a later adjacent fault credits it back
                 const int a = pf_adj_[bucket].load(std::memory_order_relaxed);
                 pf_adj_[bucket].store(static_cast<uint8_t>(a - a / 16), std::memory_order_relaxed);
@@ -5751,9 +5760,9 @@ private:
         // nothing and keep measuring that.
         size_t b = SIZE_MAX;
         bool speculating = false, probe = false;
-        if (span && pf_mode_ == PrefetchMode::kAdaptive && pf_adj_) {
+        if (span && pf_mode_ == PrefetchMode::kAdaptive) {
             b = pfBucketOf(span);
-            if (b != SIZE_MAX) {
+            if (b != SIZE_MAX && pf_adj_) {
                 speculating = pf_adj_n_[b].load(std::memory_order_relaxed) >= kPfMinProbes &&
                               pf_adj_[b].load(std::memory_order_relaxed) >= kPfAdjOn;
                 probe = !speculating ||

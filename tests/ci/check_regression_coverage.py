@@ -106,6 +106,8 @@ REQUIRED = [
      r"test_trim_handoff(_off|_oversub)?", "all", 3),
     ("Chunked trim: candidate pages, split-remainder headers, stale walk cursor (data corruption)",
      r"(test_trim_stress|test_store_freelist_single_hold)", "all", 2),
+    ("Fault pairs from two call sites (Redis hash entry + key) taken for a sequential stream: useless prefetch",
+     r"test_prefetch", "all", 1),
     ("No-zeroing ablation builds never reclaimed a page with a freed slot", r"test_ablation_reclaim", "all", 1),
 ]
 
