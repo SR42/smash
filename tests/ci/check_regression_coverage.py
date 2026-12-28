@@ -106,6 +106,7 @@ REQUIRED = [
      r"test_trim_handoff(_off|_oversub)?", "all", 3),
     ("Chunked trim: candidate pages, split-remainder headers, stale walk cursor (data corruption)",
      r"(test_trim_stress|test_store_freelist_single_hold)", "all", 2),
+    ("No-zeroing ablation builds never reclaimed a page with a freed slot", r"test_ablation_reclaim", "all", 1),
 ]
 
 # A test output line that means "this case did not exercise its subject".

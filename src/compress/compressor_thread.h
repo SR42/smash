@@ -3555,7 +3555,9 @@ private:
     bool shadowMatches(const void* page_addr, const void* decompressed, size_t page_idx) {
         alignas(64) unsigned char live[kPageSize];
         __builtin_memcpy(live, page_addr, kPageSize);
+#ifndef SMASH_ABLATION_NO_ZERO_DEFERRED  // the blob then holds stale slots too
         zeroFreeSlots(live, page_idx);
+#endif
         return __builtin_memcmp(live, decompressed, kPageSize) == 0;
     }
 

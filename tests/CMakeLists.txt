@@ -919,6 +919,22 @@ endfunction()
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
 
+# libsmash_noopt (no zeroing of freed slots) must still reclaim pages that have
+# freed slots; see ablation_reclaim_test.cpp.
+add_executable(ablation_reclaim_test ablation_reclaim_test.cpp)
+set_target_properties(ablation_reclaim_test PROPERTIES CXX_STANDARD 20)
+target_compile_options(ablation_reclaim_test PRIVATE -fno-builtin)
+if(APPLE)
+  set(_ablation_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_noopt>" "MallocNanoZone=0")
+else()
+  set(_ablation_preload "LD_PRELOAD=$<TARGET_FILE:smash_noopt>")
+endif()
+add_test(NAME test_ablation_reclaim
+  COMMAND ${CMAKE_COMMAND} -E env ${_ablation_preload}
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_STATS_SIGNAL=1"
+    $<TARGET_FILE:ablation_reclaim_test>)
+set_tests_properties(test_ablation_reclaim PROPERTIES TIMEOUT 90)
+
 # Firefox replace-malloc hook (src/integrations/moz_replace_malloc.inc).
 # moz_replace_host mimics mozjemalloc: the executable defines malloc & co.
 # (so it wins over LD_PRELOAD, as Firefox's does on Linux), routes them through
