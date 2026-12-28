@@ -74,6 +74,7 @@ Dev measurements of the profiles (x86-64 test host, not for results tables) are 
 | `SMASH_DEFER_MADVISE` / `SMASH_DEFER_MADVISE_TICKS` | reclaim | Deferred MADV_DONTNEED sweeper (default on, 50 ticks). Load-bearing for correctness; do not disable in production. |
 | `SMASH_PROMPT_TRIM_MB` | reclaim | Trim the store between ticks once N MB died (off; profile-covered). |
 | `SMASH_TRIM_HANDOFF` | reclaim | `0`: trim() holds each store shard lock for its whole walk (the old single-hold trim). Default: chunked walk with handoff to waiting store/release. |
+| `SMASH_LARGE_VM_KB` | reclaim | Smallest large allocation (KiB) placed in the compressible VmRegion; smaller ones are direct mappings, never compressed. Default 64. |
 | `SMASH_LARGE_CACHE_MB` | reclaim | LargeAlloc block-cache cap, fixed (0 disables). Default: scaled, see `SMASH_LARGE_CACHE_FRAC`. |
 | `SMASH_LARGE_CACHE_FRAC` | reclaim | N: the block-cache cap is max(32 MiB, live large bytes / N), default 1 (#177). |
 | `SMASH_PREFETCH` / `SMASH_PREFETCH_MAX` | faults | Fault prefetch policy: `adaptive` (default; stream-detected, forward, window up to `SMASH_PREFETCH_MAX` pages, default 8), `fixed` (the old ±`kPrefetchWindow` on every fault) or `off`. |

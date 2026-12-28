@@ -246,7 +246,7 @@ Key constants in `include/smash/config.h`:
 - `kMaxCompressorWorkers = 8`: Cap for adaptive worker scaling (Little's Law)
 - `kCompressStoreShards = 8`: CompressStore lock shards
 - `kChunkSize = 64`: Pages per chunk for scan bitmap
-- `kLargeAllocVmThreshold = 1MB`: Only large allocs above this go in VmRegion
+- `kLargeAllocVmThreshold = 64KB`: Only large allocs of at least this size go in VmRegion (`SMASH_LARGE_VM_KB=N` overrides it)
 
 Runtime environment variables (full classified list: [agents/env-vars.md](agents/env-vars.md)):
 - `SMASH_PROFILE=latency|balanced|memory`: Defaults for the expert knobs; explicit variables win

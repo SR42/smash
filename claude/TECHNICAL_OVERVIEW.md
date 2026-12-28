@@ -134,7 +134,7 @@ Thread caches are pooled (`ThreadCachePool`) and recycled across thread lifetime
 
 ### 1.6 Large Allocations
 
-Allocations larger than `kMaxSmallSize` (16 KB) go through `LargeAlloc`. If compression is enabled and the allocation is at least `kLargeAllocVmThreshold` (1 MB), it is placed in the VmRegion so the compressor can track it. Smaller "large" allocations (16 KB -- 1 MB) use direct `mmap` because they tend to be frequently-accessed internal buffers that would cause decompression storms.
+Allocations larger than `kMaxSmallSize` (16 KB) go through `LargeAlloc`. If compression is enabled and the allocation is at least `kLargeAllocVmThreshold` (64 KB; `SMASH_LARGE_VM_KB`), it is placed in the VmRegion so the compressor can track it. Smaller "large" allocations (16 KB -- 64 KB) use direct `mmap`: they are mostly short-lived buffers, and tracking them cost Redis and Valkey throughput without saving memory.
 
 ### 1.7 Page Map
 
@@ -447,7 +447,7 @@ All compile-time constants live in `include/smash/config.h`:
 | `kChunkSize` | 64 | Pages per chunk in scan bitmap |
 | `kZeroOnFree` | true | Enable zero-on-free |
 | `kZeroOnFreeMaxSize` | 128 | Eager zeroing threshold (bytes) |
-| `kLargeAllocVmThreshold` | 1 MB | Minimum large alloc for VmRegion placement |
+| `kLargeAllocVmThreshold` | 64 KB | Minimum large alloc for VmRegion placement |
 | `kVmMaxPages` | 1M | Maximum pages in VmRegion |
 
 ---

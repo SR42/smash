@@ -1666,6 +1666,17 @@ foreach(lo 0 1)
   endif()
   set_tests_properties(${_name} PROPERTIES TIMEOUT 30)
 endforeach()
+# The same with blocks up to 1 MiB outside the VmRegion (the default limit is
+# 64 KiB), so the chain crosses more direct mappings.
+if(APPLE)
+  set(_lr_env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_lr_env "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+add_test(NAME test_large_realloc_vm1024
+  COMMAND ${CMAKE_COMMAND} -E env ${_lr_env} "SMASH_LARGE_ONLY=0" "SMASH_LARGE_VM_KB=1024"
+    $<TARGET_FILE:large_realloc_test>)
+set_tests_properties(test_large_realloc_vm1024 PROPERTIES TIMEOUT 60)
 
 # Syscall EFAULT-retry test: allocates a buffer, forces compression, then
 # issues real syscalls (read/writev/readv) directly on the compressed
