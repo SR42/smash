@@ -3115,6 +3115,15 @@ public:
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.
         if (fork_prepared_.exchange(true, std::memory_order_acq_rel)) return;
+        quiesceForFork();
+        uffdPrepareFork();
+    }
+
+    // No tick runs once this returns, until resumeAfterFork / resetForFork.
+    // Idempotent. Also called on its own, before any other library's fork
+    // handlers: a tick may allocate from another malloc, so it must finish
+    // before that allocator's prepare takes its locks.
+    void quiesceForFork() {
         // seq_cst store + seq_cst load: the Dekker pairing with coordEntry's
         // in_tick_-then-paused_ sequence (see the comment there). Plain
         // release/acquire does NOT forbid the store-load reordering this
@@ -3142,7 +3151,6 @@ public:
             }
             usleep(1000);
         }
-        uffdPrepareFork();
     }
 
     // Resume after fork() in the parent.

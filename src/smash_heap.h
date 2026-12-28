@@ -1573,6 +1573,10 @@ public:
     // version binaries reference: glibc >= 2.34 binaries call
     // pthread_create@GLIBC_2.34 (exported by alloc8's
     // linux_threads_glibc234.cpp). Without it the child never restarted.
+    // Stop the compressor's ticks before a fork; takes no lock.
+    void quiesceForFork() {
+        if (compression_inited_) compressor_.quiesceForFork();
+    }
     void preparePauseForFork() {
         if (!compression_inited_) return;
         compressor_.pauseForFork();

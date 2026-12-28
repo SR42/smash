@@ -1475,6 +1475,16 @@ Not modeled: several threads faulting at once (each fault's frames are on its ow
 
 Regression tests: `tests/signal_chain_cycle_test.cpp` (`test_signal_chain_cycle_{late,late_hotspot,early_hotspot,late_bus}` on both platforms, plus `raw_late{,_hotspot}` on Linux; `_nouffd` variants on Linux; `_nofix_fails` controls with `SMASH_SIGCHAIN_FIX=0`), and `tests/java_crash_report_test.cmake` (`test_java_crash_report_delay{0,5}{,_nofix_fails}`, when a JDK is installed).
 
+## fork() behind another malloc (SmashForkForeign)
+
+`SmashForkForeign.tla`: application threads that take the other allocator's lock and then smash's (its `mmap` under its own lock), a compressor tick that may take the allocator's lock (it creates threads), and the forking thread running prepare handlers in a given order. Checked: `ForkCompletes` (every fork that starts finishes) and `Snapshot` (both locks held by the forking thread, no tick running).
+
+| cfg | prepare order | result |
+|---|---|---|
+| `_smashfirst_buggy` | smash, allocator (before) | `ForkCompletes` violated: the hang in Valkey's startup fork |
+| `_nowait_buggy` | allocator, smash | violated: smash waits for a tick that waits for the allocator |
+| `_fixed` | wait for the tick, allocator, smash (`src/linux_foreign_malloc.cpp`) | holds |
+
 ## The fork gate's bounded slot table (SmashForkGate)
 
 `ForkGate` (src/util/fork_gate.h) has 128 slots. A thread inside a gated section can enter again: `pinWaitPage` holds the gate and calls `pinWaitIndex`, whose `tryEnter` nests; a fault taken inside a section enters from the handler. On master every entry claimed a free slot, and `claim()` waited (sched_yield) while there was none, `tryEnter` included. With 128 threads inside, each about to nest, none could claim and none left. Renaissance akka-uct on HotSpot in classic reclaim (`SMASH_UFFD=0 SMASH_TRACK_EXTERNAL=1`, the x86-64 test host): gdb found exactly 128 threads spinning in the nested claim under `pthread_cond_wait` / `pthread_mutex_lock` pins (`waitpin::GuardN::add`), 309 more in `ForkGate::enter` (pins and faults), and the coordinator spinning in `pinWaitIndex`'s `tryEnter`. The JVM used 195 CPUs, 83% of it system time, with no progress, until the harness killed it.

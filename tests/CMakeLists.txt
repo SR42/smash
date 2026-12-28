@@ -260,6 +260,30 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(test_operator_new_routing PROPERTIES TIMEOUT 30)
 endif()
 
+# libsmash behind another malloc replacement (src/linux_foreign_malloc.cpp):
+# strdup & co. must allocate from the malloc that frees them, and fork() must
+# not deadlock with that allocator's fork handlers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  enable_language(C)
+  add_library(foreign_malloc SHARED foreign_malloc_lib.c)
+  target_compile_options(foreign_malloc PRIVATE -O2 -fno-builtin)
+  set_target_properties(foreign_malloc PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc PRIVATE pthread)
+  add_executable(foreign_malloc_test foreign_malloc_test.c)
+  target_compile_options(foreign_malloc_test PRIVATE -fno-builtin)
+  set_target_properties(foreign_malloc_test PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc_test PRIVATE pthread dl)
+  foreach(_fm_case strings fork)
+    foreach(_fm_te 0 1)
+      add_test(NAME test_foreign_malloc_${_fm_case}_te${_fm_te}
+        COMMAND ${CMAKE_COMMAND} -E env "SMASH_TRACK_EXTERNAL=${_fm_te}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1" "LD_PRELOAD=$<TARGET_FILE:foreign_malloc> $<TARGET_FILE:smash>"
+          $<TARGET_FILE:foreign_malloc_test> ${_fm_case})
+      set_tests_properties(test_foreign_malloc_${_fm_case}_te${_fm_te} PROPERTIES TIMEOUT 120)
+    endforeach()
+  endforeach()
+endif()
+
 # External-mapping test: exercises the mmap / Mach VM interposers under
 # a live compressor. Same DYLD/LD_PRELOAD pattern as test_interpose;
 # requires SMASH_LARGE_ONLY=0 + a short SMASH_COLD_TIMEOUT_SEC so the

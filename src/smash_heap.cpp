@@ -2421,6 +2421,12 @@ void smash_tsd_stats(size_t* allocated, size_t* live, size_t* fallbacks) {
 #endif  // SMASH_USE_TSD
 
 extern "C" {
+// Linux: runs before every other library's prepare handler, with no lock held
+// (src/linux_foreign_malloc.cpp).
+void smash_atfork_quiesce() {
+    auto* heap = SmashRedirect::getHeap();
+    if (heap) heap->quiesceForFork();
+}
 static void smash_atfork_prepare() {
     auto* heap = SmashRedirect::getHeap();
     if (heap) heap->preparePauseForFork();
