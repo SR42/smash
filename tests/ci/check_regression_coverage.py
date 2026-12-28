@@ -110,6 +110,8 @@ REQUIRED = [
      r"(test_trim_stress|test_store_freelist_single_hold)", "all", 2),
     ("Fault pairs from two call sites (Redis hash entry + key) taken for a sequential stream: useless prefetch",
      r"test_prefetch", "all", 1),
+    ("SMASH_VERY_COLD_TICKS=9999 removed the zstd-1 fast tier too: nothing was compressed",
+     r"test_very_cold_off_(full|large_only)", "all", 2),
     ("No-zeroing ablation builds never reclaimed a page with a freed slot", r"test_ablation_reclaim", "all", 1),
 ]
 

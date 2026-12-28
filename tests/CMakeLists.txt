@@ -888,7 +888,7 @@ add_executable(mode_compression_test mode_compression_test.cpp)
 set_target_properties(mode_compression_test PROPERTIES CXX_STANDARD 20)
 
 # add_mode_compression_test(<ctest-name> <SMASH_LARGE_ONLY value>)
-function(add_mode_compression_test test_name large_only)
+function(add_mode_compression_test test_name large_only)  # extra args: VAR=value
   if(APPLE)
     add_test(
       NAME ${test_name}
@@ -899,6 +899,7 @@ function(add_mode_compression_test test_name large_only)
         "SMASH_DEFER_PHASES_MS=0"
         "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_STATS_SIGNAL=1"
+        ${ARGN}
         $<TARGET_FILE:mode_compression_test>
     )
   else()
@@ -910,6 +911,7 @@ function(add_mode_compression_test test_name large_only)
         "SMASH_DEFER_PHASES_MS=0"
         "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_STATS_SIGNAL=1"
+        ${ARGN}
         $<TARGET_FILE:mode_compression_test>
     )
   endif()
@@ -918,6 +920,10 @@ endfunction()
 
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
+# 9999 means "no deep tier"; it used to remove the zstd-1 fast tier as well, so
+# nothing was compressed.
+add_mode_compression_test(test_very_cold_off_full 0 "SMASH_VERY_COLD_TICKS=9999")
+add_mode_compression_test(test_very_cold_off_large_only 1 "SMASH_VERY_COLD_TICKS=9999")
 
 # libsmash_noopt (no zeroing of freed slots) must still reclaim pages that have
 # freed slots; see ablation_reclaim_test.cpp.

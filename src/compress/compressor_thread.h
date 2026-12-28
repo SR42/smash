@@ -5042,7 +5042,8 @@ private:
         // zstd-1 almost always fails it at zstd-9 too — the retry is wasted
         // CPU with no RSS gain (measured: ~32% of rocksdb pages escalate, 0
         // net RSS benefit). Single-tier leaves such pages uncompressed.
-        if (!zero_page && kDeepTierEnabled && is_fast_tier &&
+        // num_profiles == 1: SMASH_VERY_COLD_TICKS=9999 turned the deep tier off.
+        if (!zero_page && kDeepTierEnabled && ROIConfig::instance().num_profiles > 1 && is_fast_tier &&
             (comp_size == 0 || comp_size > static_cast<size_t>(kPageSize * min_ratio))) {
             algo = CompressAlgo::ZSTD;
             zstd_level = kZstdDeepLevel;
