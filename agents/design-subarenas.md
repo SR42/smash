@@ -184,6 +184,7 @@ memory freed by one sub-arena is not stranded there.
 | `SMASH_SUBARENAS_PER_NODE` | one per CPU of the node | sub-arenas per node, 1..64 |
 | `SMASH_DIRTY_DECAY_MS` | 1000 | age at which the purger returns a dirty run to the OS; 0 = next epoch |
 | `SMASH_DIRTY_MAX_MIB` | 256 | dirty bytes per sub-arena before the oldest are purged early |
+| `SMASH_PURGE_UNIT_KIB` | 0 (off) | an aged run gives back whole aligned units of this size only |
 
 ## Resolved (2026-09-24)
 
@@ -316,3 +317,28 @@ A whole-chunk run is not purged early to pool it (the design's "purge whole chun
 preferentially"): that overshoots a cap to nothing, which `test_subarena_on` checks.
 It goes to the pool when the purge reaches its last dirty page.
 
+## Whole units (`SMASH_PURGE_UNIT_KIB`, 2026-12-28)
+
+A short decay is what makes freed memory leave the process while a program is
+still working, and with `SMASH_THP=1` it is what breaks huge pages up: a free
+run rarely starts and ends on a 2 MiB boundary, so every purge splits the huge
+page at each end, under blocks that are in use, and what is allocated there next
+comes back 4 KiB at a time. With a unit of 2 MiB an aged run gives back the
+units inside it, from the first to the last that has a dirty page
+(`dirtyUnits`), and its two ends stay in the map, dirty, with their age. They go
+once a neighbour's free completes their unit.
+
+- **The cap ignores the unit.** What is over `SMASH_DIRTY_MAX_MIB` goes oldest
+  first and to the page. A cap that waited for units would be held over by the
+  pieces for ever, and the purger, which retries every millisecond while a
+  sub-arena is over its cap, would never rest.
+- **Pieces no unit fits in are not collected as victims** while the sub-arena is
+  under its cap. One purge looks at 256 runs; without that, 256 pieces that stay
+  hid every run behind them (`test_purge_unit_crowd`).
+- `all` (the region is full, a stop) and the whole-chunk purge take everything,
+  as before.
+- While pieces are held a sub-arena is never without dirty pages, so every sweep
+  walks its free runs.
+
+What it buys is in [performance.md](performance.md), "Freed memory back in whole
+huge pages".

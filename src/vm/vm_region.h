@@ -1964,6 +1964,30 @@ private:
         }();
         return ms;
     }
+    // SMASH_PURGE_UNIT_KIB, in pages: an aged run gives back only the whole
+    // aligned units inside it, so a purge never splits a huge page. 0 (default):
+    // every page. A power of two, so it divides a chunk; at most a chunk.
+    static size_t purgeUnitPages() {
+        static const size_t pages = [] {
+            const char* v = std::getenv("SMASH_PURGE_UNIT_KIB");
+            const long long kib = v ? std::atoll(v) : 0;
+            if (kib <= 0) return size_t{0};
+            size_t unit = 1;
+            while (unit < kNodeChunkPages && unit * (kPageSize >> 10) < static_cast<size_t>(kib)) unit *= 2;
+            return unit;
+        }();
+        return pages;
+    }
+    // The aligned units inside the free run [start, start + len), from the
+    // first to the last that has a dirty page. False if there is none.
+    static bool dirtyUnits(const PageRunMap& map, size_t start, size_t len, size_t unit,
+                           size_t* lo, size_t* hi) {
+        *lo = (start + unit - 1) / unit * unit;
+        *hi = (start + len) / unit * unit;
+        while (*lo < *hi && map.countDirtyUnlocked(*lo, unit) == 0) *lo += unit;
+        while (*lo < *hi && map.countDirtyUnlocked(*hi - unit, unit) == 0) *hi -= unit;
+        return *lo < *hi;
+    }
     static size_t dirtyMaxPages() {
         static const size_t pages = [] {
             const char* v = std::getenv("SMASH_DIRTY_MAX_MIB");
@@ -2501,9 +2525,15 @@ private:
         const uint32_t now = stampNow();
         const uint64_t decay = dirtyDecayMs();
         const size_t cap = dirtyMaxPages();
+        const size_t unit = all ? 0 : purgeUnitPages();
+        const bool over = sa.dirty_pages > cap;
+        size_t lo = 0, hi = 0;   // the part of a run that goes
         na.map.forEachRunUnlocked(subOwner(s), [&](size_t start, size_t len, uint32_t stamp, size_t dirty) {
             if (n >= kMaxVictims || dirty == 0) return;
             if (whole_chunks_only && len != kNodeChunkPages) return;
+            // Pieces smaller than a unit stay, sweep after sweep: they must not
+            // take the places of runs that have something to give.
+            if (unit && !over && !dirtyUnits(na.map, start, len, unit, &lo, &hi)) return;
             runs[n++] = Victim{start, len, stamp, dirty};
         });
         // Oldest first.
@@ -2513,30 +2543,46 @@ private:
         // Aged runs go whole; beyond the cap, oldest first, and the run that
         // crosses the cap only in part (its end) — freed blocks coalesce, so
         // purging whole runs would overshoot to nothing (16 x 8 MiB freed in
-        // order merge into two 64 MiB runs against a 32 MiB cap).
+        // order merge into two 64 MiB runs against a 32 MiB cap). With a purge
+        // unit an aged run gives up its whole units only, but the cap still
+        // holds to the page: what is over it goes first, whatever its shape,
+        // or pieces no unit fits in would keep the sub-arena over it for ever.
         size_t keep_pages = sa.dirty_pages;
         size_t removed = 0;
         for (size_t i = 0; i < n; ++i) {
-            const bool aged = static_cast<uint32_t>(now - runs[i].stamp) >= decay;
-            size_t purge = 0;   // dirty pages this run gives up
-            if (all || aged) purge = runs[i].dirty;
-            else if (keep_pages > cap) purge = keep_pages - cap < runs[i].dirty
-                                               ? keep_pages - cap : runs[i].dirty;
-            else break;
-            if (!na.map.removeRunUnlocked(runs[i].start, runs[i].len, subOwner(s))) continue;
-            // The cut keeps the head, with its age and its dirty pages; a run
-            // giving them all up goes whole, its clean pages with it.
-            const size_t cut = purge == runs[i].dirty
-                ? runs[i].start
-                : na.map.cutForLastDirtyUnlocked(runs[i].start, runs[i].len, purge);
-            if (cut > runs[i].start)
-                na.map.insertUnlocked(runs[i].start, cut - runs[i].start, subOwner(s),
-                                      kNodeChunkPages, runs[i].stamp, runs[i].dirty - purge);
-            const size_t tail = runs[i].start + runs[i].len - cut;
-            na.map.clearDirtyUnlocked(cut, tail);
+            const Victim v = runs[i];
+            const size_t end = v.start + v.len;
+            const bool aged = static_cast<uint32_t>(now - v.stamp) >= decay;
+            const size_t excess = keep_pages > cap ? keep_pages - cap : 0;
+            lo = v.start;
+            hi = end;
+            if (!all && !(aged && !unit)) {
+                if (excess) {
+                    if (excess < v.dirty) lo = na.map.cutForLastDirtyUnlocked(v.start, v.len, excess);
+                } else if (!aged) {
+                    break;
+                } else if (!dirtyUnits(na.map, v.start, v.len, unit, &lo, &hi)) {
+                    continue;
+                }
+            }
+            if (!na.map.removeRunUnlocked(v.start, v.len, subOwner(s))) continue;
+            // What stays keeps its age and its dirty pages; a run giving them
+            // all up goes whole, its clean pages with it.
+            size_t purge = v.dirty;
+            if (lo > v.start) {
+                const size_t d = na.map.countDirtyUnlocked(v.start, lo - v.start);
+                na.map.insertUnlocked(v.start, lo - v.start, subOwner(s), kNodeChunkPages, v.stamp, d);
+                purge -= d;
+            }
+            if (hi < end) {
+                const size_t d = na.map.countDirtyUnlocked(hi, end - hi);
+                na.map.insertUnlocked(hi, end - hi, subOwner(s), kNodeChunkPages, v.stamp, d);
+                purge -= d;
+            }
+            na.map.clearDirtyUnlocked(lo, hi - lo);
             sa.dirty_pages -= purge;
             keep_pages -= purge;
-            runs[removed++] = Victim{cut, tail, runs[i].stamp, 0};
+            runs[removed++] = Victim{lo, hi - lo, v.stamp, 0};
         }
         sa.dirty_published.store(sa.dirty_pages, std::memory_order_relaxed);
         if (removed) sa.purging.fetch_add(1, std::memory_order_relaxed);

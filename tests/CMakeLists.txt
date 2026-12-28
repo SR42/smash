@@ -3854,6 +3854,23 @@ if(NOT APPLE)
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1"
     "SMASH_DIRTY_DECAY_MS=500" "SMASH_NO_COMPRESSOR=1" $<TARGET_FILE:subarena_merge_test>)
   set_tests_properties(test_subarena_merge PROPERTIES TIMEOUT 60)
+
+  # Aged free runs go back in whole units (SMASH_PURGE_UNIT_KIB,
+  # tests/purge_unit_test.cpp). 1536 is rounded up to 2048.
+  add_executable(purge_unit_test purge_unit_test.cpp)
+  set_target_properties(purge_unit_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(purge_unit_test PRIVATE ${CMAKE_DL_LIBS})
+  set(_pu_env "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1" "SMASH_NO_COMPRESSOR=1" "SMASH_DIRTY_DECAY_MS=100")
+  smash_add_preload_test(test_purge_unit purge_unit_test ARGS units
+    ENV ${_pu_env} "SMASH_PURGE_UNIT_KIB=2048" TIMEOUT 60)
+  smash_add_preload_test(test_purge_unit_rounded purge_unit_test ARGS units
+    ENV ${_pu_env} "SMASH_PURGE_UNIT_KIB=1536" TIMEOUT 60)
+  smash_add_preload_test(test_purge_unit_off purge_unit_test ARGS off
+    ENV ${_pu_env} TIMEOUT 60)
+  smash_add_preload_test(test_purge_unit_cap purge_unit_test ARGS cap
+    ENV ${_pu_env} "SMASH_PURGE_UNIT_KIB=2048" "SMASH_DIRTY_MAX_MIB=8" TIMEOUT 60)
+  smash_add_preload_test(test_purge_unit_crowd purge_unit_test ARGS crowd
+    ENV ${_pu_env} "SMASH_PURGE_UNIT_KIB=2048" "SMASH_DIRTY_MAX_MIB=1024" TIMEOUT 60)
 endif()
 
 # smash_sim (tools/smash_sim.cpp): drives the real large-block allocator —
@@ -3906,8 +3923,12 @@ if(NOT APPLE)
   add_test(NAME test_smash_sim_smoke_subarenas COMMAND ${CMAKE_COMMAND} -E env
     $<TARGET_FILE:smash_sim> --threads 8 --seconds 2 --nodes 4 --arena-gib 4
     --cold 0.1 --cross-free 0.2 --numa 0.7 --subarenas 2 --decay-ms 20 --dirty-max-mib 4)
+  # The same with whole 2 MiB units only: a run is split in up to three.
+  add_test(NAME test_smash_sim_smoke_purge_unit COMMAND ${CMAKE_COMMAND} -E env "SMASH_PURGE_UNIT_KIB=2048"
+    $<TARGET_FILE:smash_sim> --threads 8 --seconds 2 --nodes 4 --arena-gib 4
+    --cold 0.1 --cross-free 0.2 --numa 0.7 --subarenas 2 --decay-ms 20 --dirty-max-mib 64)
   set_tests_properties(test_smash_sim_smoke test_smash_sim_smoke_run_cache
-    test_smash_sim_smoke_subarenas PROPERTIES TIMEOUT 120)
+    test_smash_sim_smoke_subarenas test_smash_sim_smoke_purge_unit PROPERTIES TIMEOUT 120)
 endif()
 
 # malloc_numa_aligned(node, size, align): malloc_numa plus an alignment

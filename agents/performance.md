@@ -2296,3 +2296,27 @@ above:
 
 All six runs print the same mesh and quality figures. What is left above glibc
 is the way through the preloaded entries and the look at the page map.
+
+## Freed memory back in whole huge pages (2026-12-28)
+
+`SMASH_PURGE_UNIT_KIB=2048` ([design-subarenas.md](design-subarenas.md), "Whole
+units") against a purge of every aged page. OpenFOAM as in the sections above,
+compressor on (soft-dirty, 10 s), one sub-arena, a decay of 50 ms, staggered
+blocks; the mesher in large-only mode with the direct path. Two rounds in
+opposite order, against glibc with huge pages; the host was not quiet (glibc's
+own two runs are 9 to 11 % apart), so read the pairs:
+
+| | wall against glibc | mean RSS | page faults | in huge pages |
+|---|---|---|---|---|
+| rotorDisk, every page | +14.2, +21.2 % | -23 % | 2.54 M | 521 MiB |
+| rotorDisk, units of 2 MiB | +6.8, +11.9 % | -20 % | 0.54 M | 684 MiB |
+| `snappyHexMesh`, every page | +17.4, +28.6 % | -22 % | 6.10 M | 199 MiB |
+| `snappyHexMesh`, units of 2 MiB | +5.2, +8.2 % | -18 % | 0.54 M | 368 MiB |
+
+All sixteen runs of the round give glibc's residuals or mesh. About 3 points of
+memory pay for 8 to 16 points of time.
+
+**Filling a new block in one call does not help on top of it.** A prototype gave
+each new block its memory with one `madvise(MADV_POPULATE_WRITE)`: rotorDisk, six
+interleaved pairs, 48.5 -> 49.3 s (slower in all six, +0.7 to +2.3 %), mean RSS
+1315 and 1313 MiB, 0.57 and 0.54 M faults. It was not kept.
