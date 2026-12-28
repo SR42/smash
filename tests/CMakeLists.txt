@@ -284,6 +284,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endforeach()
 endif()
 
+# The syscall guard's quick scan of write() data agrees with a word-by-word loop.
+add_executable(sysguard_scan_test sysguard_scan_test.cpp)
+set_target_properties(sysguard_scan_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(sysguard_scan_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(sysguard_scan_test PRIVATE smash_sysguard)
+add_test(NAME test_sysguard_scan COMMAND sysguard_scan_test)
+
 # External-mapping test: exercises the mmap / Mach VM interposers under
 # a live compressor. Same DYLD/LD_PRELOAD pattern as test_interpose;
 # requires SMASH_LARGE_ONLY=0 + a short SMASH_COLD_TIMEOUT_SEC so the

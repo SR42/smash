@@ -2216,6 +2216,22 @@ struct SmashFastRedirect : SmashRedirect {
         }
         freeFull(p);
     }
+
+    [[gnu::noinline]] static size_t getSizeFull(void* p) { return SmashRedirect::getSize(p); }
+
+    // malloc_usable_size: the page tag names the size class, like free(); the
+    // Span (usually a cache miss of its own) is not touched. g_fast_tc stands
+    // for "the lean path is valid" here too.
+    static size_t getSize(void* p) {
+        using namespace smash;
+        const uintptr_t off = reinterpret_cast<uintptr_t>(p) - g_fast_span_table.base;
+        if (g_fast_tc && off < g_fast_span_table.size) [[likely]] {
+            const uint16_t tag =
+                g_fast_span_table.tags[off >> kPageShift].load(std::memory_order_acquire);
+            if (tag & VmRegion::kPageTagSmall) [[likely]] return classSize(static_cast<uint8_t>(tag & 63));
+        }
+        return getSizeFull(p);
+    }
 };
 
 // When SMASH_NO_THREAD_HOOKS_BUILD is defined (via -D), use ALLOC8_REDIRECT

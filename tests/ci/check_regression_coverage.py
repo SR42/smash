@@ -55,6 +55,7 @@ REQUIRED = [
      "ranges named by ordinary write() data (clangd)", r"test_sysguard_fdcond_.*", "linux", 6),
     ("Syscall guard: write-touch of a pinned PROT_READ page whose settle failed gave a page freed and "
      "decommitted in the window a hidden frame", r"test_guard_settle_retry_.*", "linux", 7),
+    ("Syscall guard: quick scan of write() data agrees with a word-by-word loop", r"test_sysguard_scan", "all", 1),
     ("Smash behind another malloc: strdup & co. freed by the other allocator; fork() lock-order deadlock",
      r"test_foreign_malloc_(strings|fork)_te[01]", "linux", 4),
     ("Wrappers bypassed at newer glibc symbol versions (posix_spawn@2.15, openat@2.4, ...)",
