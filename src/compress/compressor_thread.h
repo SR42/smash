@@ -476,6 +476,10 @@ class CompressorThread {
     // a last-page/strict-direction rule never confirms. Guarded by pf_lock_,
     // taken with tryLock only (the fault path never waits on it: contention
     // just means no prefetch this fault).
+    // Two adjacent faults from different buckets are not yet a stream: one
+    // operation that reads two objects from two call sites (a Redis lookup:
+    // hash entry, then key) faults on neighbouring spans every time, at random
+    // places. Such a pair prefetches nothing until a third fault joins it.
     struct PfStream {
         size_t lo = 0, hi = 0;
         uint32_t stamp = 0;  // 0 = empty
@@ -483,7 +487,7 @@ class CompressorThread {
         int8_t last_dir = 0; // direction of the latest range extension
         uint8_t depth = 0;
         uint8_t probe = 0;   // created by a probe fault, not yet credited
-        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault
+        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault (UINT32_MAX: none)
     };
     PfStream pf_streams_[kPrefetchStreams] = {};
     uint32_t pf_clock_ = 0;
@@ -3115,6 +3119,15 @@ public:
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.
         if (fork_prepared_.exchange(true, std::memory_order_acq_rel)) return;
+        quiesceForFork();
+        uffdPrepareFork();
+    }
+
+    // No tick runs once this returns, until resumeAfterFork / resetForFork.
+    // Idempotent. Also called on its own, before any other library's fork
+    // handlers: a tick may allocate from another malloc, so it must finish
+    // before that allocator's prepare takes its locks.
+    void quiesceForFork() {
         // seq_cst store + seq_cst load: the Dekker pairing with coordEntry's
         // in_tick_-then-paused_ sequence (see the comment there). Plain
         // release/acquire does NOT forbid the store-load reordering this
@@ -3142,7 +3155,6 @@ public:
             }
             usleep(1000);
         }
-        uffdPrepareFork();
     }
 
     // Resume after fork() in the parent.
@@ -3547,7 +3559,9 @@ private:
     bool shadowMatches(const void* page_addr, const void* decompressed, size_t page_idx) {
         alignas(64) unsigned char live[kPageSize];
         __builtin_memcpy(live, page_addr, kPageSize);
+#ifndef SMASH_ABLATION_NO_ZERO_DEFERRED  // the blob then holds stale slots too
         zeroFreeSlots(live, page_idx);
+#endif
         return __builtin_memcmp(live, decompressed, kPageSize) == 0;
     }
 
@@ -5591,7 +5605,8 @@ private:
     // Returns true if the fault joined a stream (adaptive mode). `bucket` /
     // `probe`: the fault's pfBucketOf() and whether it is a probe (see
     // pf_adj_); a probe that starts a stream is charged a miss now and
-    // credited if the stream later gets a fault.
+    // credited if the next fault to join the stream is from its bucket
+    // (speculation prefetches only within the span).
     bool prefetchWindow(size_t page_idx, int* back, int* fwd,
                         size_t bucket = SIZE_MAX, bool probe = false) {
         *back = *fwd = 0;
@@ -5621,9 +5636,12 @@ private:
         int fwd_n = 0, back_n = 0;
         if (hit >= 0) {
             PfStream& s = pf_streams_[hit];
+            // A page without a bucket (the interior of a large block) matches any.
+            const bool same_bucket = bucket == SIZE_MAX || s.bucket == UINT32_MAX || s.bucket == bucket;
+            const bool pair = s.depth == 0 && !same_bucket;
             if (s.probe) {  // the probe fault was followed by an adjacent one
                 s.probe = 0;
-                if (pf_adj_ && s.bucket < kBucketTableLen) {
+                if (same_bucket && pf_adj_ && s.bucket < kBucketTableLen) {
                     const int a = pf_adj_[s.bucket].load(std::memory_order_relaxed);
                     pf_adj_[s.bucket].store(static_cast<uint8_t>(a + 16 > 255 ? 255 : a + 16),
                                             std::memory_order_relaxed);
@@ -5646,10 +5664,11 @@ private:
             const int holes = static_cast<int>(behind < static_cast<size_t>(w) ? behind : static_cast<size_t>(w));
             if (dir >= 0) { fwd_n = w; back_n = holes; }
             else { back_n = w; fwd_n = holes; }
+            if (pair) { fwd_n = back_n = 0; hit = -1; }
         } else {
             const bool counted = probe && pf_adj_ && bucket < kBucketTableLen;
             pf_streams_[victim] = PfStream{p, p, now, 0, 0, 0, static_cast<uint8_t>(counted),
-                                           counted ? static_cast<uint32_t>(bucket) : UINT32_MAX};
+                                           bucket == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(bucket)};
             if (counted) {  // charge a miss; a later adjacent fault credits it back
                 const int a = pf_adj_[bucket].load(std::memory_order_relaxed);
                 pf_adj_[bucket].store(static_cast<uint8_t>(a - a / 16), std::memory_order_relaxed);
@@ -5741,9 +5760,9 @@ private:
         // nothing and keep measuring that.
         size_t b = SIZE_MAX;
         bool speculating = false, probe = false;
-        if (span && pf_mode_ == PrefetchMode::kAdaptive && pf_adj_) {
+        if (span && pf_mode_ == PrefetchMode::kAdaptive) {
             b = pfBucketOf(span);
-            if (b != SIZE_MAX) {
+            if (b != SIZE_MAX && pf_adj_) {
                 speculating = pf_adj_n_[b].load(std::memory_order_relaxed) >= kPfMinProbes &&
                               pf_adj_[b].load(std::memory_order_relaxed) >= kPfAdjOn;
                 probe = !speculating ||
@@ -12496,10 +12515,9 @@ public:
         if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
         const size_t i = vm_->pageIndex(addr);
         // An application thread must get its pin (an unpinned futex wait on
-        // a reclaimed page fails with EFAULT): wait out a pending fork here;
-        // pinWaitIndex's own entry then nests.
+        // a reclaimed page fails with EFAULT): wait out a pending fork here.
         ForkGateScope gate(this);
-        if (!pinWaitIndex(i)) return false;
+        if (!pinWaitIndexGated(i)) return false;
         idx_out = i;
         return true;
     }
@@ -12507,10 +12525,13 @@ public:
         if (!wait_pins_ || i >= vm_->totalPages()) return false;
         // settlePinnedLocked restores the page: not across a fork(). The
         // futex-waiter scan (coordinator) skips the page while a fork is
-        // pending and pins it on a later scan; pinWaitPage's caller already
-        // holds the gate, so this nests.
+        // pending and pins it on a later scan.
         ForkGateScope gate(this, Try{});
-        if (!gate.ok()) return false;
+        return gate.ok() && pinWaitIndexGated(i);
+    }
+    // The caller is inside the fork gate.
+    bool pinWaitIndexGated(size_t i) {
+        if (!wait_pins_ || i >= vm_->totalPages()) return false;
         locks_->lock(i);
         // Saturates rather than wrapping (65535 waiters on one page): the
         // page stays pinned by the others, this caller holds no pin.
@@ -12521,6 +12542,25 @@ public:
                                                       std::memory_order_relaxed));
         settlePinnedLocked(i);
         locks_->unlock(i);
+        return true;
+    }
+    // Pin pages [first, first + n) of the contiguous arena: all (true) or
+    // none (false). *settled: every one is plain resident (ACTIVE) or free
+    // (EMPTY), so the guard has nothing left to do (sysguard::Hooks::settled).
+    // One fork-gate section: a pending fork waits for the whole run, so the
+    // caller bounds n. Page locks are taken one at a time, as in pinWaitPage.
+    bool pinWaitRun(size_t first, size_t n, bool* settled) {
+        *settled = true;
+        if (!wait_pins_ || !vm_ || first + n > vm_->totalPages()) return false;
+        ForkGateScope gate(this);
+        for (size_t k = 0; k < n; ++k) {
+            if (!pinWaitIndexGated(first + k)) {
+                while (k) unpinWaitPage(first + --k);
+                return false;
+            }
+            const PageState st = states_->get(first + k);
+            if (st != PageState::ACTIVE && st != PageState::EMPTY) *settled = false;
+        }
         return true;
     }
     void unpinWaitPage(size_t i) {

@@ -19,6 +19,7 @@ A description says which arguments are pointers and what they point to: a buffer
     - The guard walks unconditional entries first. A conditional one is walked as before until it would pin a smash page the call has not pinned yet; only then is the fd classified, with one `fstat` (and `getsockopt(SO_DOMAIN)` for a family condition), once per call and argument. If the fd cannot be the variant's kind, the walk stops; if no keyed variant is left for an `ioctl` command, the fallback applies. When `fstat` fails or reports a type it does not know, the condition holds.
     - So an ordinary `write()` to a file or a pipe makes no extra syscall unless its data holds a word pointing into smash memory, and then one `fstat`. A device fd still gets every device variant (the guard does not tell devices apart; `/dev/null` and ttys are devices).
     - No per-fd cache: glibc's own `close` / `open` (fclose, fopen) are not interposed, so a cache could not be invalidated (`model/SmashFdClass.tla`, `_cache_buggy`).
+    - Before either, for a keyless call whose buffers are at most 4 KiB and already pinned: `holdsPlausibleWord` looks for any word that could be a user pointer, at every multiple of 4 (checked against the description: `inlinePointersAligned`). None (text always): the variant can pin nothing whatever the fd is, and it is skipped with no `fstat` and no walk. The answer is about the data, not the fd, so nothing can go stale. `tests/sysguard_scan_test.cpp` compares it with a word-by-word loop.
     - `SMASH_SYSGUARD_FDCOND=0` makes every condition hold (each variant applies to every fd, as before): a kill switch and the regression tests' negative control.
   - syzkaller's machine-extracted `$auto` variants are dropped where a hand-written description exists (`pwrite64$auto` describes the data buffer as a string).
 - **macOS**: from the SDK itself, at build time (`tools/sysguard/gen_darwin.py --build`, run by CMake, over clang's AST dump of `src/sysguard/darwin_headers.h`). It must be the SDK being compiled against: SDKs differ in what they declare (`struct aiocb` gained `aio_iov`), so a table generated from one does not compile with another. The output goes to `<build>/sysguard_gen/`.
@@ -82,7 +83,9 @@ fd conditions (x86-64 test host, 2026-12-14, median of 5, ns per call, pinned to
 | `write`, 4 KiB of heap pointers and lengths, regular file | 623960 | 5259 | 3673 |
 | the same to `/dev/null` (a device: every device variant applies) | 620522 | 624362 | 1757 |
 
-A 4 KiB `write()` to a file or pipe gets one `fstat` and no device walk (decided before the walk: the buffer is at least 512 bytes). Small calls stay within 80 ns of master, with no extra syscall.
+A `write()` of 512 bytes or more to a file or pipe gets one `fstat` and no device walk (decided before the walk), unless its data holds no pointer-like word (see fd conditions). Small calls stay within 80 ns of master, with no extra syscall.
+
+A range inside smash's arena is pinned in one step (`Hooks::pin_run`, `CompressorThread::pinWaitRun`): one fork-gate section for up to 64 pages, page locks still taken one at a time, instead of two gate entries per page. Pages whose settle failed then go through the same per-page read-touch and resettle as before. Counters are striped by thread.
 
 ## Not covered
 

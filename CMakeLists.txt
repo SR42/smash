@@ -131,7 +131,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(_stdio_27 "__fread_chk; __fread_unlocked_chk; __isoc99_fscanf; __isoc99_scanf; __isoc99_vfscanf; __isoc99_vscanf;")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.17")
-    set(SMASH_COND_SYMS_BASE "pthread_cond_wait; pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_BASE "pthread_cond_wait; pthread_cond_timedwait; __register_atfork;")
     set(SMASH_COND_SYMS_232 "")
     set(SMASH_STDIO_SYMS_BASE "${_stdio_234} ${_stdio_24} ${_stdio_27}")
     set(SMASH_STDIO_SYMS_234 "")
@@ -140,7 +140,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   else()
     set(SMASH_GLIBC_BASE_VERSION "GLIBC_2.2.5")
     set(SMASH_COND_SYMS_BASE "")
-    set(SMASH_COND_SYMS_232 "pthread_cond_wait; pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_232 "pthread_cond_wait; pthread_cond_timedwait; __register_atfork;")
     set(SMASH_STDIO_SYMS_BASE "")
     set(SMASH_STDIO_SYMS_234 "${_stdio_234}")
     set(SMASH_STDIO_SYMS_24 "${_stdio_24}")
@@ -278,6 +278,27 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(_SMASH_COMMON_SOURCES ${ALLOC8_COMMON_SOURCES})
 endif()
 
+# Linux: strdup & co. are smash's own (src/linux_foreign_malloc.cpp): they use
+# the process's malloc when another allocator serves it. alloc8's public names
+# for them are renamed out of the way (its custom* implementations stay), and
+# its newer-glibc versions call smash's.
+set(SMASH_FOREIGN_MALLOC_SOURCE "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(SMASH_FOREIGN_MALLOC_SOURCE src/linux_foreign_malloc.cpp)
+  foreach(_src ${ALLOC8_INTERPOSE_SOURCES} ${ALLOC8_COMMON_SOURCES} ${ALLOC8_THREAD_SOURCES})
+    if(_src MATCHES "gnu_wrapper\\.cpp$")
+      set_property(SOURCE ${_src} APPEND PROPERTY COMPILE_DEFINITIONS
+        strdup=alloc8_strdup strndup=alloc8_strndup reallocarray=alloc8_reallocarray
+        pvalloc=alloc8_pvalloc cfree=alloc8_cfree free_sized=alloc8_free_sized
+        free_aligned_sized=alloc8_free_aligned_sized)
+    elseif(_src MATCHES "/glibc_versions\\.cpp$")
+      set_property(SOURCE ${_src} APPEND PROPERTY COMPILE_DEFINITIONS
+        customreallocarray=smash_reallocarray_entry customfree_sized=smash_free_sized_entry
+        customfree_aligned_sized=smash_free_aligned_sized_entry)
+    endif()
+  endforeach()
+endif()
+
 # Option to disable thread hooks (workaround for walrus crash)
 option(SMASH_NO_THREAD_HOOKS "Disable alloc8 pthread interposition" OFF)
 
@@ -356,6 +377,7 @@ endif()
 add_library(smash SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  ${SMASH_FOREIGN_MALLOC_SOURCE}
   src/sysguard/linux_wrappers.cpp
   src/sysguard/darwin_wrappers.cpp
   ${printf_SOURCE_DIR}/printf.cpp
@@ -510,6 +532,7 @@ endif()
 add_library(smash_noopt SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  ${SMASH_FOREIGN_MALLOC_SOURCE}
   src/sysguard/linux_wrappers.cpp
   src/sysguard/darwin_wrappers.cpp
   ${printf_SOURCE_DIR}/printf.cpp

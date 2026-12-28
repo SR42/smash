@@ -3341,13 +3341,22 @@ extern void* xxmemalign(size_t, size_t);
 
 // Aliased wrapper functions for GLIBCXX_3.4 versions
 // These directly call xxmalloc/xxfree, matching alloc8's operator new/delete
+// Like alloc8's, each allocating one must record its caller first
+// (ALLOC8_SET_CALLER_RA): these are the versions every C++ program binds to,
+// and without it smash used the return address of the thread's previous malloc.
+// All of a program's `new` sites then shared one arena, and after an
+// allocation by ld.so (a new thread, dlopen) they went to the system
+// allocator and were never compressed (fromDynamicLinker in smash_heap.h).
+// tests/operator_new_routing_test.cpp.
 extern "C" {
 SMASH_VISIBLE void* _Znwm_GLIBCXX_3_4(size_t sz) {
+    ALLOC8_SET_CALLER_RA();
     void* ptr = xxmalloc(sz);
     if (!ptr) throw std::bad_alloc();
     return ptr;
 }
 SMASH_VISIBLE void* _Znam_GLIBCXX_3_4(size_t sz) {
+    ALLOC8_SET_CALLER_RA();
     void* ptr = xxmalloc(sz);
     if (!ptr) throw std::bad_alloc();
     return ptr;
@@ -3355,9 +3364,9 @@ SMASH_VISIBLE void* _Znam_GLIBCXX_3_4(size_t sz) {
 SMASH_VISIBLE void  _ZdlPv_GLIBCXX_3_4(void* p)  { if (p) xxfree(p); }
 SMASH_VISIBLE void  _ZdaPv_GLIBCXX_3_4(void* p)  { if (p) xxfree(p); }
 SMASH_VISIBLE void* _ZnwmRKSt9nothrow_t_GLIBCXX_3_4(size_t sz, const void*)
-    { return xxmalloc(sz); }
+    { ALLOC8_SET_CALLER_RA(); return xxmalloc(sz); }
 SMASH_VISIBLE void* _ZnamRKSt9nothrow_t_GLIBCXX_3_4(size_t sz, const void*)
-    { return xxmalloc(sz); }
+    { ALLOC8_SET_CALLER_RA(); return xxmalloc(sz); }
 SMASH_VISIBLE void  _ZdlPvRKSt9nothrow_t_GLIBCXX_3_4(void* p, const void*)
     { if (p) xxfree(p); }
 SMASH_VISIBLE void  _ZdaPvRKSt9nothrow_t_GLIBCXX_3_4(void* p, const void*)
@@ -3373,11 +3382,13 @@ SMASH_VISIBLE void _ZdaPvm_CXXABI_1_3_9(void* p, size_t sz)  { if (p) xxfree_siz
 // CXXABI_1.3.11 versions (aligned)
 extern "C" {
 SMASH_VISIBLE void* _ZnwmSt11align_val_t_CXXABI_1_3_11(size_t sz, size_t al) {
+    ALLOC8_SET_CALLER_RA();
     void* ptr = xxmemalign(al, sz);
     if (!ptr) throw std::bad_alloc();
     return ptr;
 }
 SMASH_VISIBLE void* _ZnamSt11align_val_t_CXXABI_1_3_11(size_t sz, size_t al) {
+    ALLOC8_SET_CALLER_RA();
     void* ptr = xxmemalign(al, sz);
     if (!ptr) throw std::bad_alloc();
     return ptr;
@@ -3392,10 +3403,10 @@ SMASH_VISIBLE void  _ZdaPvmSt11align_val_t_CXXABI_1_3_11(void* p, size_t sz, siz
     { if (p) xxfree_aligned_sized(p, al, sz); }
 SMASH_VISIBLE void* _ZnwmSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
         size_t sz, size_t al, const void*)
-    { return xxmemalign(al, sz); }
+    { ALLOC8_SET_CALLER_RA(); return xxmemalign(al, sz); }
 SMASH_VISIBLE void* _ZnamSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
         size_t sz, size_t al, const void*)
-    { return xxmemalign(al, sz); }
+    { ALLOC8_SET_CALLER_RA(); return xxmemalign(al, sz); }
 SMASH_VISIBLE void  _ZdlPvSt11align_val_tRKSt9nothrow_t_CXXABI_1_3_11(
         void* p, size_t, const void*)
     { if (p) xxfree(p); }
