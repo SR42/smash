@@ -310,6 +310,9 @@ struct Span {
     // check arms a cold ACTIVE page PROT_NONE, as ACTIVE_MONITORING, in
     // classic mode), and the short cut let such a block into the cache.
     inline bool slotPageWarmForCache(size_t slot_byte_offset, int close_ticks) const {
+#ifdef SMASH_ABLATION_PLACE_ANY_PAGE
+        return true;
+#endif
         if (!vm_tracked) return true;
         const PageStateTable* page_states = g_span_vm.page_states.load(std::memory_order_relaxed);
         if (!page_states) return true;
@@ -341,6 +344,9 @@ struct Span {
     // the bitmap under the slab lock is the sole allocation truth.
     inline SlotPageClass classifySlotPage(size_t slot_byte_offset,
                                           int close_ticks) const {
+#ifdef SMASH_ABLATION_PLACE_ANY_PAGE  // ignore page temperature
+        return SlotPageClass::WARM;
+#endif
         if (!vm_tracked) return SlotPageClass::WARM;
         const PageStateTable* page_states = g_span_vm.page_states.load(std::memory_order_relaxed);
         if (!page_states) return SlotPageClass::WARM;
