@@ -2104,6 +2104,24 @@ if(NOT APPLE)
       "SMASH_COLD_TIMEOUT_SEC=600" $<TARGET_FILE:guard_settle_retry_test> window_write_touch)
   set_tests_properties(test_guard_settle_retry_window_write_touch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
+  # A freed large block goes to the block cache readable, writable and present,
+  # whatever state its pages were in (LargeAlloc::deallocate).
+  add_executable(large_free_plain_test large_free_plain_test.cpp)
+  set_target_properties(large_free_plain_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(large_free_plain_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_lfp_case plain readonly compressed)
+    foreach(_lfp_uffd 0 1)
+      set(_lfp_cold 600)
+      if(_lfp_case STREQUAL "compressed")
+        set(_lfp_cold 1)
+      endif()
+      add_test(NAME test_large_free_${_lfp_case}_uffd${_lfp_uffd}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_UFFD=${_lfp_uffd}"
+          "SMASH_COLD_TIMEOUT_SEC=${_lfp_cold}" $<TARGET_FILE:large_free_plain_test> ${_lfp_case})
+      set_tests_properties(test_large_free_${_lfp_case}_uffd${_lfp_uffd} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+
   # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
   # recursion guard was process-wide: ENOSYS for the other thread).
   add_executable(lazy_resolve_race_test lazy_resolve_race_test.cpp)

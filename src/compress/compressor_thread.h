@@ -13618,7 +13618,13 @@ public:
         if (write_clean_streak_) write_clean_streak_[i] = 0;
     }
 
-    void releaseCompressedPages(size_t start_page, size_t num_pages) {
+    // True if every page is known to be plain read-write memory: each was
+    // claimed from ACTIVE. Protecting or reclaiming a page happens under its
+    // lock with the state already moved off ACTIVE, and a restore publishes
+    // ACTIVE last, so a page claimed here is neither; the exception is a
+    // restore that could not unprotect it (VMA cap), which prot_none_ records.
+    bool releaseCompressedPages(size_t start_page, size_t num_pages) {
+        bool plain = true;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
 #ifndef SMASH_TT_LOCKED_RELEASE
             // Fast path: a page still ACTIVE owns no blob, so there is nothing
@@ -13630,6 +13636,7 @@ public:
             // that locked RMW plus the owner/unlock stores was ~half of
             // threadtest's time and its cost swung 2x with ASLR layout.
             if (states_->transition(i, PageState::ACTIVE, PageState::EMPTY)) {
+                if (prot_none_ && prot_none_[i]) plain = false;
 #ifdef SMASH_RETENTION_TRACE
                 rtrace::onFreeResident(i);
 #endif
@@ -13646,6 +13653,7 @@ public:
                 continue;
             }
 #endif
+            plain = false;
             locks_->lock(i);
             // Clear deferred-madvise pending BEFORE the state transitions
             // away from COMPRESSED. Sweeper double-checks state under the
@@ -13675,6 +13683,7 @@ public:
             accessed_[i].store(false, std::memory_order_relaxed);
             locks_->unlock(i);
         }
+        return plain;
     }
 };
 

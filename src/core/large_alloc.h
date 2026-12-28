@@ -194,7 +194,7 @@ class LargeAlloc {
     PageMap* page_map_;
     VmRegion* vm_region_ = nullptr;
     PageStateTable* page_states_ = nullptr;
-    void (*release_hook_)(size_t, size_t, void*) = nullptr;
+    bool (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
     LargeBlockCache cache_;
     std::atomic<uint32_t> tick_{0};
@@ -225,7 +225,7 @@ public:
 
     void init(PageMap* pm,
               VmRegion* vr = nullptr, PageStateTable* ps = nullptr,
-              void (*hook)(size_t, size_t, void*) = nullptr,
+              bool (*hook)(size_t, size_t, void*) = nullptr,
               void* hook_ctx = nullptr) {
         page_map_ = pm;
         vm_region_ = vr;
@@ -351,17 +351,19 @@ public:
         if (vm_region_ && vm_region_->inContigArena(reinterpret_cast<uintptr_t>(base))) {
             // Leave compressor tracking first (drops any compressed copies,
             // state -> EMPTY), whether the block is cached or released.
+            bool plain = false;  // every page known accessible and present
             if (release_hook_) {
                 size_t idx = vm_region_->pageIndex(reinterpret_cast<uintptr_t>(base));
-                release_hook_(idx, num_pages, release_ctx_);
+                plain = release_hook_(idx, num_pages, release_ctx_);
             }
             // Cache instead of releasing: release decommits (madvise + TLB
             // shootdown + zero-fill refault on reuse), which made >= 1 MiB
             // churn ~4x slower than mimalloc on Graviton (__flush_tlb_range
             // 81% of cycles). A page compressed before the free may still be
-            // PROT_NONE; restore access as releasePages' drain would.
+            // PROT_NONE, and a monitored one PROT_READ (also before anything
+            // was compressed); restore access as releasePages' drain would.
             if (cacheable && !VmRegion::releaseDebugModes() && cache_.canAccept(num_pages)) {
-                if (g_any_page_compressed.load(std::memory_order_relaxed))
+                if (!plain || g_any_page_compressed.load(std::memory_order_relaxed))
                     vm::commitPages(base, num_pages * kPageSize);
                 vm::uffdZeroFill(base, num_pages * kPageSize);
                 if (cache_.push(span, num_pages, now)) return;
