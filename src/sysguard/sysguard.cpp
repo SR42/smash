@@ -208,12 +208,22 @@ std::atomic<OwnFaultsFn> g_own_faults{nullptr};
 std::atomic<StackTopFn> g_stack_top{nullptr};
 std::atomic<SmashThreadFn> g_smash_thread{nullptr};
 std::atomic<ResettleFn> g_resettle{nullptr};
+std::atomic<PinRunFn> g_pin_run{nullptr};
+std::atomic<UnpinRunFn> g_unpin_run{nullptr};
 
-struct Counters {
+// One stripe per group of threads: every guarded read() and write() of every
+// thread counts, and one shared line would bounce between their cores.
+struct alignas(64) Counters {
     std::atomic<uint64_t> calls{0}, fallback{0}, pinned_pages{0}, overflow{0}, bad_ptr{0}, unbounded{0};
     std::atomic<uint64_t> fd_checks{0}, fd_skipped{0};
 };
-Counters g_stats;
+constexpr size_t kStatStripes = 16;
+Counters g_stat_stripes[kStatStripes];
+// Thread stacks are far apart: the frame's address picks the stripe (no TLS).
+inline Counters& myStats() {
+    const auto f = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    return g_stat_stripes[((f >> 16) * 0x9E3779B97F4A7C15ull) >> 60];
+}
 
 inline void bump(std::atomic<uint64_t>& c, uint64_t n = 1) { c.fetch_add(n, std::memory_order_relaxed); }
 
@@ -442,6 +452,8 @@ void install(const Hooks& h) {
     g_stack_top.store(h.stack_top, std::memory_order_release);
     g_smash_thread.store(h.smash_thread, std::memory_order_release);
     g_resettle.store(h.resettle, std::memory_order_release);
+    g_pin_run.store(h.pin_run, std::memory_order_release);
+    g_unpin_run.store(h.unpin_run, std::memory_order_release);
     g_pin.store(h.pin, std::memory_order_release);
     g_unpin.store(h.unpin, std::memory_order_release);
     g_contains.store(h.contains, std::memory_order_release);  // last: arms the guard
@@ -454,9 +466,18 @@ bool fromSmash(const void* ra) {
 }
 
 Stats stats() {
-    return Stats{g_stats.calls.load(),     g_stats.fallback.load(),  g_stats.pinned_pages.load(),
-                 g_stats.overflow.load(),  g_stats.bad_ptr.load(),   g_stats.unbounded.load(),
-                 g_stats.fd_checks.load(), g_stats.fd_skipped.load()};
+    Stats t{};
+    for (const Counters& c : g_stat_stripes) {
+        t.calls += c.calls.load(std::memory_order_relaxed);
+        t.fallback += c.fallback.load(std::memory_order_relaxed);
+        t.pinned_pages += c.pinned_pages.load(std::memory_order_relaxed);
+        t.overflow += c.overflow.load(std::memory_order_relaxed);
+        t.bad_ptr += c.bad_ptr.load(std::memory_order_relaxed);
+        t.unbounded += c.unbounded.load(std::memory_order_relaxed);
+        t.fd_checks += c.fd_checks.load(std::memory_order_relaxed);
+        t.fd_skipped += c.fd_skipped.load(std::memory_order_relaxed);
+    }
+    return t;
 }
 
 
@@ -479,7 +500,7 @@ bool Guard::load(uintptr_t addr, unsigned w, uint64_t* out) {
             faults_ = (f && f()) ? 1 : 2;
         }
         if (faults_ != 1) {
-            bump(g_stats.bad_ptr);
+            bump(myStats().bad_ptr);
             return false;
         }
     }
@@ -492,28 +513,14 @@ bool Guard::load(uintptr_t addr, unsigned w, uint64_t* out) {
         case 8: ok = smash_sg_probe8(p, out); break;
         default: return false;
     }
-    if (!ok) bump(g_stats.bad_ptr);
+    if (!ok) bump(myStats().bad_ptr);
     return ok != 0;
 }
 
 // ── Guard: the set of pages pinned for one call ─────────────────────────
 
-void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
-    if (!enabled()) return;  // SMASH_SYSGUARD=0: every entry point pins nothing
-    if (SmashThreadFn st = g_smash_thread.load(std::memory_order_acquire); st && st()) return;  // smash's own threads
-    PinFn pin = g_pin.load(std::memory_order_acquire);
-    size_t idx = 0;
-    if (!pin || !pin(a_byte, &idx)) {
-        // Not pinnable right now (fork pending, pin count saturated): fault
-        // it writable, best effort.
-        if (pin) {
-            bump(g_stats.overflow);
-            touchForWrite(a_byte);
-        }
-        return;
-    }
-    ++pinned_;
-    bump(g_stats.pinned_pages);
+// The page under a_byte is pinned: make sure the kernel can access it.
+void Guard::settlePage(uintptr_t a_byte) {
     // Settling the pinned page can fail (VMA cap) and leave it protected;
     // the pin then only keeps it from being protected again. The touch
     // faults it writable in user mode now (model/SmashKernelPin.tla,
@@ -564,6 +571,25 @@ void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
             }
         }
     }
+}
+
+void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
+    if (!enabled()) return;  // SMASH_SYSGUARD=0: every entry point pins nothing
+    if (SmashThreadFn st = g_smash_thread.load(std::memory_order_acquire); st && st()) return;  // smash's own threads
+    PinFn pin = g_pin.load(std::memory_order_acquire);
+    size_t idx = 0;
+    if (!pin || !pin(a_byte, &idx)) {
+        // Not pinnable right now (fork pending, pin count saturated): fault
+        // it writable, best effort.
+        if (pin) {
+            bump(myStats().overflow);
+            touchForWrite(a_byte);
+        }
+        return;
+    }
+    ++pinned_;
+    bump(myStats().pinned_pages);
+    settlePage(a_byte);
     if (nruns_ && runs_[nruns_ - 1].first + runs_[nruns_ - 1].n == idx &&
         runs_[nruns_ - 1].page + runs_[nruns_ - 1].n * kPageSize == page) {
         ++runs_[nruns_ - 1].n;
@@ -579,7 +605,7 @@ void Guard::pinPage(uintptr_t page, uintptr_t a_byte) {
             UnpinFn unpin = g_unpin.load(std::memory_order_acquire);
             if (unpin) unpin(idx);
             --pinned_;
-            bump(g_stats.overflow);
+            bump(myStats().overflow);
             touchForWrite(a_byte);
             return;
         }
@@ -601,7 +627,9 @@ bool Guard::pinnedHere(uintptr_t page) const {
 void Guard::release() {
     if (nruns_) {
         UnpinFn unpin = g_unpin.load(std::memory_order_acquire);
-        if (unpin)
+        if (UnpinRunFn ur = g_unpin_run.load(std::memory_order_acquire))
+            for (size_t r = 0; r < nruns_; ++r) ur(runs_[r].first, runs_[r].n);
+        else if (unpin)
             for (size_t r = 0; r < nruns_; ++r)
                 for (size_t k = 0; k < runs_[r].n; ++k) unpin(runs_[r].first + k);
     }
@@ -612,6 +640,26 @@ void Guard::release() {
     pinned_ = 0;
 }
 
+// Pin n consecutive pages in one step; false: nothing done, go page by page
+// (some page is not smash's arena, or could not be pinned). p: the first byte
+// the kernel touches, in the first page.
+bool Guard::pinRun(uintptr_t p, size_t n) {
+    constexpr size_t kMaxRunPages = 64;  // the run is pinned inside one fork-gate section
+    PinRunFn pr = g_pin_run.load(std::memory_order_acquire);
+    if (!pr || n > kMaxRunPages || nruns_ == cap_ || !enabled()) return false;
+    if (SmashThreadFn st = g_smash_thread.load(std::memory_order_acquire); st && st()) return false;
+    const uintptr_t page = p & kPageMask;
+    size_t first = 0;
+    bool settled = false;
+    if (!pr(page, n, &first, &settled)) return false;
+    pinned_ += n;
+    bump(myStats().pinned_pages, n);
+    runs_[nruns_++] = Run{first, n, page};
+    if (!settled)
+        for (size_t k = 0; k < n; ++k) settlePage(k ? page + k * kPageSize : p);
+    return true;
+}
+
 void Guard::pinRange(uintptr_t p, size_t len) {
     if (!p || !len || !active()) return;
     if (p + len < p) len = ~p;  // clamp a wrapping length
@@ -620,6 +668,7 @@ void Guard::pinRange(uintptr_t p, size_t len) {
     // whose bounds pinObject applies first.
     if (len > kMaxRange) len = kMaxRange;
     const uintptr_t last = (p + len - 1) & kPageMask;
+    if (pinRun(p, (last - (p & kPageMask)) / kPageSize + 1)) return;
     for (uintptr_t pg = p & kPageMask;; pg += kPageSize) {
         if (isSmash(pg)) pinPage(pg, pg < p ? p : pg);
         if (pg == last) break;
@@ -682,7 +731,9 @@ bool Guard::wouldPinNew(uintptr_t p, size_t len) {
 }
 
 void Guard::pinObject(uintptr_t p, size_t len) {
-    if (!p || !isSmash(p)) return;
+    if (!p || !len || !isSmash(p)) return;
+    // Within one page the object's end cannot change which page is pinned.
+    if (len <= kPageSize && (p & (kPageSize - 1)) + len <= kPageSize) return pinRange(p, len);
     uintptr_t lo = 0, hi = 0;
     ObjectBoundsFn b = g_bounds.load(std::memory_order_acquire);
     if (b && b(p, &lo, &hi) && p < hi) {
@@ -693,7 +744,7 @@ void Guard::pinObject(uintptr_t p, size_t len) {
     // Smash memory outside any heap object (external tracking): the given
     // length if there is one, else the page.
     if (len == kMax) {
-        bump(g_stats.unbounded);
+        bump(myStats().unbounded);
         len = kPageSize - (p & (kPageSize - 1));
     }
     pinRange(p, len);
@@ -755,6 +806,86 @@ bool fdCondEnabled() {
 }
 }  // namespace
 
+// Does [p, p + n) hold, at p + a multiple of 4, an 8-byte word plausible()
+// accepts? Reads directly: the caller has probed every page. A word is
+// implausible if its high half has a bit at or above the address limit, or
+// if it is below 0x10000. Text never has such a word (every high half is at
+// least 0x01000000).
+bool holdsPlausibleWord(uintptr_t p, size_t n) {
+#if defined(__x86_64__)
+    constexpr unsigned kHiBits = 24;
+#else
+    constexpr unsigned kHiBits = 20;
+#endif
+    typedef uint32_t V __attribute__((vector_size(16)));
+    size_t i = 0;
+    // First, 64 bytes a step: any 4-byte word that could be a high half at
+    // all? Text has none, and most buffers end here.
+    {
+        bool maybe = false;
+        for (; !maybe && i + 64 <= n; i += 64) {
+            V w[4];
+            std::memcpy(w, reinterpret_cast<const void*>(p + i), sizeof w);
+            const V z = reinterpret_cast<V>((w[0] >> kHiBits) == 0) | reinterpret_cast<V>((w[1] >> kHiBits) == 0) |
+                        reinterpret_cast<V>((w[2] >> kHiBits) == 0) | reinterpret_cast<V>((w[3] >> kHiBits) == 0);
+            uint64_t h[2];
+            std::memcpy(h, &z, sizeof h);
+            maybe = (h[0] | h[1]) != 0;
+        }
+        // Go on exactly from the first step with such a word (the low half
+        // can be the last word of the step before), or do the tail.
+        i = maybe ? i - 64 : i;
+        if (i) i -= 4;
+    }
+    for (; i + 20 <= n; i += 16) {
+        V lo, hi;
+        std::memcpy(&lo, reinterpret_cast<const void*>(p + i), sizeof lo);
+        std::memcpy(&hi, reinterpret_cast<const void*>(p + i + 4), sizeof hi);
+        const V hit = reinterpret_cast<V>((hi >> kHiBits) == 0) & reinterpret_cast<V>((hi | (lo >> 16)) != 0);
+        uint64_t h[2];
+        std::memcpy(h, &hit, sizeof h);
+        if (h[0] | h[1]) return true;
+    }
+    for (; i + 8 <= n; i += 4) {
+        uint64_t v;
+        std::memcpy(&v, reinterpret_cast<const void*>(p + i), sizeof v);
+        if (plausible(v)) return true;
+    }
+    return false;
+}
+
+#if defined(SMASH_SYSGUARD_HAVE_TABLE)
+namespace {
+// Do all pointers held inline in an object of type t (at offset off from the
+// start of the buffer) sit at multiples of 4? mayHoldPointer's scan depends
+// on it. Pointees are not inline: they are reached through such a pointer.
+bool inlinePointersAligned(uint32_t t, int64_t off, int depth) {
+    if (depth > kMaxDepth) return false;
+    const gen::Type& T = gen::kTypes[t];
+    switch (T.kind) {
+        case gen::kPtr: return (off & 3) == 0;
+        case gen::kStruct:
+            for (uint32_t k = 0; k < T.n; ++k) {
+                const gen::Field& f = gen::kFields[T.a + k];
+                if (!inlinePointersAligned(f.t, off + f.off, depth + 1)) return false;
+            }
+            return true;
+        case gen::kArray:
+            // Unknown element size: the walk does not enter such an array
+            // unless its elements are pointers, one after the other.
+            if (T.b > 0 && (T.b & 3)) return false;
+            return inlinePointersAligned(T.a, off, depth + 1);
+        case gen::kUnion:
+            for (uint32_t k = 0; k < T.n; ++k)
+                if (!inlinePointersAligned(gen::kVariants[T.a + k], off, depth + 1)) return false;
+            return true;
+        default: return true;
+    }
+}
+
+}  // namespace
+#endif
+
 // What one call's fd arguments are, found lazily (at most one fstat and one
 // getsockopt per argument per call).
 struct FdInfo {
@@ -794,7 +925,7 @@ struct Walker {
         f.cats = 0xff;
         const int fd = static_cast<int>(a[i & 7] & 0xffffffffu);
         if (fd < 0) return f;  // AT_FDCWD, -1: not an fd (the kernel decides; apply)
-        bump(g_stats.fd_checks);
+        bump(myStats().fd_checks);
 #if defined(__linux__)
         const int saved = errno;
         struct stat st;
@@ -853,7 +984,7 @@ struct Walker {
         if (gate != kPending) return gate == kApply;
         if (!g.wouldPinNew(p, len)) return true;
         gate = holds() ? kApply : kSkip;
-        if (gate == kSkip) bump(g_stats.fd_skipped);
+        if (gate == kSkip) bump(myStats().fd_skipped);
         return gate == kApply;
     }
     // A walk over a long buffer (an array of event structs across a 4 KiB
@@ -871,10 +1002,50 @@ struct Walker {
             const size_t len = lenOf(arg.len, 0);
             if (len != kMax && len >= kEagerBytes) {
                 gate = holds() ? kApply : kSkip;
-                if (gate == kSkip) bump(g_stats.fd_skipped);
+                if (gate == kSkip) bump(myStats().fd_skipped);
                 return;
             }
         }
+    }
+
+    // Can the current (conditional, keyless) variant pin nothing whatever its
+    // fd is? True when every buffer it describes is already pinned (by an
+    // unconditional variant) and no word of it could be a pointer, at any
+    // place the description could have one. This is every write() of text:
+    // the only conditional write variant is a /dev/snd/seq event, and ruling
+    // it out used to take an fstat (512 bytes or more) or a field-by-field
+    // walk. Exact, not a guess about the fd: nothing here can go stale.
+    static constexpr size_t kScanBytes = 4096;  // about the cost of the fstat
+    bool cannotPin(uint32_t c) {
+        // 0: not computed, 1: scannable, 2: not. Same answer on every thread.
+        static std::atomic<uint8_t> scannable[sizeof(gen::kCalls) / sizeof(gen::kCalls[0])];
+        uint8_t ok = scannable[c].load(std::memory_order_relaxed);
+        if (!ok) {
+            ok = 1;
+            for (uint32_t k = 0; k < call->nargs; ++k) {
+                const gen::Arg& arg = gen::kArgs[call->arg0 + k];
+                const gen::Type& P = gen::kTypes[arg.t];
+                if (P.kind != gen::kPtr) continue;
+                if (arg.len.src != gen::kLenArg || !inlinePointersAligned(P.a, 0, 0)) ok = 2;
+            }
+            scannable[c].store(ok, std::memory_order_relaxed);
+        }
+        if (ok != 1) return false;
+        for (uint32_t k = 0; k < call->nargs; ++k) {
+            const gen::Arg& arg = gen::kArgs[call->arg0 + k];
+            if (gen::kTypes[arg.t].kind != gen::kPtr) continue;
+            const auto p = static_cast<uintptr_t>(a[arg.i]);
+            const size_t len = lenOf(arg.len, 0);
+            if (!plausible(p) || !len) continue;  // the walk ignores it too
+            if (len > kScanBytes || p + len < p || g.wouldPinNew(p, len)) return false;
+            // Every page readable? (An unreadable one: the walk decides.)
+            for (uintptr_t q = p; q < p + len; q = (q & kPageMask) + kPageSize) {
+                uint64_t v = 0;
+                if (!g.load(q, 1, &v)) return false;
+            }
+            if (holdsPlausibleWord(p, len)) return false;
+        }
+        return true;
     }
 
     // pinString(p): its extent is not known before the scan; any smash
@@ -883,7 +1054,7 @@ struct Walker {
         if (gate != kPending) return gate == kApply;
         if (!isSmash(p)) return true;
         gate = holds() ? kApply : kSkip;
-        if (gate == kSkip) bump(g_stats.fd_skipped);
+        if (gate == kSkip) bump(myStats().fd_skipped);
         return gate == kApply;
     }
 
@@ -984,7 +1155,7 @@ struct Walker {
                     if (esize && isSmash(addr) && b && b(addr, &lo, &hi) && addr < hi) {
                         count = (hi - addr) / esize;
                     } else {
-                        bump(g_stats.unbounded);
+                        bump(myStats().unbounded);
                         return;
                     }
                 }
@@ -1018,7 +1189,7 @@ namespace {
 // object; for an ioctl, also its command's encoded argument size, and the
 // pointers found in that argument (one level).
 void fallback(Guard& g, long nr, const uint64_t* a) {
-    bump(g_stats.fallback);
+    bump(myStats().fallback);
 #if defined(__linux__) || defined(__APPLE__)
 #if defined(__linux__)
     if (nr == SYS_ioctl) {
@@ -1059,7 +1230,7 @@ void Guard::enter(long nr, const uint64_t a[8]) {
         return;
     }
     if (gen::kByNr[nr].n == 0) return;  // known: takes no user memory
-    bump(g_stats.calls);
+    bump(myStats().calls);
     const gen::NrRange r = gen::kByNr[nr];
     FdInfo fds[8];
     Walker w{*this, a, fds};
@@ -1073,7 +1244,10 @@ void Guard::enter(long nr, const uint64_t a[8]) {
             if (!keysMatch(call, a)) continue;
         }
         w.begin(call);
-        if (w.gate == Walker::kPending) w.decideIfLong();
+        if (w.gate == Walker::kPending) {
+            if (!call.nkeys && w.cannotPin(c)) continue;
+            w.decideIfLong();
+        }
         for (uint32_t k = 0; k < call.nargs && w.gate != Walker::kSkip; ++k) {
             const gen::Arg& arg = gen::kArgs[call.arg0 + k];
             if (gen::kTypes[arg.t].kind != gen::kPtr) continue;

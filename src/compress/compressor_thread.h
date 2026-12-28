@@ -3119,6 +3119,15 @@ public:
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.
         if (fork_prepared_.exchange(true, std::memory_order_acq_rel)) return;
+        quiesceForFork();
+        uffdPrepareFork();
+    }
+
+    // No tick runs once this returns, until resumeAfterFork / resetForFork.
+    // Idempotent. Also called on its own, before any other library's fork
+    // handlers: a tick may allocate from another malloc, so it must finish
+    // before that allocator's prepare takes its locks.
+    void quiesceForFork() {
         // seq_cst store + seq_cst load: the Dekker pairing with coordEntry's
         // in_tick_-then-paused_ sequence (see the comment there). Plain
         // release/acquire does NOT forbid the store-load reordering this
@@ -3146,7 +3155,6 @@ public:
             }
             usleep(1000);
         }
-        uffdPrepareFork();
     }
 
     // Resume after fork() in the parent.
@@ -3551,7 +3559,9 @@ private:
     bool shadowMatches(const void* page_addr, const void* decompressed, size_t page_idx) {
         alignas(64) unsigned char live[kPageSize];
         __builtin_memcpy(live, page_addr, kPageSize);
+#ifndef SMASH_ABLATION_NO_ZERO_DEFERRED  // the blob then holds stale slots too
         zeroFreeSlots(live, page_idx);
+#endif
         return __builtin_memcmp(live, decompressed, kPageSize) == 0;
     }
 
@@ -12505,10 +12515,9 @@ public:
         if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
         const size_t i = vm_->pageIndex(addr);
         // An application thread must get its pin (an unpinned futex wait on
-        // a reclaimed page fails with EFAULT): wait out a pending fork here;
-        // pinWaitIndex's own entry then nests.
+        // a reclaimed page fails with EFAULT): wait out a pending fork here.
         ForkGateScope gate(this);
-        if (!pinWaitIndex(i)) return false;
+        if (!pinWaitIndexGated(i)) return false;
         idx_out = i;
         return true;
     }
@@ -12516,10 +12525,13 @@ public:
         if (!wait_pins_ || i >= vm_->totalPages()) return false;
         // settlePinnedLocked restores the page: not across a fork(). The
         // futex-waiter scan (coordinator) skips the page while a fork is
-        // pending and pins it on a later scan; pinWaitPage's caller already
-        // holds the gate, so this nests.
+        // pending and pins it on a later scan.
         ForkGateScope gate(this, Try{});
-        if (!gate.ok()) return false;
+        return gate.ok() && pinWaitIndexGated(i);
+    }
+    // The caller is inside the fork gate.
+    bool pinWaitIndexGated(size_t i) {
+        if (!wait_pins_ || i >= vm_->totalPages()) return false;
         locks_->lock(i);
         // Saturates rather than wrapping (65535 waiters on one page): the
         // page stays pinned by the others, this caller holds no pin.
@@ -12530,6 +12542,25 @@ public:
                                                       std::memory_order_relaxed));
         settlePinnedLocked(i);
         locks_->unlock(i);
+        return true;
+    }
+    // Pin pages [first, first + n) of the contiguous arena: all (true) or
+    // none (false). *settled: every one is plain resident (ACTIVE) or free
+    // (EMPTY), so the guard has nothing left to do (sysguard::Hooks::settled).
+    // One fork-gate section: a pending fork waits for the whole run, so the
+    // caller bounds n. Page locks are taken one at a time, as in pinWaitPage.
+    bool pinWaitRun(size_t first, size_t n, bool* settled) {
+        *settled = true;
+        if (!wait_pins_ || !vm_ || first + n > vm_->totalPages()) return false;
+        ForkGateScope gate(this);
+        for (size_t k = 0; k < n; ++k) {
+            if (!pinWaitIndexGated(first + k)) {
+                while (k) unpinWaitPage(first + --k);
+                return false;
+            }
+            const PageState st = states_->get(first + k);
+            if (st != PageState::ACTIVE && st != PageState::EMPTY) *settled = false;
+        }
         return true;
     }
     void unpinWaitPage(size_t i) {

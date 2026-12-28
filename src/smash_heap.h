@@ -1573,6 +1573,10 @@ public:
     // version binaries reference: glibc >= 2.34 binaries call
     // pthread_create@GLIBC_2.34 (exported by alloc8's
     // linux_threads_glibc234.cpp). Without it the child never restarted.
+    // Stop the compressor's ticks before a fork; takes no lock.
+    void quiesceForFork() {
+        if (compression_inited_) compressor_.quiesceForFork();
+    }
     void preparePauseForFork() {
         if (!compression_inited_) return;
         compressor_.pauseForFork();
@@ -1843,7 +1847,18 @@ public:
                 +[]() -> bool { return isCompressorThread(); },
                 // A pinned page still unsettled after the guard's read-touch:
                 // decide and settle again under the page lock (no write).
-                +[](uintptr_t a) -> int { return s_external_self_->compressor_.resettlePinnedPage(a); }});
+                +[](uintptr_t a) -> int { return s_external_self_->compressor_.resettlePinnedPage(a); },
+                // Several pages at once: smash's own arena only, where
+                // consecutive pages have consecutive indices.
+                +[](uintptr_t page, size_t n, size_t* first, bool* settled) -> bool {
+                    auto& vm = s_external_self_->vm_region_;
+                    if (!vm.inContigArena(page) || !vm.inContigArena(page + n * kPageSize - 1)) return false;
+                    *first = vm.contigPageIndex(page);
+                    return s_external_self_->compressor_.pinWaitRun(*first, n, settled);
+                },
+                +[](size_t first, size_t n) {
+                    for (size_t k = 0; k < n; ++k) s_external_self_->compressor_.unpinWaitPage(first + k);
+                }});
 
             // When external mmap tracking is active (SMASH_TRACK_EXTERNAL=1),
             // tracked pages live at addresses OUTSIDE the contiguous arena, so
