@@ -62,6 +62,10 @@ struct SmashTestHooks {
     std::atomic<uint32_t> rm_delay_us{0};
     std::atomic<int> ext_mismatch{0};
     std::atomic<void (*)(uintptr_t)> ext_moved_cb{nullptr};
+    //   twin_reg_fail:  the next this-many re-registers of a twin range
+    //                   after its drop "fail" (compressor_thread.h dropTwin):
+    //                   the range stays unregistered.
+    std::atomic<int> twin_reg_fail{0};
 };
 
 #ifdef SMASH_TEST_HOOKS

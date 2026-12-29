@@ -834,6 +834,7 @@ class CompressorThread {
                     rm_cleared_.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 }
+                if (errno == EAGAIN) ext_eagain_.fetch_add(1, std::memory_order_relaxed);
                 if (errno != EAGAIN || nested || t_rm_reader_) break;
             }
             gateRelax(spin);
@@ -890,10 +891,79 @@ class CompressorThread {
     // ext_uffd_: an ext page's reclaim MOVEs its frame there instead of into
     // the scratch, so the MOVE is issued on ext_uffd_ (MOVE needs its
     // destination on the issuing uffd) and fails EAGAIN while a raw mremap /
-    // munmap is in flight (see the remap note at ext_uffd_). Dropped (madvise)
-    // like the scratch, outside any gated section: the REMOVE event that
-    // generates names no tracked page.
+    // munmap is in flight (see the remap note at ext_uffd_). Its frames are
+    // dropped by dropTwin(), outside any gated section.
     char* ext_twin_ = nullptr;
+    // Twin drops without an event (dropTwin). A madvise of a range registered
+    // on ext_uffd_ queues a REMOVE event: the madvise blocks until the reader
+    // has read it, and every ioctl on ext_uffd_ (an app's restore COPY, a
+    // reclaim MOVE, a ZEROPAGE) fails EAGAIN meanwhile (mmap_changing). On
+    // HotSpot every REMOVE event the reader read came from these drops (#207).
+    // So the dropped range is unregistered first: the madvise of an
+    // unregistered range queues no event; it is registered again before the
+    // owner's next MOVE into it. Only the range's owner MOVEs into it (the
+    // fault slot's twin page, or the batch twin under rbatch_busy_), and it
+    // drops synchronously, so no MOVE into the range runs while it is
+    // unregistered. A failed re-register leaves it unregistered: a MOVE into
+    // it then fails EINVAL, registers the page and retries once (uffdMove);
+    // if that fails too the shadow is discarded and the page stays live
+    // (model/SmashTwinDrop.tla, RegFail). The MOVE is never issued on the
+    // event-less uffd_ instead (that is `_scratchmove_buggy` of
+    // SmashRawRemap: a foreign frame at a stale address). The probe page of
+    // vm::extChangeWait() is never in a dropped range.
+    // SMASH_TWIN_UNREG=0: the old drop, with its event (A/B and tests).
+    bool twin_unreg_ = true;
+    std::atomic<uint64_t> twin_drops_{0}, twin_drop_ns_{0}, twin_reg_fail_{0}, rm_twin_events_{0},
+        ext_eagain_{0};
+    void dropTwin(char* p, size_t len) {
+#ifdef __linux__
+        const uint64_t t0 = pstats::monoNs();
+        bool done = false;
+        if (twin_unreg_) {
+            struct uffdio_range r{};
+            r.start = reinterpret_cast<uintptr_t>(p);
+            r.len = len;
+            if (ioctlRaw(ext_uffd_, UFFDIO_UNREGISTER, &r) == 0) {
+                syscall(SYS_madvise, p, len, MADV_DONTNEED);  // no event: not registered
+                (void)twinRegister(p, len);
+                done = true;
+            }
+        }
+        if (!done) syscall(SYS_madvise, p, len, MADV_DONTNEED);
+        twin_drops_.fetch_add(1, std::memory_order_relaxed);
+        twin_drop_ns_.fetch_add(pstats::monoNs() - t0, std::memory_order_relaxed);
+#else
+        (void)p; (void)len;
+#endif
+    }
+    // (Re-)register a twin range MISSING on ext_uffd_. False (counted in
+    // twin_reg_fail_) leaves it unregistered: see dropTwin.
+    bool twinRegister(char* p, size_t len) {
+#ifdef __linux__
+#ifdef SMASH_TEST_HOOKS
+        // twin_reg_fail: fail this many re-registers (twin_regfail test).
+        if (testHooks().twin_reg_fail.load(std::memory_order_relaxed) > 0 &&
+            testHooks().twin_reg_fail.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            twin_reg_fail_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+#endif
+        struct uffdio_register reg{};
+        reg.range.start = reinterpret_cast<uintptr_t>(p);
+        reg.range.len = len;
+        reg.mode = UFFDIO_REGISTER_MODE_MISSING;
+        if (ioctlRaw(ext_uffd_, UFFDIO_REGISTER, &reg) == 0) return true;
+        twin_reg_fail_.fetch_add(1, std::memory_order_relaxed);
+#else
+        (void)p; (void)len;
+#endif
+        return false;
+    }
+    // Drop one scratch page's frame: a twin page through dropTwin.
+    void dropScratch(void* page) {
+        if (isTwin(page)) dropTwin(static_cast<char*>(page), kPageSize);
+        else uffdDrop(page);
+    }
     bool isTwin(const void* p) const {
         const uintptr_t a = reinterpret_cast<uintptr_t>(p), b = reinterpret_cast<uintptr_t>(ext_twin_);
         return ext_twin_ && a >= b && a < b + scratchPages() * kPageSize;
@@ -1033,6 +1103,7 @@ class CompressorThread {
                         return true;
                     }
                     if (syscall(SYS_ioctl, ext_uffd_, UFFDIO_COPY, &c) == 0) return true;
+                    if (errno == EAGAIN) ext_eagain_.fetch_add(1, std::memory_order_relaxed);
                     if (errno != EAGAIN || nested) break;
                     c.copy = 0;
                 }
@@ -1118,6 +1189,7 @@ class CompressorThread {
             // removed_ page gets nothing (ECANCELED; the caller drops the
             // frame and the page stays MISSING, i.e. zero).
             const bool nested = gateNested();  // before the section (see gateNested)
+            bool rereg = false;  // the twin page re-registered once (see dropTwin)
             for (unsigned spin = 0;; ++spin) {
                 {
                     GateGuard g(this, true);
@@ -1141,9 +1213,20 @@ class CompressorThread {
                     if (src_ext && ext_twin_ && !isTwin(dst)) { errno = EINVAL; return false; }
                     m.move = 0;
                     if (syscall(SYS_ioctl, fd, UFFDIO_MOVE, &m) == 0) return true;
+                    if (errno == EAGAIN) ext_eagain_.fetch_add(1, std::memory_order_relaxed);
+                    // EINVAL into a twin page: its re-register after a drop
+                    // failed (see dropTwin). Register it (outside the
+                    // section) and retry once; still EINVAL: refused.
+                    if (errno == EINVAL && src_ext && isTwin(dst) && !rereg) {
+                        rereg = true;
+                        goto reregister;
+                    }
                     if (errno != EAGAIN || nested) return false;
                 }
                 gateRelax(spin);
+                continue;
+            reregister:  // outside the section: REGISTER takes mmap_write_lock
+                if (!twinRegister(static_cast<char*>(dst), kPageSize)) { errno = EINVAL; return false; }
             }
         }
         for (int tries = 0; tries < 16; ++tries) {
@@ -1323,6 +1406,7 @@ private:
         const char* e = std::getenv("SMASH_EXT_REMOVE");
         const bool want_remove = !(e && e[0] == '0');
         if (!want_remove) return;  // negative tests: external pages on uffd_, no events
+        if (const char* tu = std::getenv("SMASH_TWIN_UNREG")) twin_unreg_ = tu[0] != '0';
         int fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
         if (fd < 0) fd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK));
         if (fd < 0) { ext_uffd_fallback(); return; }
@@ -1484,6 +1568,8 @@ private:
                     }
                     if (msgs[m].event != UFFD_EVENT_REMOVE) continue;
                     rm_events_.fetch_add(1, std::memory_order_relaxed);
+                    if (isTwin(reinterpret_cast<void*>(msgs[m].arg.remove.start)))
+                        rm_twin_events_.fetch_add(1, std::memory_order_relaxed);  // smash's own drop (SMASH_TWIN_UNREG=0)
                     const uintptr_t lo = msgs[m].arg.remove.start & ~(uintptr_t{kPageSize} - 1);
                     const uintptr_t hi = msgs[m].arg.remove.end;
                     for (uintptr_t p = lo; p < hi; p += kPageSize) {
@@ -6030,7 +6116,7 @@ private:
         if (removedFlag(i)) {
             // A discard covered the page: the frame holds pre-discard
             // contents. Drop it; the page stays MISSING (reads zero).
-            uffdDrop(scratch);
+            dropScratch(scratch);
             discardRemovedReclaimLocked(i);
             releaseFaultSlot(slot);
             locks_->unlock(i);
@@ -6044,13 +6130,13 @@ private:
                                     fault_slots_[slot].buf, compressed_[i].compressedSize(),
                                     kPageSize, algo, sc);
         if (reclaimVerify(scratch, fault_slots_[slot].buf, i)) {
-            uffdDrop(scratch);
+            dropScratch(scratch);
             shadow_tick_[i] = 0;
             states_->set(i, PageState::COMPRESSED);
         } else {
             // Written since the snapshot: put the frame back, keep it live.
             // Returns only once the data is back (copied: drop the scratch).
-            if (!restoreScratchLocked(i, page_addr, scratch)) uffdDrop(scratch);
+            if (!restoreScratchLocked(i, page_addr, scratch)) dropScratch(scratch);
             releaseBlob(i);
             compressed_[i] = {};
             shadow_tick_[i] = 0;
@@ -6175,8 +6261,8 @@ private:
         }
         releaseFaultSlot(slot);
         if (used) syscall(SYS_madvise, uffd_rbatch_, static_cast<size_t>(used) * kPageSize, MADV_DONTNEED);
-        if (used_twin)  // the ext pages' frames (see ext_twin_)
-            syscall(SYS_madvise, extTwin(uffd_rbatch_), static_cast<size_t>(used_twin) * kPageSize, MADV_DONTNEED);
+        if (used_twin)  // the ext pages' frames, without an event (see dropTwin)
+            dropTwin(extTwin(uffd_rbatch_), static_cast<size_t>(used_twin) * kPageSize);
         rbatch_busy_.store(false, std::memory_order_release);
 #else
         for (int k = 0; k < n; ++k) locks_->unlock(rb[k]);
@@ -10608,6 +10694,19 @@ public:
                                      (unsigned long long)self->rm_remap_stale_.load(std::memory_order_relaxed),
                                      (unsigned long long)self->rm_stale_busy_.load(std::memory_order_relaxed),
                                      (unsigned long long)self->snap_skips_.load(std::memory_order_relaxed));
+            if (n > 0) (void)!write(2, buf, (size_t)n);
+            // Twin-scratch drops (dropTwin): drops, time in them, failed
+            // re-registers, REMOVE events they generated, and EAGAINs on
+            // ext_uffd_ ioctls (an unread event of any kind).
+            n = smash::safe_snprintf(buf, sizeof(buf),
+                                     "[smash stats] twin_drops unreg=%s drops=%llu drop_us=%llu reg_fail=%llu "
+                                     "twin_events=%llu ext_eagain=%llu\n",
+                                     self->twin_unreg_ ? "on" : "off",
+                                     (unsigned long long)self->twin_drops_.load(std::memory_order_relaxed),
+                                     (unsigned long long)(self->twin_drop_ns_.load(std::memory_order_relaxed) / 1000),
+                                     (unsigned long long)self->twin_reg_fail_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->rm_twin_events_.load(std::memory_order_relaxed),
+                                     (unsigned long long)self->ext_eagain_.load(std::memory_order_relaxed));
             if (n > 0) (void)!write(2, buf, (size_t)n);
         }
 #endif

@@ -457,6 +457,23 @@ if(NOT APPLE)
     set_tests_properties(test_ext_eagain_${_ee} PROPERTIES TIMEOUT 120
       FAIL_REGULAR_EXPRESSION "UFFDIO_COPY failed|FATAL")
   endforeach()
+  # smash's drops of its twin scratch queue no REMOVE event (dropTwin): the
+  # exit stats must show none (no app discard here). _nofix_fails: the old
+  # drop (SMASH_TWIN_UNREG=0), one event per drop.
+  foreach(_ee twin_noevent twin_regfail)
+    add_test(NAME test_ext_eagain_${_ee}
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+        "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_STATS=1"
+        $<TARGET_FILE:ext_eagain_test> ${_ee})
+    set_tests_properties(test_ext_eagain_${_ee} PROPERTIES TIMEOUT 240
+      FAIL_REGULAR_EXPRESSION "UFFDIO_COPY failed|FATAL|remove_events on events=[1-9]")
+  endforeach()
+  add_test(NAME test_ext_eagain_twin_noevent_nofix_fails
+    COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>"
+      "SMASH_TRACK_EXTERNAL=1" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_STATS=1"
+      "SMASH_TWIN_UNREG=0" $<TARGET_FILE:ext_eagain_test> twin_noevent)
+  set_tests_properties(test_ext_eagain_twin_noevent_nofix_fails PROPERTIES TIMEOUT 240 WILL_FAIL TRUE
+    FAIL_REGULAR_EXPRESSION "remove_events on events=[1-9]")
   # Raw mremap of a mapping with compressed pages: an inline syscall
   # (UFFD_EVENT_REMAP, uffd only) and libc's syscall() (dispatched to the
   # mremap interposer, both modes).

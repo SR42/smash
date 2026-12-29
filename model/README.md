@@ -385,6 +385,8 @@ TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
   both fail (scratch frame dropped).
 - `SmashGateRetry` — EAGAIN on an external page's ioctl: retry outside every
   section, give up only when nested.
+- `SmashTwinDrop` — freeing the twin scratch's frames without a REMOVE
+  event (unregister, madvise, register again) vs the other ways considered.
 - `SmashLockToken` — PR #153's one-word page lock across fork on macOS
   (Mach port tokens reassigned in the child).
 - `run_all.sh` — re-runs every cfg (with `-deadlock` for the terminating
@@ -624,6 +626,7 @@ stated.
 | SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
 | raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
 | EAGAIN on an ext_uffd_ ioctl (an unread event): retry or give up | the `nested` test before the shared section in `uffdCopy`, `uffdMove`, `zeroFillObservedLocked` (`gateNested`) | ✔ `SmashGateRetry` (see its section) |
+| freeing the twin scratch's frames (no REMOVE event) | `dropTwin` / `twinRegister` / `dropScratch` (reclaimBatch, uffdReclaim); the EINVAL re-register in `uffdMove` | ✔ `SmashTwinDrop` (see its section) |
 | the REMOVE-event reader's lifetime (destruction, stop(), fork) | `removeReaderLoop` (the eventfd `rm_wake_fd_`, `rm_stop_`), `stopRemoveReader` from `~CompressorThread`, `resetForFork` | ✔ `SmashReaderLifetime` (see its section) |
 | raw mremap / munmap of an external uffd page smash holds (UFFD_EVENT_REMAP / _UNMAP) | the remap note at `ext_uffd_`; the reader's re-key (`rekeyExternalRange`) and UNMAP drop; `extTarget` and the in-section `pageAddress` of `uffdCopy` / `uffdResolve` / `uffdMove` / `restoreScratchLocked`; the ext MOVE out into the twin scratch `ext_twin_`; `snapRead` (`vm::SnapGuard`); `vm::extChangeWait` in `ext::registerRange` / `ext::detachRange` | ✔ `SmashRawRemap` (protocol as encoded there; see its section) |
 | SmashAllocSettle: refill settle, alloc hold, stale lanes | `settleRefillBatch` (smash_heap.cpp) from `ThreadCache::refill` → `settleAllocPage`; `ThreadCache::markCachedLanes` → `holdCachedRange` (`scanThreadCaches`, after `scanFutexWaiters` in the tick); the stale bit in `ThreadCache::allocate` / `deallocate` (core/thread_cache.h) and `settleStaleLane` from `refill` / `drain`; `allocHeld` in `phase1Range` (uses the hold), `phase2Range`, `compressPage` (after the CAS, fenced), `armReadCheck`, `escalateToDeepMonitoring`, `flushPhase3Run` (compressor_thread.h) | ✔ refill path proven (Lean, every floor, Phase 3 on or off); cache path TLC only, with the residual windows below |
@@ -1545,3 +1548,41 @@ NDisc = 2, MaxRound = 3, Nested = TRUE. `TMPDIR=<scratch> ONLY=SmashGateRetry ba
 Not modeled: the page lock (each actor holds its own page's), several pages, the twin drop as a separate actor (it is a discard).
 
 Regression tests: `tests/ext_eagain_test.cpp` (`test_ext_eagain_copy`, `test_ext_eagain_moveback`; hooks `rm_delay_us`, `ext_mismatch`, `ext_moved_cb`). On master `copy` prints "UFFDIO_COPY failed (errno 11, copy -11 ...)" and `moveback` aborts; with the fix both pass.
+
+## Freeing the twin scratch's frames without an event (SmashTwinDrop)
+
+An external page's reclaim MOVEs its frame into the twin scratch `ext_twin_`, which is registered on ext_uffd_ so that the MOVE fails EAGAIN while a raw mremap is in flight (`SmashRawRemap`). After the verify, smash freed the twin's frames with `madvise(MADV_DONTNEED)` of the registered range. Each such madvise queued a REMOVE event: it blocked the compressor until the reader had read it, and every COPY / ZEROPAGE / MOVE on ext_uffd_ (an app's restore of a compressed external page, another reclaim) failed EAGAIN meanwhile (#207: on HotSpot every REMOVE event read before an EAGAIN came from the twin).
+
+`dropTwin` (compressor_thread.h) now unregisters the dropped range, madvises it (an unregistered range queues no event), and registers it again. Only the range's owner MOVEs into it (a fault slot's twin page, or the batch twin under `rbatch_busy_`), and it drops synchronously, so no MOVE into the range runs while it is unregistered. A failed REGISTER leaves the range unregistered: the next MOVE into it gets EINVAL, registers that page and retries once (`uffdMove`); if that fails too the shadow is discarded and the page stays live. The MOVE never falls back to the event-less uffd_. `SMASH_TWIN_UNREG=0` restores the old drop (A/B and the negative test).
+
+Other ways considered (measured with a standalone microbenchmark on the x86-64 test host, a 64-page batch, 1000 batches, 3 interleaved runs each):
+- `MADV_FREE`: still queues a REMOVE event (`madvise_dontneed_free` calls `userfaultfd_remove`), and leaves the frames mapped, so the next MOVE into the twin would fail EEXIST. Rejected.
+- MOVE the frames back to a pool on uffd_ (per page, or one ranged MOVE), then madvise the pool: no event, but one TLB flush per page: 358 µs (per page) or 191 µs (ranged) per batch against 28 µs for the DONTNEED with its event (690-860 µs vs 39 µs with 16 busy threads). Rejected.
+- Unregister / madvise / register: 25 µs per batch (34 µs with 16 busy threads), no event, no EAGAIN seen by a probe thread (against 1.3-4.3% of the probe's ioctls with the event). Chosen.
+- Larger batches: fewer events, but each still blocks and opens the EAGAIN window, and the frames stay resident longer.
+- The reader recognising the twin's events and reading them without the gate: unsafe, see `_readerskip_buggy`.
+
+Measured on the x86-64 test host (3 interleaved runs per config; master vs this change; details in the PR): the twin's REMOVE events go to 0 (JLat ~10.9k per run, G1 ~3k, JFR ~4.2k, Redis 6.2 with bundled jemalloc ~24.6k), and EAGAINs on ext_uffd_ ioctls go to 0 (Redis: 13-14k to 16-101). Uncontended, latency, throughput and compressor CPU do not change measurably. With the JVM confined to 8 CPUs next to 8 busy loops, JLat's p99.9 goes from 9.7-14.7 ms to 68 µs, and its maximum from 124-769 ms to 13-17 ms. The reader thread waited for a CPU, and every app restore waited for it.
+
+`SmashTwinDrop.tla`: one external page; the compressor (snapshot, gated MOVE out into the twin, verify, commit or gated MOVE back, unlock, free the twin's frame), the reader (gate exclusive across read() and the processing: re-key, removed_), the app (loads, stores, a gated restore on a fault), one raw DONTNEED of the compressed page, one raw mremap A -> B with a foreign mapping appearing at A. The zpend_ window is `SmashRawDiscard`'s, unchanged, and not repeated here (the discard starts while the page is compressed). Deadlock checking on (only the final state stutters).
+
+| cfg | Variant | result |
+|---|---|---|
+| `_fixed` | unreg; the re-register may fail (RegFail); MaxW = MaxComp = 3 | no error, 128453 distinct states, depth 49 |
+| `_noregfail_fixed` | unreg, every re-register succeeds | no error, 21977 distinct states, depth 37 |
+| `_masterapp_fixed` | event (master), MaxW = MaxComp = 3 | no error, 214685 distinct states: master is safe, only slower |
+| `_master_buggy` | event, NoSelfStall | NoSelfStall violated: an app restore meets EAGAIN while the only unread event is smash's own twin drop (9-state trace) |
+| `_scratch_buggy` | a MOVE that finds the twin unregistered goes to the plain scratch on uffd_ | NoForeignTheft violated (16-state trace: a re-register fails, a raw mremap, the MOVE at the stale address) |
+| `_async_buggy` | the twin's frames freed out of line (a batched / recycling dropper thread) | NoLostData violated (10-state trace: the frame the verify must MOVE back is freed first) |
+| `_readerskip_buggy` | the reader reads without the gate while a twin drop is in flight | NoLostData violated (19-state trace: an app discard read in the same read() is flagged after a restore copied the pre-discard blob) |
+
+`TMPDIR=<scratch> ONLY=SmashTwinDrop bash model/run_all.sh <tla2tools.jar> <logdir> 8` (TLC 2026.12.03).
+
+`SmashTwinDrop.lean` (coarser: "some event unread" instead of the count; the read also wakes the issuer):
+- `unreg_safe`: unreg with failing re-registers, every reachable state: no foreign theft, no lost write, no stale restore, no restore stalled by a twin drop (inductive invariant `Inv`, any number of reclaims, remaps and discards).
+- `event_stall`, `scratch_theft`, `async_lost`, `readerskip_stale`: the four traces.
+- Axioms: `propext` only (the traces: none). Checked with `~/.elan/bin/lean`, Lean 4.37.1.
+
+Not modeled: several pages and batches (each batch range has one owner), the probe page of `vm::extChangeWait` (never in a dropped range), the VMA split and merge of the unregister / register.
+
+Tests: `tests/ext_eagain_test.cpp` `twin_noevent` (three rounds of reclaim and restore, no app discard; the ctest fails on `remove_events on events=[1-9]` in the exit stats), `twin_noevent_nofix_fails` (`SMASH_TWIN_UNREG=0`, WILL_FAIL), `twin_regfail` (hook `twin_reg_fail`: the first 4 re-registers fail; data intact, the failures consumed).

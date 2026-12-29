@@ -4,7 +4,7 @@
 // External pages smash reclaims through uffd live on a second userfaultfd
 // (ext_uffd_, with UFFD_FEATURE_EVENT_REMOVE). While an event on it is
 // unread (a raw madvise(DONTNEED) of a registered range blocks until smash's
-// reader reads it, and so does smash's own drop of its twin scratch), the
+// reader reads it; smash's own drop of its twin scratch did too before dropTwin), the
 // kernel fails every UFFDIO_COPY / ZEROPAGE / MOVE on that uffd with EAGAIN
 // (ctx->mmap_changing). Each such effect runs in a shared section of
 // rm_gate_ and is meant to leave the section and retry. On master the retry
@@ -26,6 +26,14 @@
 //             MOVE back gives up at once, restoreScratchLocked's 50 rounds
 //             (~50 ms) of UFFDIO_COPY all fail EAGAIN too, and smash aborts
 //             ("FATAL: uffd reclaim could not put page back").
+//   twin_noevent  three rounds of reclaim and restore, no app discard: the
+//             compressor's drops of its twin scratch must queue no REMOVE
+//             event (the ctest requires "remove_events on events=0" in the
+//             exit stats). Master: one event per drop (and every ext ioctl
+//             meanwhile EAGAIN).
+//   twin_regfail  the same with the first 4 re-registers of a dropped twin
+//             range failing (twin_reg_fail hook): the next MOVE into such a
+//             page gets EINVAL, registers it and retries; data intact.
 //
 // Run with LD_PRELOAD=libsmash_testhooks, SMASH_TRACK_EXTERNAL=1,
 // SMASH_COLD_TIMEOUT_SEC=1, SMASH_DEFER_PHASES_MS=0.
@@ -192,6 +200,50 @@ int testMoveback() {
     return 0;
 }
 
+// Wait until every page but 0 is COMPRESSED (reclaimed: its frame was MOVEd
+// into the twin scratch and the twin dropped). False after `secs`.
+bool waitCompressed(const char* name, double secs) {
+    const double t0 = nowSec();
+    while (countState(g_base, 2) < kPages - 1) {
+        if (nowSec() - t0 > secs) {
+            fprintf(stderr, "FAIL [%s]: only %zu of %zu pages compressed in %.0f s\n", name, countState(g_base, 2),
+                    kPages - 1, secs);
+            return false;
+        }
+        usleep(100 * 1000);
+    }
+    return true;
+}
+
+// Reclaim, restore, reclaim again, with no discard by the app: smash's own
+// drops of the twin scratch must not generate REMOVE events (each one blocks
+// the compressor until the reader reads it and makes every ext ioctl fail
+// EAGAIN meanwhile). The ctest checks the exit stats: "remove_events on
+// events=0". `fails` (twin_regfail): the first re-registers of a dropped
+// twin range fail; the MOVEs into it register it again.
+int testReclaim(const char* name, int fails) {
+    if (setup(name)) return 1;
+    if (fails) g_hooks->twin_reg_fail.store(fails);  // (a library without the hook: twin_noevent only)
+    for (int round = 0; round < 3; ++round) {
+        if (!waitCompressed(name, 60)) return 1;
+        size_t bad = 0;
+        for (size_t i = 1; i < kPages; ++i) bad += !pageIs(g_base, i);  // restores every page
+        if (bad) {
+            fprintf(stderr, "FAIL [%s]: %zu pages wrong after restore (round %d)\n", name, bad, round);
+            return 1;
+        }
+    }
+    const int left = fails ? g_hooks->twin_reg_fail.load() : 0;
+    fprintf(stderr, "ext_eagain_test: %s: 3 rounds of reclaim and restore; forced re-register failures left %d\n",
+            name, left > 0 ? left : 0);
+    if (fails && left > 0) {
+        fprintf(stderr, "FAIL [%s]: the forced re-register failures were not reached\n", name);
+        return 1;
+    }
+    fprintf(stderr, "ext_eagain_test: %s PASSED\n", name);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -205,6 +257,8 @@ int main(int argc, char** argv) {
     const char* which = argc > 1 ? argv[1] : "copy";
     if (!std::strcmp(which, "copy")) return testCopy();
     if (!std::strcmp(which, "moveback")) return testMoveback();
-    fprintf(stderr, "usage: %s copy|moveback\n", argv[0]);
+    if (!std::strcmp(which, "twin_noevent")) return testReclaim(which, 0);
+    if (!std::strcmp(which, "twin_regfail")) return testReclaim(which, 4);
+    fprintf(stderr, "usage: %s copy|moveback|twin_noevent|twin_regfail\n", argv[0]);
     return 2;
 }
