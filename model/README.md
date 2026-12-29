@@ -389,8 +389,42 @@ TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
   event (unregister, madvise, register again) vs the other ways considered.
 - `SmashLockToken` — PR #153's one-word page lock across fork on macOS
   (Mach port tokens reassigned in the child).
+- `SmashLiveness` — progress of the fault / deferred-reclaim protocol (the
+  other models check safety only). Properties: `AccessCompletes` (every access
+  completes, even if the page is reclaimed again before the retry),
+  `LocksReleased`, `ColdCompressed` (a compressible page nobody touches ends up
+  COMPRESSED and stays so). Results and assumptions: "Liveness" below.
 - `run_all.sh` — re-runs every cfg (with `-deadlock` for the terminating
   models) and every `.lean` (`#print axioms`).
+
+### Liveness (`SmashLiveness`)
+
+| Config | Expect | Result | Distinct states | Trace |
+|---|---|---|---|---|
+| `_uffd_fixed` (2 pages, 2 threads, 1 fault slot) | pass | all three properties hold | 9846 | - |
+| `_classic_fixed` (mprotect path, one incompressible page) | pass | all three hold | 12776 | - |
+| `_prefetch_fixed` | pass | `AccessCompletes`, `LocksReleased` hold | 14855 | - |
+| `_threads3_fixed` (1 page, 3 threads) | pass | all three hold | 981 | - |
+| `_prefetch_untimed_buggy` | violated | livelock: the page is reclaimed during every prefetch | 9715 (at stop) | 38 |
+| `_blockprefetch_buggy` | violated | deadlock: a prefetch that waits for a lock while holding a slot | 4674 (at stop) | 23 |
+| `_weaklocks_buggy` | violated | starvation on a lock / slot / retry | 9846 | 89 |
+
+Progress is conditional. It assumes:
+1. **Fair locks.** Page locks and fault slots are test-and-set spins with no
+   queue; the code does not bound how often a thread can lose the race
+   (`_weaklocks_buggy`).
+2. **Prefetch does not always outlast the cold timeout.** The handler restores
+   the page, prefetches, then retries; the compressor could in principle take
+   the page back in between, every time (`_prefetch_untimed_buggy`). The window
+   is microseconds against seconds, but nothing enforces it.
+
+`ColdCompressed` is not claimed with prefetch on (a neighbour's faults can keep
+restoring a cold page). Not modeled: fork, external memory, thrash back-off (a
+bounded delay), a restore that fails for lack of VMAs. 2 pages with 3 threads
+has 79,610 states, but its temporal check did not finish in 85 s on one laptop
+core; it has not been completed. The older `FaultedThreadResumed` formula in
+`SmashCore.tla` is violated under that module's `Spec` (weak fairness only, 1
+page), as expected for a lock without a queue.
 
 ## The Bug (Found May 2024)
 
@@ -716,7 +750,7 @@ stated.
    - The syscall EFAULT retry semantics (agents/syscall-compat.md).
    - #152 routing memo and #154 thrash backoff: audited, they affect policy
      only, never protection, restore or pin ordering.
-   - Liveness: no cfg checks a liveness PROPERTY. The gate configs check
+   - Liveness: at the time of the audit no cfg checked it (see "Liveness" for `SmashLiveness`). The gate configs check
      deadlock freedom (a safety property) only.
    - `makeResidentPageWritable`'s destructive remap fallback: **removed** by
      #167.

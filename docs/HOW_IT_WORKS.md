@@ -41,6 +41,6 @@ What is *not* proven:
 - that the C++ code matches the models: they are hand-written abstractions, with no refinement proof;
 - weak (ARM64) memory ordering: sequentially consistent memory is assumed;
 - the compression codecs;
-- liveness: no TLC run checks a liveness property.
+- liveness beyond a small model: `SmashLiveness` checks that accesses complete, locks are released and cold pages get compressed, assuming fair locks and a prefetch shorter than the cold timeout.
 
 The TLC runs are bounded. Every configuration is exhausted at its stated bounds, `SmashCore.cfg` at 951M distinct states. See [model/README.md](../model/README.md).
