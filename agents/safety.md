@@ -104,8 +104,7 @@ was ignored everywhere.
 `SMASH_MAX_FAULT_RATE=N` (refaults/s budget). Each tick: if the tick's
 decompress-fault rate is > N, the multiplier doubles; if it is < N/2 it decays
 by 1/8; in between it holds. Range 1× .. 255×, x256 fixed point. It scales the
-cold threshold in `effectiveColdFloor()`, after `SMASH_ADAPTIVE_COLD`'s
-resident-size scaling, and the result is clamped to 255 (the 8-bit cold
+cold threshold in `effectiveColdFloor()`, and the result is clamped to 255 (the 8-bit cold
 counter). The ROI model (`compression_roi.h`) is not modified: Phase 2 gates on
 the scaled floor before `shouldCompress`, and ROI already grows with cold
 count, so a higher floor means fewer, colder, higher-ROI candidates. The
