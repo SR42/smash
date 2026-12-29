@@ -860,7 +860,7 @@ class CompressorThread {
         int8_t last_dir = 0;
         uint8_t depth = 0;
         uint8_t probe = 0;       // made by a probe fault, not yet credited
-        uint32_t bucket = UINT32_MAX;
+        uint32_t bucket = UINT32_MAX;   // of the fault that made it; UINT32_MAX: unknown
     };
     PfStream pf_streams_[kPrefetchStreams] = {};
     uint32_t pf_clock_ = 0;
@@ -6410,7 +6410,14 @@ private:
     // (*fwd) a fault on page p, from the stream table. True when the fault
     // joined a stream. `bucket`, `probe`: the fault's bucket and whether
     // it is a probe (pf_adj_); a probe that starts a stream is counted as
-    // a miss now and credited when a fault joins the stream. Runs in the
+    // a miss now and credited when a fault of its bucket joins the stream.
+    // The first fault next to a lone one, from another bucket, makes a pair
+    // and not yet a stream (from upstream #217): one lookup that reads two
+    // objects of two call sites faults on two neighbouring spans, at a random
+    // place each time (Redis: the hash entry, then the key), and each such
+    // pair restored two pages nobody read. It joins, restores nothing, is no
+    // evidence for speculation, and the next fault there makes the stream.
+    // A scan across such spans starts one fault later. Runs in the
     // fault handler: no allocation, and the table is taken or left.
     bool prefetchWindow(size_t p, int* back, int* fwd, size_t bucket, bool probe,
                         size_t* passed_lo, size_t* passed_hi) {
@@ -6439,7 +6446,9 @@ private:
         int fwd_n = 0, back_n = 0;
         if (hit >= 0) {
             PfStream& st = pf_streams_[hit];
-            if (st.probe) {   // the probe fault was followed by one next to it
+            const bool same_bucket = bucket >= kBucketTableLen || st.bucket == UINT32_MAX || st.bucket == bucket;
+            const bool pair = st.depth == 0 && !same_bucket;
+            if (st.probe && same_bucket) {   // the probe fault was followed by one next to it
                 st.probe = 0;
                 if (pf_adj_ && st.bucket < kBucketTableLen) {
                     const int a = pf_adj_[st.bucket].load(std::memory_order_relaxed);
@@ -6468,10 +6477,11 @@ private:
             const int holes = static_cast<int>(behind < static_cast<size_t>(w) ? behind : static_cast<size_t>(w));
             if (dir >= 0) { fwd_n = w; back_n = holes; }
             else { back_n = w; fwd_n = holes; }
+            if (pair) { fwd_n = back_n = 0; hit = -1; }
         } else {
             const bool counted = probe && pf_adj_ && bucket < kBucketTableLen;
             pf_streams_[victim] = PfStream{p, p, now, 0, 0, 0, static_cast<uint8_t>(counted),
-                                           counted ? static_cast<uint32_t>(bucket) : UINT32_MAX};
+                                           bucket < kBucketTableLen ? static_cast<uint32_t>(bucket) : UINT32_MAX};
             if (counted) {
                 const int a = pf_adj_[bucket].load(std::memory_order_relaxed);
                 pf_adj_[bucket].store(static_cast<uint8_t>(a - a / 16), std::memory_order_relaxed);

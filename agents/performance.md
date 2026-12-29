@@ -1463,6 +1463,28 @@ A scan is a tenth faster and takes 40 % of the faults; random reads take 42 %
 of the time and bring back half the memory, because four of the five pages
 the fixed window restored for each of them were never read.
 
+**Pairs of faults from two call sites** (since 2026-12-29, from upstream #217;
+6-CPU VM, medians, old and new library interleaved, 2 s floor). Redis with
+600 000 values of about 100 bytes of JSON, cooled, then 2000 random GETs a
+second for 10 s; and a scratch program that reads an entry and its 200-byte
+value, 10 000 lookups a second for 8 s:
+
+| | before | after |
+|---|---|---|
+| Redis, half deleted (5 runs): RSS while serving, MiB | 95.7 | 90.1 |
+| prefetched pages / of them seen read | 10 080 / 1 620 | 5 549 / 977 |
+| p50, p99, us | 72, 218 | 75, 208 |
+| Redis, all values (3): RSS, MiB | 93.1 | 90.8 |
+| entry and value (5): RSS, MiB | 120 | 115 |
+| p99, us | 74 | 46 |
+| mean, us | 9.4 | 9.9 |
+
+The latency of Redis did not move beyond its spread (upstream: p99 4.2 to
+1.1 ms and RSS 227 to 193 MiB on a Graviton4). The scratch program's
+mean is 5 % worse: its table is small and read all over, so a good half of the
+pages the pairs guessed were read later. `bench_sqlite` and
+`bench_prefetch_scan`: no change in any figure (3 runs each).
+
 **A heap that is read again and again** is where upstream's policy loses,
 and where the fixed window already did (a scratch program: 256 MiB of 512 B
 objects, read in allocation order every 6 s, eight times; whole-process CPU):

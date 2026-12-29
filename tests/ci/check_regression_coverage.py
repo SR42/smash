@@ -73,6 +73,7 @@ REQUIRED = [
     ("pthread_getattr_np as a thread's first allocation", r"test_thread_getattr(_large_only)?", "linux", 2),
     ("JVM 'pthread_getattr_np failed with error = 14': malloc handed out a block on a compressed page and "
      "the kernel's first write was refused (upstream #201)", r"test_malloc_kernel_write(_protread|_uffd)?", "linux", 3),
+    ("two adjacent faults from different call sites taken for a scan (upstream #217)", r"test_prefetch", "linux", 1),
     ("libsmash behind another malloc: strdup's block, fork(), dlerror() (upstream #214)",
      r"test_foreign_malloc_(strings|fork|dlerror)_te[01]", "linux", 6),
     ("a large block freed while watched came back inaccessible (upstream #218)",
