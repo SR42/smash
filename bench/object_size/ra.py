@@ -1,4 +1,5 @@
-"""rust-analyzer on its own source: index, idle, then hover in one file.  ra.py CONFIG REP CPUS IDLE"""
+"""rust-analyzer on its own source: index, idle, then hover in one file.  ra.py CONFIG REP CPUS IDLE
+Expects a rust-analyzer checkout in ~/ra, rustup, and the libraries named in L."""
 import glob, json, os, queue, re, subprocess, sys, threading, time
 H=os.path.expanduser('~'); sm=f'{H}/build/libsmash.so'; je=f'{H}/alloc/lib/libjemalloc.so'
 L={'glibc':'','jemalloc':je,'jemalloc+smash':f'{je}:{sm}','smash-noopt':f'{H}/build/libsmash_noopt.so','smash':sm,'sites-smash':f'{H}/obj/libsitecheck.so:{H}/bdiag/libsmash.so','sites-jemalloc':f'{H}/obj/libsitecheck.so:{je}','hist':f'{H}/obj/libsizehist.so'}

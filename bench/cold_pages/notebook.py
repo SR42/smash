@@ -1,9 +1,9 @@
 """A notebook session: load four data frames, then small cells with think time.
-nb.py LIB|- THINK_S [VAR=VALUE...]   Work moves to another frame every 5 cells
-and comes back to the first ones."""
+notebook.py LIB|- THINK_S [VAR=VALUE...]   Work moves to another frame every 5 cells
+and comes back to the first ones.  Needs jupyter_client, ipykernel, pandas."""
 import json, os, sys, tempfile, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import pm
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import proc_mem as pm
 from jupyter_client import KernelManager
 lib, think = sys.argv[1], float(sys.argv[2])
 extra = dict(x.split("=", 1) for x in sys.argv[3:]); d = tempfile.mkdtemp()

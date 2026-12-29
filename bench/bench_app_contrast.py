@@ -10,6 +10,7 @@ Configurations, all unmodified programs under LD_PRELOAD:
   smash                             smash replaces malloc
   smash@VAR=VALUE[@...]             smash with environment variables set (ablations)
   smash-nozero                      smash built with -DSMASH_ABLATION_NO_ZERO_DEFERRED
+  smash-anypage                     ... with -DSMASH_ABLATION_PLACE_ANY_PAGE=ON
   smash-large16k                    ... with -DSMASH_LARGE_ALLOC_VM_THRESHOLD=16384
 smash runs with its default settings and so do the servers (the older harness
 lowered the cold timeout and Redis's hz).
@@ -19,6 +20,11 @@ data (in-process: the oldest 10% once; Redis/Valkey: uniform GETs). Memory is
 sampled once a second from /proc/<pid>/smaps_rollup; each phase reports its
 time average. A shuffled block holds every (app, config) pair once, and each
 lane takes the next job, so configurations are interleaved.
+
+macOS works too (libraries are .dylib, memory is phys_footprint, no pinning:
+pass --lanes ": :", one ":" per lane; fewer client threads, and memcached is
+driven from Python instead of memtier). phys_footprint leaves out file-backed
+pages, so LevelDB's mapped tables are not counted there.
 
 MongoDB (--apps mongodb, needs pymongo and --mongod) must be built with
 --allocator=system: the released mongod defines malloc and mmap itself, so no
@@ -42,13 +48,19 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import proc_mem as pm  # noqa: E402
+
+EXT = "dylib" if pm.MAC else "so"
+
 APPS = ("sqlite", "rocksdb", "leveldb", "memcached", "memcached-json", "redis", "redis-del", "valkey")
 CONFIGS = ("glibc", "jemalloc", "mimalloc", "jemalloc+smash", "mimalloc+smash", "smash-noopt", "smash")
 
 
 def preload(a, cfg):
-    libs = {"jemalloc": f"{a.alloc_dir}/libjemalloc.so", "mimalloc": f"{a.alloc_dir}/libmimalloc.so",
-            "smash": f"{a.build}/libsmash.so", **{f"smash-{x}": f"{a.build}/libsmash_{x}.so" for x in ("noopt", "nozero", "large16k")}}
+    libs = {"jemalloc": f"{a.alloc_dir}/libjemalloc.{EXT}", "mimalloc": f"{a.alloc_dir}/libmimalloc.{EXT}",
+            "smash": f"{a.build}/libsmash.{EXT}",
+            **{f"smash-{x}": f"{a.build}/libsmash_{x}.{EXT}" for x in ("noopt", "nozero", "large16k", "anypage")}}
     cfg = cfg.split("@")[0]
     if cfg == "glibc":
         return []
@@ -57,10 +69,7 @@ def preload(a, cfg):
     return [os.path.realpath(a.shim), *ls] if a.shim and "+" in cfg else ls
 
 
-def cpu_s(pid):
-    with open(f"/proc/{pid}/stat") as f:
-        v = f.read().rsplit(")", 1)[1].split()
-    return (int(v[11]) + int(v[12])) / os.sysconf("SC_CLK_TCK")
+cpu_s = pm.cpu
 
 
 class Sampler(threading.Thread):
@@ -83,6 +92,11 @@ class Sampler(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             try:
+                if pm.MAC:
+                    m = pm.mem(self.pid)
+                    self.rows.append((time.time(), self.phase, m, m, m))
+                    time.sleep(1)
+                    continue
                 with open(f"/proc/{self.pid}/smaps_rollup") as f:
                     m = dict(re.findall(r"^(Rss|Anonymous|Private_Dirty): +(\d+)", f.read(), re.M))
                 if m:
@@ -93,8 +107,11 @@ class Sampler(threading.Thread):
             self.stop.wait(1)
 
     def summary(self):
-        with open(f"/proc/{self.pid}/status") as f:
-            r = {"peak_mb": int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) / 1024}
+        if pm.MAC:
+            r = {"peak_mb": max(x[2] for x in self.rows)}
+        else:
+            with open(f"/proc/{self.pid}/status") as f:
+                r = {"peak_mb": int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) / 1024}
         for p in dict.fromkeys(x[1] for x in self.rows):
             xs = [x for x in self.rows if x[1] == p]
             if p == "done":
@@ -108,6 +125,8 @@ class Sampler(threading.Thread):
 
 
 def check_libs(pid, libs):
+    if pm.MAC:
+        return  # /proc only
     with open(f"/proc/{pid}/maps") as f:
         m = f.read()
     for x in ("libjemalloc", "libmimalloc", "libsmash"):
@@ -205,6 +224,30 @@ def mc_stats(port):
     return {x.split()[1].decode(): x.split()[2].decode() for x in b.splitlines() if x.startswith(b"STAT")}
 
 
+def mc_part(port, lo, hi, secs, w, q):
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    f, rng, lat, end = s.makefile("rb"), random.Random(w), [], time.time() + secs
+    while time.time() < end:
+        t = time.perf_counter()
+        s.sendall(b"get key:%d\r\n" % rng.randrange(lo, hi))
+        n = int(f.readline().split()[3])
+        f.read(n + 2)
+        f.readline()
+        lat.append(time.perf_counter() - t)
+    q.put(lat)
+
+
+def mc_serve(port, lo, hi, secs):
+    q = multiprocessing.Queue()
+    ps = [multiprocessing.Process(target=mc_part, args=(port, lo, hi, secs, w, q)) for w in range(3)]
+    for p in ps:
+        p.start()
+    lat = sorted(x for _ in ps for x in q.get(timeout=600))
+    for p in ps:
+        p.join()
+    return len(lat) / secs, 1e6 * lat[len(lat) // 2], 1e6 * lat[len(lat) * 99 // 100]
+
+
 def mongo_doc(i):
     v = json.dumps({"id": i, "name": f"user_{i}", "email": f"user{i}@example.com",
                     "address": f"123 Main St, City {i % 100}, State {i % 50}", "phone": f"+1-555-{i % 10000:04d}",
@@ -284,7 +327,7 @@ def server(a, app, pins, port, env, libs, d):
 
         def rbench(test, n, keys):
             """(requests/s, p50 us, p99 us) from the server's own benchmark tool."""
-            o = subprocess.run([*pin_c, f"{bins}/{kind}-benchmark", "-p", str(port), "-c", "50", "--threads", "4",
+            o = subprocess.run([*pin_c, f"{bins}/{kind}-benchmark", "-p", str(port), "-c", "50", "--threads", "2" if pm.MAC else "4",
                                 "-n", str(n), "-d", str(VAL), "-r", str(keys), "-t", test, "--csv"],
                                capture_output=True, text=True, check=True).stdout
             row = list(csv.DictReader(o[o.index('"test"'):].splitlines()))[0]
@@ -295,7 +338,7 @@ def server(a, app, pins, port, env, libs, d):
             while time.time() < end:
                 # The tool rounds the elapsed time to its 250 ms tick: long enough
                 # (about 20 s) that this is about 1 % of the rate.
-                xs.append(rbench("get", 4000000, keys))
+                xs.append(rbench("get", 1500000 if pm.MAC else 4000000, keys))
             return [statistics.median(x[i] for x in xs) for i in range(3)]
 
         def mongo(op, lo, hi, secs=0):
@@ -329,14 +372,17 @@ def server(a, app, pins, port, env, libs, d):
             r["cold_ops_s"], r["cold_p50_us"], r["cold_p99_us"] = mongo("scan", 0, n // 10)
             s.mark("done")
         elif kind == "memcached":
-            o = subprocess.run([*pin_c, a.memtier, "-s", "127.0.0.1", "-p", str(port), "--protocol", "memcache_text",
-                                "--threads", "4", "--clients", "10", "--test-time", str(a.serve), "--ratio", "0:1",
-                                "--key-prefix", "key:", "--key-minimum", str(n - n // 20), "--key-maximum",
-                                str(n - 1), "--hide-histogram"], capture_output=True, text=True, check=True).stdout
-            lines = [re.split(r"\s{2,}", x.strip()) for x in o.splitlines() if x.startswith(("Type", "Totals"))]
-            v = dict(zip(*lines))
-            r.update(ops_s=float(v["Ops/sec"]), p50_us=1000 * float(v["p50 Latency"]),
-                     p99_us=1000 * float(v["p99 Latency"]))
+            if pm.MAC:
+                r["ops_s"], r["p50_us"], r["p99_us"] = mc_serve(port, n - n // 20, n, a.serve)
+            else:
+                o = subprocess.run([*pin_c, a.memtier, "-s", "127.0.0.1", "-p", str(port), "--protocol", "memcache_text",
+                                    "--threads", "4", "--clients", "10", "--test-time", str(a.serve), "--ratio", "0:1",
+                                    "--key-prefix", "key:", "--key-minimum", str(n - n // 20), "--key-maximum",
+                                    str(n - 1), "--hide-histogram"], capture_output=True, text=True, check=True).stdout
+                lines = [re.split(r"\s{2,}", x.strip()) for x in o.splitlines() if x.startswith(("Type", "Totals"))]
+                v = dict(zip(*lines))
+                r.update(ops_s=float(v["Ops/sec"]), p50_us=1000 * float(v["p50 Latency"]),
+                         p99_us=1000 * float(v["p99 Latency"]))
             s.mark("done")
             st = mc_stats(port)
             if int(st["get_misses"]) or int(st["evictions"]) or int(st["curr_items"]) != n:
@@ -358,10 +404,10 @@ def server(a, app, pins, port, env, libs, d):
 
 def one(a, app, cfg, rep, lane, pins):
     libs = preload(a, cfg)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SMASH_") and k != "LD_PRELOAD"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SMASH_") and k != pm.PRELOAD}
     with tempfile.TemporaryDirectory(dir=a.tmp) as d:
         if libs:
-            env["LD_PRELOAD"] = ":".join(libs)
+            env[pm.PRELOAD] = ":".join(libs)
         env.update(x.split("=", 1) for x in cfg.split("@")[1:])
         if "smash" in cfg:
             env["SMASH_METRICS_FILE"] = f"{d}/metrics"
@@ -397,8 +443,8 @@ def table(a, res):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", default="build")
-    ap.add_argument("--alloc-dir", required=True, help="has libjemalloc.so and libmimalloc.so")
-    ap.add_argument("--shim", default="strdup_shim.so", help="built from bench/strdup_shim.c")
+    ap.add_argument("--alloc-dir", required=True, help="has libjemalloc and libmimalloc")
+    ap.add_argument("--shim", default=f"strdup_shim.{EXT}", help="built from bench/strdup_shim.c")
     ap.add_argument("--memtier", default="memtier_benchmark")
     ap.add_argument("--mongod", help="mongod built with --allocator=system")
     ap.add_argument("--mongod-stock", help="released mongod")
@@ -422,7 +468,7 @@ def main():
     res, todo, lock = [], iter(jobs), threading.Lock()
 
     def worker(n, lane):
-        pins = [["taskset", "-c", c] if c else [] for c in lane.split(":")]
+        pins = [["taskset", "-c", c] if c and not pm.MAC else [] for c in lane.split(":")]
         while True:
             with lock:
                 job = next(todo, None)

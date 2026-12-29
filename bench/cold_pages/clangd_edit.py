@@ -1,11 +1,13 @@
 """clangd on part of LLVM: index, idle, then edit-like requests with think time.
-cd.py CLANGD LIB|- THREADS NTU THINK_S [VAR=VALUE...]   needs ~/llvm/{llvm,b}"""
+clangd_edit.py CLANGD LIB|- THREADS NTU THINK_S [VAR=VALUE...]
+LLVM_BUILD (default ~/llvm/b) is an LLVM build directory with
+compile_commands.json and the generated headers."""
 import json, os, queue, re, subprocess, sys, tempfile, threading, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import pm
-H = os.path.expanduser("~"); exe, lib, th, ntu, think = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import proc_mem as pm
+B = os.path.expanduser(os.environ.get("LLVM_BUILD", "~/llvm/b")); exe, lib, th, ntu, think = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
 extra = dict(x.split("=", 1) for x in sys.argv[6:]); d = tempfile.mkdtemp()
-cc = json.load(open(f"{H}/llvm/b/compile_commands.json"))
+cc = json.load(open(f"{B}/compile_commands.json"))
 want = [e for x in ("IR", "Analysis", "Transforms/Utils", "Transforms/Scalar") for e in cc if f"/lib/{x}/" in e["file"]][:ntu]
 json.dump(want, open(f"{d}/compile_commands.json", "w"))
 pin = os.environ.get("PIN"); pre = ["taskset", "-c", pin] if pin else []

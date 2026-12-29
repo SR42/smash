@@ -1,5 +1,6 @@
 /* Do new objects belong in holes on cold pages?
- *   coldhole SIZE HOLE% [MiB=128] [HOT_MiB=8]
+ *   cc -O2 -o cold_hole cold_hole.c
+ *   cold_hole SIZE HOLE% [MiB=128] [HOT_MiB=8]
  * One call site fills MiB of text records, frees a random HOLE% of them, and
  * idles 25 s.  The same site then allocates HOT_MiB of new records over 5 s and
  * keeps reading them, replacing 1/16 of them each second (FIFO).  The old

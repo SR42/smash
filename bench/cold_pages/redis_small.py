@@ -1,9 +1,9 @@
 """Redis with small JSON records: fill, delete a scattered 10%, idle, then add new
-records and read them.  redis_new.py SERVER LIB[:LIB]|- PORT [VAR=VALUE...]
+records and read them.  redis_small.py SERVER LIB[:LIB]|- PORT [VAR=VALUE...]
 Every value read back at the end is checked."""
 import json, os, random, socket, subprocess, sys, tempfile, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import pm
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import proc_mem as pm
 N, NEW = 1200000, 60000
 W = "error pending shipped customer invoice retry region address".split()
 def val(i):
