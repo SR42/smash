@@ -115,7 +115,7 @@ class alignas(64) Slab {
     // leaves when it becomes empty (2, 4: or gets a reusable hole).
     HeadList aged_;
     std::atomic<uint32_t> resident_empty_count_{0};  // spans in resident_, or being purged
-    bool (*release_hook_)(size_t, size_t, void*) = nullptr;
+    RunAccess (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
 
     // ── Lock-free deferred free (Approach A) ────────────────────────────────
@@ -706,7 +706,7 @@ private:
 public:
     void init(uint8_t sc, PageMap* pm,
               VmRegion* vr = nullptr, PageStateTable* ps = nullptr,
-              bool (*hook)(size_t, size_t, void*) = nullptr,
+              RunAccess (*hook)(size_t, size_t, void*) = nullptr,
               void* hook_ctx = nullptr,
               uint8_t arena_id = 0,
               uint32_t max_slots_per_page = 0,

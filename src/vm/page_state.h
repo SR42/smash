@@ -33,6 +33,15 @@ enum class PageState : uint8_t {
     COMPRESSED_SHADOW = 5,  // Compressed copy stored; page still PROT_RW (deferred reclaim)
 };
 
+// What a free finds out about a run of arena pages: the release hook's answer
+// (CompressorThread::releaseCompressedPages), the worst page of the run.
+enum class RunAccess : uint8_t {
+    kWritable   = 0,  // every page is plain read-write memory
+    kProtected  = 1,  // some page may be PROT_READ or PROT_NONE (watched, armed
+                      // by the read check, in shadow); every page has its frame
+    kCompressed = 2,  // some page was COMPRESSED: no access and no frame
+};
+
 // Set the first time any page is driven to COMPRESSED. The span bitmap walk
 // (Span::pickActiveBit / classifySlotPage) reads a per-slot page-state byte
 // to avoid handing out chunks on COMPRESSED pages — but until the compressor
@@ -103,6 +112,20 @@ public:
     // SmashHeap::noteBlockOnHeldPages).
     PageState getRelaxed(size_t page_idx) const {
         return static_cast<PageState>(states_[page_idx].load(std::memory_order_relaxed));
+    }
+
+    // Is every page of [i, i + n) ACTIVE? Eight states a load.
+    bool allActiveRelaxed(size_t i, size_t n) const {
+        const auto* p = reinterpret_cast<const uint8_t*>(states_ + i);
+        const uint8_t* const e = p + n;
+        constexpr uint64_t kAll = 0x0101010101010101ull * static_cast<uint8_t>(PageState::ACTIVE);
+        for (; p < e && (reinterpret_cast<uintptr_t>(p) & 7); ++p)
+            if (__atomic_load_n(p, __ATOMIC_RELAXED) != static_cast<uint8_t>(PageState::ACTIVE)) return false;
+        for (; p + 8 <= e; p += 8)
+            if (__atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_RELAXED) != kAll) return false;
+        for (; p < e; ++p)
+            if (__atomic_load_n(p, __ATOMIC_RELAXED) != static_cast<uint8_t>(PageState::ACTIVE)) return false;
+        return true;
     }
 
     // The allocator may hand out a block on a page the compressor holds

@@ -234,6 +234,30 @@ static void testTrackBudget() {
     munmap(r, (budget + extra) * kPageSize);
 }
 
+// allActiveRelaxed reads eight states a load between two byte-wise ends: one
+// page of each other state, at every place of ranges that start and end at
+// every offset in a word.
+static void testAllActive() {
+    PageStateTable t;
+    t.init(64);
+    for (size_t i = 0; i < 64; ++i) t.set(i, PageState::ACTIVE);
+    int wrong = 0;
+    for (size_t first = 0; first < 9; ++first)
+        for (size_t n = 1; n <= 33; ++n) {
+            wrong += !t.allActiveRelaxed(first, n);
+            for (int st = 0; st <= 5; ++st) {
+                if (st == static_cast<int>(PageState::ACTIVE)) continue;
+                for (size_t i = 0; i < first + n + 2; ++i) {
+                    t.set(i, static_cast<PageState>(st));
+                    const bool in = i >= first && i < first + n;
+                    wrong += t.allActiveRelaxed(first, n) == in;
+                    t.set(i, PageState::ACTIVE);
+                }
+            }
+        }
+    CHECK(wrong == 0, "allActiveRelaxed: %d wrong answers", wrong);
+}
+
 int main() {
     testTrackHashLocality();
     testTrackDirBoundaries();
@@ -242,6 +266,7 @@ int main() {
     testContains();
     testReleaseAndReuse();
     testPageStateTable();
+    testAllActive();
     testPageLockTable();
 
     if (failures == 0) {

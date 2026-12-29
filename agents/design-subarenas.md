@@ -209,7 +209,8 @@ memory freed by one sub-arena is not stranded there.
 - **Blocks larger than a chunk** get dedicated fresh chunks marked `kChunkBig`;
   their free (always through the decommit queue) returns the chunks to the
   node's pool. Chunks an alignment gap leaves untouched go to the pool at once.
-- **`free()`**: `LargeAlloc::deallocate` offers a reusable run to
+- **`free()`**: `LargeAlloc::deallocate` offers a reusable run (every page
+  writable; a run with watched pages is made so by one `mprotect` first) to
   `freeRunDirty` first; it declines outside sub-arena chunks and whenever
   tracking mode, landmines or zero-on-free is on, and the run then takes the
   ordinary path.

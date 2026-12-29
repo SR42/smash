@@ -16824,9 +16824,9 @@ public:
     // What a free does to one page, its lock held: the blob goes, every
     // record kept of the page is cleared, and the page is left in `to`
     // (EMPTY for a free; ACTIVE for a page whose owner threw its contents
-    // away and keeps it). True when the page was COMPRESSED, so its frame
-    // is gone and it has no access.
-    bool releasePageLocked(size_t i, PageState to, bool observing, uint8_t* fill) {
+    // away and keeps it). Returns the access it may be left with, by its
+    // state before: this changes no protection.
+    RunAccess releasePageLocked(size_t i, PageState to, bool observing, uint8_t* fill) {
         // Clear deferred-madvise pending BEFORE the state transitions
         // away from COMPRESSED. Sweeper double-checks state under the
         // per-page lock; this just makes the bit consistent with the
@@ -16864,7 +16864,8 @@ public:
         if (own_read_) own_read_[i] = 0;
         if (fill && fill[i]) [[unlikely]] __atomic_store_n(&fill[i], uint8_t{kFillUnseen}, __ATOMIC_RELAXED);
         accessed_[i].store(false, std::memory_order_relaxed);
-        return st == PageState::COMPRESSED;
+        if (st == PageState::COMPRESSED) return RunAccess::kCompressed;
+        return st == PageState::ACTIVE || st == PageState::EMPTY ? RunAccess::kWritable : RunAccess::kProtected;
     }
 
     // ── External pages: what their owner does to them ─────────────────────
@@ -16979,11 +16980,15 @@ public:
     }
 
     // Release any compressed data for a range of pages (called during span
-    // release). Returns true when no page was COMPRESSED — i.e. every page is
-    // still mapped read/write-able (a PROT_READ page from monitoring faults
-    // back through the ACTIVE path once reused) and backed by its original
-    // frame, so the caller may reuse the run without restoring protection.
-    bool releaseCompressedPages(size_t start_page, size_t num_pages) {
+    // release). Returns the worst access of the run's pages: only kWritable
+    // lets the caller reuse the run without restoring its protection. A page
+    // that was watched, armed by the read check or in shadow used to count as
+    // writable, since the fault handler answers its next owner's first store;
+    // the kernel's first store into it was EFAULT (from upstream #218).
+    // Not seen here: a page made PROT_READ by an mprotect that runs without
+    // the page's lock (flushPhase3Run, flushShadowReadable, the reclaim
+    // phase's look-ahead) and lands after the page's state has moved on.
+    RunAccess releaseCompressedPages(size_t start_page, size_t num_pages) {
         // No compressor thread has ever existed (SMASH_NO_COMPRESSOR=1, or a
         // free before start()): the allocator's ACTIVE marks are the only
         // per-page state there is, so put the bytes back to EMPTY in bulk
@@ -17004,11 +17009,11 @@ public:
             states_->setRange(start_page, num_pages, PageState::EMPTY);
             release_counters_[currentCpuShard(kReleaseShards)].bulk
                 .fetch_add(num_pages, std::memory_order_relaxed);
-            return true;
+            return RunAccess::kWritable;
         }
         release_counters_[currentCpuShard(kReleaseShards)].walked
             .fetch_add(num_pages, std::memory_order_relaxed);
-        bool reusable = true;
+        RunAccess access = RunAccess::kWritable;
         // Read once: the loop's stores could alias a member, so the compiler
         // would load it again for every page.
         const bool observing = obs_stage_ != nullptr;
@@ -17062,7 +17067,8 @@ public:
                 continue;
             }
             locks_->lock(i);
-            if (releasePageLocked(i, PageState::EMPTY, observing, fill)) reusable = false;
+            const RunAccess a = releasePageLocked(i, PageState::EMPTY, observing, fill);
+            if (a > access) access = a;
             locks_->unlock(i);
         }
         if (holds) [[unlikely]] flushHoldUndo(undo);
@@ -17073,7 +17079,7 @@ public:
             for (size_t u = start_page >> kUnitShift; u < u1; ++u)
                 unit_flags_[u].fetch_and(static_cast<uint8_t>(~kUnitWhole), std::memory_order_seq_cst);
         }
-        return reusable;
+        return access;
     }
 
 private:

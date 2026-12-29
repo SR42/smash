@@ -1662,8 +1662,8 @@ private:
     }
 
     // Release hook: called by slab when freeing spans that may be compressed
-    // Returns whether the run may be reused as-is (see releaseCompressedPages).
-    static bool releaseHook(size_t page_idx, size_t page_count, void* ctx) {
+    // Returns what access the run's pages were left with (see releaseCompressedPages).
+    static RunAccess releaseHook(size_t page_idx, size_t page_count, void* ctx) {
         auto* self = static_cast<SmashHeap*>(ctx);
         return self->compressor_.releaseCompressedPages(page_idx, page_count);
     }
@@ -2430,6 +2430,7 @@ public:
         // arena cannot take another chunk.
         if (midBinsEnabled()) [[unlikely]] {
             if (void* p = mid_alloc_.allocate(size, arena)) {
+                noteMidBlock(p, size);
                 if (isEagerZeroMode()) __builtin_memset(p, 0, size);
                 return p;
             }
@@ -2502,6 +2503,21 @@ public:
                       : page_states_.getRelaxed(i) != PageState::ACTIVE) [[unlikely]]
                 blockOnHeldPage(page_states_, i == first ? a : (a & ~(uintptr_t{kPageSize} - 1)) + ((i - first) << kPageShift), i);
         }
+    }
+    // The same for a block from a mid-size bin, whose free slots stay in a
+    // chunk the compressor walks. Here by the pages' states, and only a page
+    // that is not ACTIVE is settled: a settle stores into its page, and a
+    // block of up to 1 MiB may have pages its owner never touches.
+    // (test_large_free_watched_mid_bins)
+    void noteMidBlock(void* p, size_t size) {
+        if (!g_alloc_settle_armed.load(std::memory_order_relaxed)) return;
+        const auto a = reinterpret_cast<uintptr_t>(p);
+        const size_t first = vm_region_.contigPageIndex(a);
+        const size_t last = vm_region_.contigPageIndex(a + size - 1);
+        if (page_states_.allActiveRelaxed(first, last - first + 1)) [[likely]] return;
+        for (size_t i = first; i <= last; ++i)
+            if (page_states_.getRelaxed(i) != PageState::ACTIVE)
+                blockOnHeldPage(page_states_, i == first ? a : (a & ~(uintptr_t{kPageSize} - 1)) + ((i - first) << kPageShift), i);
     }
     // Page i has no hold (or, with the settle off, is not ACTIVE); b is a
     // byte of the block on it. Out of line: the lean malloc's noteHeld comes

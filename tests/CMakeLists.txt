@@ -2601,6 +2601,38 @@ if(NOT APPLE)
       set_tests_properties(test_malloc_kernel_write_${_case}_control PROPERTIES TIMEOUT 300)
     endforeach()
   endif()
+  # A large block freed while its pages are watched (or in shadow, or
+  # compressed) and handed out again must be memory the kernel can write
+  # (from upstream #218): under each write tracker, on each way a freed run is
+  # reused, and for the tail a shrinking realloc gives back.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+    add_executable(large_free_access_test large_free_access_test.cpp)
+    set_target_properties(large_free_access_test PROPERTIES CXX_STANDARD 20)
+    target_compile_options(large_free_access_test PRIVATE -fno-builtin)
+    target_link_libraries(large_free_access_test PRIVATE ${CMAKE_DL_LIBS})
+    function(add_large_free_access name args)
+      separate_arguments(_lfa_args UNIX_COMMAND "${args}")
+      add_test(NAME test_large_free_${name} COMMAND ${CMAKE_COMMAND} -E env
+        "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_COLD_TIMEOUT_SEC=3" "SMASH_DEFER_PHASES_MS=0" ${ARGN}
+        $<TARGET_FILE:large_free_access_test> ${_lfa_args})
+      set_tests_properties(test_large_free_${name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endfunction()
+    add_large_free_access(watched "watched 1024" "SMASH_LARGE_ONLY=0")
+    add_large_free_access(watched_large_only "watched 3072" "SMASH_LARGE_ONLY=1")
+    add_large_free_access(watched_protread "watched 1024" "SMASH_LARGE_ONLY=1" "SMASH_SOFTDIRTY=0")
+    add_large_free_access(watched_uffd "watched 1024" "SMASH_LARGE_ONLY=1" "SMASH_WRITE_TRACK=uffd")
+    add_large_free_access(watched_subarenas "watched 1024 kept" "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1")
+    add_large_free_access(watched_uffd_subarenas "watched 1024 kept" "SMASH_LARGE_ONLY=1" "SMASH_WRITE_TRACK=uffd"
+      "SMASH_SUBARENAS=1")
+    add_large_free_access(watched_run_cache "watched 1024 kept" "SMASH_LARGE_ONLY=1" "SMASH_RUN_CACHE_MIB=64")
+    add_large_free_access(watched_mid_bins "watched 128" "SMASH_LARGE_ONLY=0" "SMASH_MID_BINS=1")
+    add_large_free_access(compressed_mid_bins "compressed 128" "SMASH_LARGE_ONLY=0" "SMASH_MID_BINS=1")
+    add_large_free_access(watched_shrink "watched 1024 shrink" "SMASH_LARGE_ONLY=1")
+    add_large_free_access(shadow "shadow 1024" "SMASH_LARGE_ONLY=1" "SMASH_DEFERRED_RECLAIM_DELAY=3")
+    add_large_free_access(shadow_subarenas "shadow 1024 kept" "SMASH_LARGE_ONLY=1" "SMASH_SUBARENAS=1"
+      "SMASH_DEFERRED_RECLAIM_DELAY=3")
+    add_large_free_access(compressed "compressed 1024" "SMASH_LARGE_ONLY=1")
+  endif()
   # The most locks a process can have: the fork lock set must still hold them.
   add_test(NAME test_fork_many_arenas COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_SUBARENAS=1" "SMASH_NUM_ARENAS=128"

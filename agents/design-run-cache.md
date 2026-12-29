@@ -76,7 +76,8 @@ compress-only mode, which all depend on today's free path.
 
 - A run handed to two owners (double pop, or pop racing trim).
 - A reused run with stale protection: `PROT_READ` from Phase 3 monitoring under
-  `SMASH_SOFTDIRTY=0`, or `PROT_NONE` if the "was compressed" report is wrong.
+  `SMASH_SOFTDIRTY=0`, or `PROT_NONE` from the read check. It happened (fixed
+  2026-12-29): `test_large_free_watched_run_cache`.
 - Node binding: a cached node run must only ever serve that node.
 - RSS: cached bytes must stay under the cap and drain to 0 after the trim age.
 - `fork()` with a shard locked (reset shard locks in the child, as the reclaim

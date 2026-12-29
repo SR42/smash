@@ -732,8 +732,9 @@ for a run to be processed. Two things made that wait fail:
   the release had reported no COMPRESSED page. `mprotect` takes `mmap_lock` for
   writing: 0.8 us per call alone, 251 us at 32 threads, and it dragged the
   `madvise` from 6.7 to 123 us. A reusable run now skips it (the entry carries
-  `reusable`); a PROT_READ page left by monitoring is restored by the fault
-  handler once the next owner marks the page ACTIVE, which every taker does.
+  `reusable`). Since 2026-12-29 that is a run whose every page is writable; one
+  with watched pages takes the `mprotect` (the kernel's first write into it was
+  `EFAULT`, upstream #218), and a hot churn has none.
 - **The wait was 64 `sched_yield`s**, a few hundred microseconds. It is now
   at least that, then up to 50 ms while runs are still in flight, in the
   shared, node and sub-arena retry loops.

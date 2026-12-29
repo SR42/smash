@@ -168,9 +168,9 @@ uint64_t rnd() {
 }
 double rnd01() { return static_cast<double>(rnd() >> 11) * (1.0 / 9007199254740992.0); }
 
-bool simRelease(size_t first, size_t count, void*) {
+RunAccess simRelease(size_t first, size_t count, void*) {
     for (size_t i = first; i < first + count; ++i) g_states.set(i, PageState::EMPTY);
-    return !(opt.cold > 0 && rnd01() < opt.cold);
+    return opt.cold > 0 && rnd01() < opt.cold ? RunAccess::kCompressed : RunAccess::kWritable;
 }
 
 // ── Invariant checking without touching block memory ────────────────────────

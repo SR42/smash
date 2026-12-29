@@ -177,7 +177,7 @@ class LargeAlloc {
     PageMap* page_map_;
     VmRegion* vm_region_ = nullptr;
     PageStateTable* page_states_ = nullptr;
-    bool (*release_hook_)(size_t, size_t, void*) = nullptr;
+    RunAccess (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
     LargeBlockCache cache_;
     std::atomic<uint32_t> tick_{0};
@@ -210,7 +210,7 @@ public:
 
     void init(PageMap* pm,
               VmRegion* vr = nullptr, PageStateTable* ps = nullptr,
-              bool (*hook)(size_t, size_t, void*) = nullptr,
+              RunAccess (*hook)(size_t, size_t, void*) = nullptr,
               void* hook_ctx = nullptr) {
         page_map_ = pm;
         vm_region_ = vr;
@@ -639,12 +639,22 @@ public:
 
     // An arena run of a freed block, or the tail a realloc shrank off one.
     void releaseArenaRun(void* base, size_t num_pages) {
-        bool reusable = true;   // no compressor: nothing ever changed protection
+        RunAccess access = RunAccess::kWritable;   // no compressor: nothing ever changed protection
         if (release_hook_) {
             size_t idx = vm_region_->pageIndex(reinterpret_cast<uintptr_t>(base));
-            reusable = release_hook_(idx, num_pages, release_ctx_);
+            access = release_hook_(idx, num_pages, release_ctx_);
         }
-        // A never-compressed run of a sub-arena chunk goes straight back
+        // A block that went cold but was not compressed: its pages may be
+        // PROT_READ or PROT_NONE. The next malloc must not get them like that
+        // (a system call that writes the block fails with EFAULT; from
+        // upstream #218). Their frames are there, so where a freed run is
+        // reused as it is, one mprotect here keeps it reusable; otherwise the
+        // decommit thread does it with the rest.
+        if (access == RunAccess::kProtected && vm_region_->reusesFreedRuns() &&
+            vm::commitPages(base, num_pages * kPageSize))
+            access = RunAccess::kWritable;
+        const bool reusable = access == RunAccess::kWritable;
+        // A writable run of a sub-arena chunk goes straight back
         // to its sub-arena, dirty (SMASH_SUBARENAS); otherwise the per-CPU
         // run cache may park it (SMASH_RUN_CACHE_MIB); anything else goes
         // the ordinary way, which restores protection and decommits.

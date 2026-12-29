@@ -56,7 +56,7 @@ class MidAlloc {
 public:
     void forkLocks(ForkLockSet& s) { for (MidClass& c : classes_) s.add(c.lock); }
     void init(VmRegion* vm, PageStateTable* states, PageMap* page_map,
-              bool (*release_hook)(size_t, size_t, void*) = nullptr,
+              RunAccess (*release_hook)(size_t, size_t, void*) = nullptr,
               void* release_ctx = nullptr) {
         vm_ = vm;
         states_ = states;
@@ -239,7 +239,7 @@ private:
     VmRegion* vm_ = nullptr;
     PageStateTable* states_ = nullptr;
     PageMap* page_map_ = nullptr;
-    bool (*release_hook_)(size_t, size_t, void*) = nullptr;
+    RunAccess (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
 };
 

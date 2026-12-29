@@ -113,7 +113,7 @@ class VmRegion {
         size_t page_index;
         int node;  // owning NUMA node arena, or -1 for the shared free lists
         unsigned shard;  // the entry pool shard it came from and returns to
-        bool reusable;   // no page was COMPRESSED: none is PROT_NONE (see processDecommitEntry)
+        bool reusable;   // every page is plain read-write memory (see processDecommitEntry)
         DecommitEntry* next;
     };
 
@@ -262,12 +262,12 @@ class VmRegion {
         // walrus crash with "DenseMap node count imbalance" or null-deref
         // in nlohmann::json::destroy).
         //
-        // Only then, though. A run whose release reported no COMPRESSED page
-        // (`reusable`) has no PROT_NONE page, and a PROT_READ one left by
-        // Phase 3 monitoring is restored by the fault handler once the run's
-        // next owner marks it ACTIVE — every taker of free-map runs does (slab
-        // spans, mid bins, large blocks), the guarantee the run cache and the
-        // sub-arenas' dirty reuse rely on. Skipping the mprotect matters:
+        // Only then, though. A run whose release reported every page writable
+        // (`reusable`, RunAccess::kWritable) needs none. Until 2026-12-29 a
+        // run with watched pages (PROT_READ, or PROT_NONE under the read
+        // check) counted as reusable: the fault handler answers the next
+        // owner's first store, but not a first store by the kernel, which was
+        // EFAULT (from upstream #218). Skipping the mprotect matters:
         // it takes the process's mmap_lock for writing, and with 32 threads
         // churning 2 MiB blocks it cost 251 us per run (0.8 us alone) and
         // dragged the madvise after it from 6.7 to 123 us, so freed runs came
@@ -838,14 +838,21 @@ public:
     // EMPTY pages), so this is RSS on loan: bounded per shard by
     // SMASH_RUN_CACHE_MIB and kRunCacheSlots, and returned by the decommit
     // thread once older than SMASH_RUN_CACHE_AGE_MS. Off by default. Only a run
-    // the compressor's release reported reusable is offered (no page was
-    // COMPRESSED, so none can be PROT_NONE or unbacked); a run is only ever
+    // whose every page is writable and has its frame is offered
+    // (RunAccess::kWritable, or made so by LargeAlloc); a run is only ever
     // handed back to the same node, so NUMA binding is unchanged.
 public:
     bool runCacheEnabled() const {
         // Sub-arenas' dirty bins replace it (and reuse any size).
         return runCacheCapBytes() != 0 && !tracking_mode_ && !landminesEnabled() &&
                !zeroFreeEnabled() && !subarenasEnabled();
+    }
+
+    // Is a freed run handed out again as it is (the run cache, the
+    // sub-arenas' dirty runs)?
+    bool reusesFreedRuns() const {
+        return runCacheEnabled() ||
+               (subarenasEnabled() && !tracking_mode_ && !landminesEnabled() && !zeroFreeEnabled());
     }
 
     // Park a freed run (its compressed state already released). False when the
@@ -1154,7 +1161,7 @@ public:
         committed_pages_.store(target, std::memory_order_release);
     }
 
-    // `reusable`: the release reported no COMPRESSED page (LargeAlloc and
+    // `reusable`: every page of the run is writable (LargeAlloc and
     // cached runs know it); anything else takes the protection restore.
     void releasePages(void* addr, size_t num_pages, bool reusable = false) {
         if (tracking_mode_) return;
@@ -2626,7 +2633,7 @@ private:
     }
 
 public:
-    // A freed, never-compressed run of a sub-arena chunk goes straight back to
+    // A freed, writable run (RunAccess::kWritable) of a sub-arena chunk goes straight back to
     // that chunk's sub-arena as dirty. False when sub-arenas are off or the
     // run is not in one (the caller then releases it the ordinary way).
     bool freeRunDirty(void* addr, size_t num_pages) {

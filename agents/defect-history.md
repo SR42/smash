@@ -2785,9 +2785,9 @@ hold is the same three ticks). A page
 that reaches the floor before the latch is set by the coordinator and
 whose block is handed out while its first claim is being made (the phases
 set the latch at their entry, so the window is that claim's). Large blocks
-were never exposed (`large` passes on every library), nor the mid-size bins
-(a free block's pages are dropped, not compressed: 0 of 62 refused with the
-settle off). Not run for this change: the root-only trackers (`idle`,
+and mid-size bins were called safe here, and were not: see "A large block
+freed while it was watched" below (`large` in this test never waits for the
+state that matters). Not run for this change: the root-only trackers (`idle`,
 `yt`), arm64, a real JVM.
 
 Tests: `test_malloc_kernel_write*`, `test_compression_alloc_holds*`,
@@ -2909,3 +2909,52 @@ disposition and are not taken.
 
 Tests: `test_signal_chain_raw_late`, `_raw_late_hotspot` and four that passed
 before ([tests.md](tests.md)). Upstream's test with a real JVM was run by hand.
+
+## A large block freed while it was watched came back inaccessible (fixed 2026-12-29, from upstream #218)
+
+Upstream's find: mimalloc's test-stress failed in `getrandom` with `EFAULT`
+on a block `malloc` had just returned.
+
+**Cause.** `free()` of a large block tells the arena whether the run may be
+used again as it is. The compressor's answer was "yes, unless a page is
+COMPRESSED". A block that has gone cold is watched before it is compressed:
+its pages are `PROT_READ` (a tracker that needs it, `COMPRESSED_SHADOW`) or
+`PROT_NONE` (the read check, which is on by default). Freed then, the run
+skipped its `mprotect` and the next block on it was inaccessible. The
+program's own first store hides it (the fault handler answers); a first write
+by the kernel, in a call no wrapper of smash's sees, is `EFAULT`.
+
+**How far the branch had it.** In the default settings, and in every setting
+tried: full mode and large-only, `PROT_READ` watch, uffd, sub-arenas, the run
+cache, the tail a shrinking `realloc` gives back. Every write into a watched
+page was refused (1024 of 1024). The note under upstream #201 above said
+large blocks were never exposed. That was reading, and a test which did not
+wait for the state.
+
+**Fix.** The release says what access the pages were left with
+(`RunAccess`: writable, protected, compressed) and only writable is reusable.
+A protected run has its frames, so where freed runs are used again as they are
+(`VmRegion::reusesFreedRuns()`: sub-arenas, the run cache) `releaseArenaRun`
+makes it writable with one `mprotect` and it stays reusable; everywhere else
+the decommit thread restores it with the rest.
+
+**The mid-size bins too (this branch's; upstream has none).** A freed
+mid-size block stays in its chunk, which the compressor goes on walking, so
+the block handed out next could lie on watched, shadow or compressed pages:
+416 of 416 kernel writes refused. The hand-out looks at the block's page
+states, eight a load, and settles those that are not ACTIVE
+(`noteMidBlock`), as a small block's does.
+
+**Not covered.** An `mprotect` the compressor makes with no page lock held
+(Phase 3's flush, the shadow run's, the reclaim look-ahead) can land after
+the page has been freed and used again. The window is one system call and was
+there before.
+
+**Cost.** None found on the ordinary paths (old library against new,
+interleaved, 6-CPU VM; medians of 7): malloc(64) + free 5.9 and 5.9 ns,
+2 MiB pairs 9.7 and 9.7 us, with sub-arenas 4.2 and 4.2 us. 200 blocks of
+2 MiB freed after 3.3 s of rest (medians of 5): 8.5 and 8.5 us a free; with
+sub-arenas 10.7 and 10.1. A mid-size bin's pair, once the hand-out look is on
+(`SMASH_ALLOC_SETTLE=2`): 64 KiB 31 to 38 ns, 320 KiB 36 to 48 ns.
+
+Tests: `test_large_free_{watched,shadow,compressed}*` ([tests.md](tests.md)).
