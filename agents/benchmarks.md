@@ -78,6 +78,8 @@ python3 ../bench/run_paper_experiments.py --apps sqlite,rocksdb --runs 3
 - T1f: Single worker (`SMASH_COMPRESSOR_WORKERS=1`)
 - B2: No compression (`SMASH_COLD_TICKS=9999`)
 
+**Cold-page placement** is ablated by a separate build that this script does not run: `-DSMASH_ABLATION_PLACE_ANY_PAGE=ON` ignores page temperature both when a slab picks a slot and when `free()` decides whether a block may enter the thread cache. `SMASH_COOLING_CLOSE_TICKS=0` is not a substitute: it stops avoiding cooling pages, but compressed pages are still avoided, so it hides most of the effect. Measure with small objects added to a heap that has already gone cold; the paper's data stores add little after their data cools and show no difference. For measurement only: `malloc` can then return a block on a compressed page.
+
 **Compress-only** tests 3 configs per app: baseline (system malloc), compress-only (`libsmash_compress_only.dylib`), full Smash.
 
 **Output**: `paper_results/ablation_results.json`, `paper_results/compress_only_results.json`, `paper_results/paper_tables.txt`

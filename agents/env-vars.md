@@ -59,7 +59,7 @@ Dev measurements of the profiles (x86-64 test host, not for results tables) are 
 | `SMASH_COLD_TICKS` | when | Cold floor in ticks (used when `SMASH_COLD_TIMEOUT_SEC` is unset). |
 | `SMASH_ROI_THRESHOLD` | when | ROI cutoff (default 1024; see above for why it rarely binds). |
 | `SMASH_MIN_COMPRESS_RATIO` | when | Keep a blob only below this fraction of the page (0.75). |
-| `SMASH_COOLING_CLOSE_TICKS` | placement | Cooling-page closing threshold (default cold/2, 0 off). |
+| `SMASH_COOLING_CLOSE_TICKS` | placement | Cooling-page closing threshold (default cold/2, 0 off). `0` still avoids compressed pages; to ablate placement entirely, build with `-DSMASH_ABLATION_PLACE_ANY_PAGE=ON`. |
 | `SMASH_AGE_ORDER` | placement | Placement policy (3 = TAP default, 0 off; 1/2/4 experimental). |
 | `SMASH_EMPTY_RESIDENT_MB` | reclaim | Resident empty-span budget (RAM/32, 64 MB–1 GB; profile-covered). |
 | `SMASH_NUM_ARENAS` | layout | Call-site arena count (power of 2). |
