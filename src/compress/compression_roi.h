@@ -187,7 +187,6 @@ struct ROIConfig {
     int num_profiles = 0;
 
     bool cold_ticks_overridden = false;
-    bool very_cold_ticks_overridden = false;
     bool initialized = false;
 
     // UCB tier selection (opt-in via SMASH_UCB=1).  When true, the
@@ -273,7 +272,6 @@ struct ROIConfig {
         const char* vct_env = std::getenv("SMASH_VERY_COLD_TICKS");
         if (vct_env) {
             very_cold_ticks = static_cast<uint32_t>(std::atoi(vct_env));
-            very_cold_ticks_overridden = true;
         }
 
         if (const char* rb = std::getenv("SMASH_RECOMPRESS_BACKOFF")) {
@@ -330,15 +328,10 @@ struct ROIConfig {
         // 4. Apply per-throughput env var overrides
         applyEnvOverrides();
 
-        // 5. Remove ZSTD profile if very_cold_ticks disabled
-        if (very_cold_ticks_overridden && very_cold_ticks >= 9999) {
-            int new_count = 0;
-            for (int i = 0; i < num_profiles; ++i) {
-                if (profiles[i].algo != CompressAlgo::ZSTD)
-                    profiles[new_count++] = profiles[i];
-            }
-            num_profiles = new_count;
-        }
+        // 5. very_cold_ticks >= 9999: fast tier only. Keep profiles[0], whatever
+        // its algorithm: the default fast tier is zstd-1, so dropping every ZSTD
+        // profile here left none and nothing was ever compressed.
+        if (very_cold_ticks >= 9999 && num_profiles > 1) num_profiles = 1;
 
         // 6. Save calibration file if requested
         if (cal_file && just_calibrated)
