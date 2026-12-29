@@ -245,6 +245,15 @@ inline void uffdZeroFillRange(uintptr_t lo, uintptr_t hi, int fd_override = -1) 
 #endif
 }
 
+// Is smash's userfaultfd in use by this process?
+inline bool uffdActive() {
+#if defined(__linux__)
+    return uffdFd() >= 0;
+#else
+    return false;
+#endif
+}
+
 inline void uffdZeroFill(void* addr, size_t size) {
 #if defined(__linux__)
     const int fd = uffdFd();  // before g_uffd_lo / g_uffd_hi

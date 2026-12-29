@@ -476,6 +476,10 @@ class CompressorThread {
     // a last-page/strict-direction rule never confirms. Guarded by pf_lock_,
     // taken with tryLock only (the fault path never waits on it: contention
     // just means no prefetch this fault).
+    // Two adjacent faults from different buckets are not yet a stream: one
+    // operation that reads two objects from two call sites (a Redis lookup:
+    // hash entry, then key) faults on neighbouring spans every time, at random
+    // places. Such a pair prefetches nothing until a third fault joins it.
     struct PfStream {
         size_t lo = 0, hi = 0;
         uint32_t stamp = 0;  // 0 = empty
@@ -483,7 +487,7 @@ class CompressorThread {
         int8_t last_dir = 0; // direction of the latest range extension
         uint8_t depth = 0;
         uint8_t probe = 0;   // created by a probe fault, not yet credited
-        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault
+        uint32_t bucket = UINT32_MAX;  // pfBucketOf() of the creating fault (UINT32_MAX: none)
     };
     PfStream pf_streams_[kPrefetchStreams] = {};
     uint32_t pf_clock_ = 0;
@@ -525,17 +529,10 @@ class CompressorThread {
         if (mig_bits_) mig_bits_[i >> 6].fetch_or(1ULL << (i & 63), std::memory_order_relaxed);
     }
 
-    // Adaptive idle wait (SMASH_ADAPTIVE_COLD=1). The cold threshold shrinks
-    // as the uncompressed resident heap grows: the memory a fixed wait
-    // costs scales with the heap, so a big heap compresses sooner, while a
-    // small one keeps the configured floor.  floor = clamp(base * ref /
-    // resident, kAdaptiveMinTicks, base), ref = SMASH_ADAPTIVE_COLD_REF_MB
-    // (default 64).  `resident` is ACTIVE/ACTIVE_MONITORING pages counted by
-    // phase 1 the tick before, so as compression shrinks the resident set
-    // the wait lengthens again and the hot working set is left alone.
+    // ACTIVE/ACTIVE_MONITORING pages counted by the last phase 1.
     std::atomic<size_t> p1_resident_acc_{0};
     size_t resident_pages_last_ = 0;
-    static constexpr uint32_t kAdaptiveMinTicks = 2;
+    static constexpr uint32_t kCgroupMinTicks = 2;  // SMASH_CGROUP_EARLY's shortest cold floor
     // Migration probing (SMASH_MIGRATE_PROBE_PCT, default 0 = off). A page
     // holding a few hot objects among many cold ones never goes cold, so it
     // is never compressed and smash_migrate_hint() never fires for it. Each
@@ -2073,20 +2070,11 @@ private:
         if (probe_level_[i] < 6) ++probe_level_[i];
         probe_skip_[i] = static_cast<uint8_t>((1u << probe_level_[i]) - 1);
     }
-    size_t adaptive_ref_pages_ = 0;  // 0 = off; set in init()
-    // SMASH_MAX_FAULT_RATE (safety.h HealthMonitor) then scales the result:
+    // SMASH_MAX_FAULT_RATE (safety.h HealthMonitor) scales the cold floor:
     // while refaults exceed the budget the multiplier doubles each tick, and
     // decays by 1/8 per tick once they are under half the budget.
     uint32_t effectiveColdFloor(uint32_t base) const {
-        return safety::HealthMonitor::scaleFloor(adaptiveColdFloor(base), health_.multX256());
-    }
-    uint32_t adaptiveColdFloor(uint32_t base) const {
-        const size_t ref_pages = adaptive_ref_pages_;
-        if (ref_pages == 0 || base <= kAdaptiveMinTicks) return base;
-        const size_t res = resident_pages_last_;
-        if (res <= ref_pages) return base;
-        const uint64_t f = static_cast<uint64_t>(base) * ref_pages / res;
-        return f < kAdaptiveMinTicks ? kAdaptiveMinTicks : static_cast<uint32_t>(f);
+        return safety::HealthMonitor::scaleFloor(base, health_.multX256());
     }
 
     // Per-page tier marker for tiered recompression.  0 = no blob (page in
@@ -3201,6 +3189,15 @@ public:
         // calls SmashHeap::lock()) runs BEFORE smash's own, so lock() calls
         // this first and smash's handler then finds it done.
         if (fork_prepared_.exchange(true, std::memory_order_acq_rel)) return;
+        quiesceForFork();
+        uffdPrepareFork();
+    }
+
+    // No tick runs once this returns, until resumeAfterFork / resetForFork.
+    // Idempotent. Also called on its own, before any other library's fork
+    // handlers: a tick may allocate from another malloc, so it must finish
+    // before that allocator's prepare takes its locks.
+    void quiesceForFork() {
         // seq_cst store + seq_cst load: the Dekker pairing with coordEntry's
         // in_tick_-then-paused_ sequence (see the comment there). Plain
         // release/acquire does NOT forbid the store-load reordering this
@@ -3228,7 +3225,6 @@ public:
             }
             usleep(1000);
         }
-        uffdPrepareFork();
     }
 
     // Resume after fork() in the parent.
@@ -3633,7 +3629,9 @@ private:
     bool shadowMatches(const void* page_addr, const void* decompressed, size_t page_idx) {
         alignas(64) unsigned char live[kPageSize];
         __builtin_memcpy(live, page_addr, kPageSize);
+#ifndef SMASH_ABLATION_NO_ZERO_DEFERRED  // the blob then holds stale slots too
         zeroFreeSlots(live, page_idx);
+#endif
         return __builtin_memcmp(live, decompressed, kPageSize) == 0;
     }
 
@@ -5114,7 +5112,8 @@ private:
         // zstd-1 almost always fails it at zstd-9 too — the retry is wasted
         // CPU with no RSS gain (measured: ~32% of rocksdb pages escalate, 0
         // net RSS benefit). Single-tier leaves such pages uncompressed.
-        if (!zero_page && kDeepTierEnabled && is_fast_tier &&
+        // num_profiles == 1: SMASH_VERY_COLD_TICKS=9999 turned the deep tier off.
+        if (!zero_page && kDeepTierEnabled && ROIConfig::instance().num_profiles > 1 && is_fast_tier &&
             (comp_size == 0 || comp_size > static_cast<size_t>(kPageSize * min_ratio))) {
             algo = CompressAlgo::ZSTD;
             zstd_level = kZstdDeepLevel;
@@ -5677,7 +5676,8 @@ private:
     // Returns true if the fault joined a stream (adaptive mode). `bucket` /
     // `probe`: the fault's pfBucketOf() and whether it is a probe (see
     // pf_adj_); a probe that starts a stream is charged a miss now and
-    // credited if the stream later gets a fault.
+    // credited if the next fault to join the stream is from its bucket
+    // (speculation prefetches only within the span).
     bool prefetchWindow(size_t page_idx, int* back, int* fwd,
                         size_t bucket = SIZE_MAX, bool probe = false) {
         *back = *fwd = 0;
@@ -5707,9 +5707,12 @@ private:
         int fwd_n = 0, back_n = 0;
         if (hit >= 0) {
             PfStream& s = pf_streams_[hit];
+            // A page without a bucket (the interior of a large block) matches any.
+            const bool same_bucket = bucket == SIZE_MAX || s.bucket == UINT32_MAX || s.bucket == bucket;
+            const bool pair = s.depth == 0 && !same_bucket;
             if (s.probe) {  // the probe fault was followed by an adjacent one
                 s.probe = 0;
-                if (pf_adj_ && s.bucket < kBucketTableLen) {
+                if (same_bucket && pf_adj_ && s.bucket < kBucketTableLen) {
                     const int a = pf_adj_[s.bucket].load(std::memory_order_relaxed);
                     pf_adj_[s.bucket].store(static_cast<uint8_t>(a + 16 > 255 ? 255 : a + 16),
                                             std::memory_order_relaxed);
@@ -5732,10 +5735,11 @@ private:
             const int holes = static_cast<int>(behind < static_cast<size_t>(w) ? behind : static_cast<size_t>(w));
             if (dir >= 0) { fwd_n = w; back_n = holes; }
             else { back_n = w; fwd_n = holes; }
+            if (pair) { fwd_n = back_n = 0; hit = -1; }
         } else {
             const bool counted = probe && pf_adj_ && bucket < kBucketTableLen;
             pf_streams_[victim] = PfStream{p, p, now, 0, 0, 0, static_cast<uint8_t>(counted),
-                                           counted ? static_cast<uint32_t>(bucket) : UINT32_MAX};
+                                           bucket == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(bucket)};
             if (counted) {  // charge a miss; a later adjacent fault credits it back
                 const int a = pf_adj_[bucket].load(std::memory_order_relaxed);
                 pf_adj_[bucket].store(static_cast<uint8_t>(a - a / 16), std::memory_order_relaxed);
@@ -5827,9 +5831,9 @@ private:
         // nothing and keep measuring that.
         size_t b = SIZE_MAX;
         bool speculating = false, probe = false;
-        if (span && pf_mode_ == PrefetchMode::kAdaptive && pf_adj_) {
+        if (span && pf_mode_ == PrefetchMode::kAdaptive) {
             b = pfBucketOf(span);
-            if (b != SIZE_MAX) {
+            if (b != SIZE_MAX && pf_adj_) {
                 speculating = pf_adj_n_[b].load(std::memory_order_relaxed) >= kPfMinProbes &&
                               pf_adj_[b].load(std::memory_order_relaxed) >= kPfAdjOn;
                 probe = !speculating ||
@@ -9815,11 +9819,6 @@ public:
             restore_mark_ticks_ = static_cast<uint8_t>(v < 1 ? 1 : v > 255 ? 255 : v);
         }
         initPrefetchPolicy(max_pages);
-        if (const char* on = std::getenv("SMASH_ADAPTIVE_COLD"); on && std::atoi(on) != 0) {
-            const char* r = std::getenv("SMASH_ADAPTIVE_COLD_REF_MB");
-            const long mb = r ? std::atol(r) : 64;
-            adaptive_ref_pages_ = static_cast<size_t>(mb > 0 ? mb : 64) * 1024 * 1024 / kPageSize;
-        }
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
         mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
         recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
@@ -10233,7 +10232,7 @@ public:
         cg_last_ = cg_mon_.sample();
         const uint32_t base = ROIConfig::instance().cold_ticks_floor;
         cgroup::Decision d = cgroup::decide(cg_last_, cg_params_, cg_level_, &cg_hold_,
-                                            base, kAdaptiveMinTicks);
+                                            base, kCgroupMinTicks);
         if (!cfg_cgroup_warm_) d.keep_warm = d.warm_between_ticks = false;
         if (!cfg_cgroup_early_) d.cold_floor = 0;
         cg_level_ = d.level;
@@ -12595,10 +12594,9 @@ public:
         if (!wait_pins_ || !vm_ || !vm_->contains(addr)) return false;
         const size_t i = vm_->pageIndex(addr);
         // An application thread must get its pin (an unpinned futex wait on
-        // a reclaimed page fails with EFAULT): wait out a pending fork here;
-        // pinWaitIndex's own entry then nests.
+        // a reclaimed page fails with EFAULT): wait out a pending fork here.
         ForkGateScope gate(this);
-        if (!pinWaitIndex(i)) return false;
+        if (!pinWaitIndexGated(i)) return false;
         idx_out = i;
         return true;
     }
@@ -12606,10 +12604,13 @@ public:
         if (!wait_pins_ || i >= vm_->totalPages()) return false;
         // settlePinnedLocked restores the page: not across a fork(). The
         // futex-waiter scan (coordinator) skips the page while a fork is
-        // pending and pins it on a later scan; pinWaitPage's caller already
-        // holds the gate, so this nests.
+        // pending and pins it on a later scan.
         ForkGateScope gate(this, Try{});
-        if (!gate.ok()) return false;
+        return gate.ok() && pinWaitIndexGated(i);
+    }
+    // The caller is inside the fork gate.
+    bool pinWaitIndexGated(size_t i) {
+        if (!wait_pins_ || i >= vm_->totalPages()) return false;
         locks_->lock(i);
         // Saturates rather than wrapping (65535 waiters on one page): the
         // page stays pinned by the others, this caller holds no pin.
@@ -12620,6 +12621,25 @@ public:
                                                       std::memory_order_relaxed));
         settlePinnedLocked(i);
         locks_->unlock(i);
+        return true;
+    }
+    // Pin pages [first, first + n) of the contiguous arena: all (true) or
+    // none (false). *settled: every one is plain resident (ACTIVE) or free
+    // (EMPTY), so the guard has nothing left to do (sysguard::Hooks::settled).
+    // One fork-gate section: a pending fork waits for the whole run, so the
+    // caller bounds n. Page locks are taken one at a time, as in pinWaitPage.
+    bool pinWaitRun(size_t first, size_t n, bool* settled) {
+        *settled = true;
+        if (!wait_pins_ || !vm_ || first + n > vm_->totalPages()) return false;
+        ForkGateScope gate(this);
+        for (size_t k = 0; k < n; ++k) {
+            if (!pinWaitIndexGated(first + k)) {
+                while (k) unpinWaitPage(first + --k);
+                return false;
+            }
+            const PageState st = states_->get(first + k);
+            if (st != PageState::ACTIVE && st != PageState::EMPTY) *settled = false;
+        }
         return true;
     }
     void unpinWaitPage(size_t i) {
@@ -13677,7 +13697,13 @@ public:
         if (write_clean_streak_) write_clean_streak_[i] = 0;
     }
 
-    void releaseCompressedPages(size_t start_page, size_t num_pages) {
+    // True if every page is known to be plain read-write memory: each was
+    // claimed from ACTIVE. Protecting or reclaiming a page happens under its
+    // lock with the state already moved off ACTIVE, and a restore publishes
+    // ACTIVE last, so a page claimed here is neither; the exception is a
+    // restore that could not unprotect it (VMA cap), which prot_none_ records.
+    bool releaseCompressedPages(size_t start_page, size_t num_pages) {
+        bool plain = true;
         for (size_t i = start_page; i < start_page + num_pages; ++i) {
 #ifndef SMASH_TT_LOCKED_RELEASE
             // Fast path: a page still ACTIVE owns no blob, so there is nothing
@@ -13689,6 +13715,7 @@ public:
             // that locked RMW plus the owner/unlock stores was ~half of
             // threadtest's time and its cost swung 2x with ASLR layout.
             if (states_->transition(i, PageState::ACTIVE, PageState::EMPTY)) {
+                if (prot_none_ && prot_none_[i]) plain = false;
 #ifdef SMASH_RETENTION_TRACE
                 rtrace::onFreeResident(i);
 #endif
@@ -13705,6 +13732,7 @@ public:
                 continue;
             }
 #endif
+            plain = false;
             locks_->lock(i);
             // Clear deferred-madvise pending BEFORE the state transitions
             // away from COMPRESSED. Sweeper double-checks state under the
@@ -13734,6 +13762,7 @@ public:
             accessed_[i].store(false, std::memory_order_relaxed);
             locks_->unlock(i);
         }
+        return plain;
     }
 };
 

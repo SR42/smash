@@ -21,8 +21,8 @@
 namespace smash {
 
 // ── Direct-mapped block cache ───────────────────────────────────────────────
-// Large blocks below kLargeAllocVmThreshold are placed with a direct mmap and
-// were munmap'd on free, so a program that churns 16 KiB..1 MiB buffers paid
+// Large blocks below largeAllocVmThreshold() are placed with a direct mmap and
+// were munmap'd on free, so a program that churned such buffers paid
 // an mmap + munmap (+ TLB shootdown + page faults) per malloc/free pair:
 // 25-50x slower than glibc, which serves these sizes from its heap. Blocks
 // above it (in the VmRegion) were decommitted on free, with the same costs.
@@ -38,7 +38,7 @@ namespace smash {
 //   compressor tick, once a bucket has gone kIdleTicks ticks without a free.
 class LargeBlockCache {
 public:
-    // Blocks up to 8 MiB: direct mappings below kLargeAllocVmThreshold and
+    // Blocks up to 8 MiB: direct mappings below largeAllocVmThreshold() and
     // VmRegion blocks above it.
     static constexpr size_t kMaxPages = (size_t{8} << 20) / kPageSize;
     static constexpr int kDepth = 32;
@@ -194,7 +194,7 @@ class LargeAlloc {
     PageMap* page_map_;
     VmRegion* vm_region_ = nullptr;
     PageStateTable* page_states_ = nullptr;
-    void (*release_hook_)(size_t, size_t, void*) = nullptr;
+    bool (*release_hook_)(size_t, size_t, void*) = nullptr;
     void* release_ctx_ = nullptr;
     LargeBlockCache cache_;
     std::atomic<uint32_t> tick_{0};
@@ -225,7 +225,7 @@ public:
 
     void init(PageMap* pm,
               VmRegion* vr = nullptr, PageStateTable* ps = nullptr,
-              void (*hook)(size_t, size_t, void*) = nullptr,
+              bool (*hook)(size_t, size_t, void*) = nullptr,
               void* hook_ctx = nullptr) {
         page_map_ = pm;
         vm_region_ = vr;
@@ -253,7 +253,7 @@ public:
         // when freed, and are served from the cache first: a block of the
         // same rounded size, else one of the next two larger buckets
         // (<= ~25% extra address space). A cached block may live in the
-        // VmRegion (compressible, >= kLargeAllocVmThreshold) or be a direct
+        // VmRegion (compressible, >= largeAllocVmThreshold()) or be a direct
         // mapping; its free path checks which.
         const bool cacheable = alignment <= kPageSize && num_pages <= LargeBlockCache::kMaxPages;
         if (cacheable) {
@@ -273,7 +273,7 @@ public:
         }
 
         // Route large-enough allocations through VmRegion for compression
-        if (!mem && vm_region_ && alignment <= kPageSize && alloc_size >= kLargeAllocVmThreshold) {
+        if (!mem && vm_region_ && alignment <= kPageSize && alloc_size >= largeAllocVmThreshold()) {
             const uint32_t np = cacheable
                 ? static_cast<uint32_t>(LargeBlockCache::roundPages(num_pages)) : num_pages;
             mem = vm_region_->allocatePages(np);
@@ -351,19 +351,26 @@ public:
         if (vm_region_ && vm_region_->inContigArena(reinterpret_cast<uintptr_t>(base))) {
             // Leave compressor tracking first (drops any compressed copies,
             // state -> EMPTY), whether the block is cached or released.
+            bool plain = false;  // every page known accessible and present
             if (release_hook_) {
                 size_t idx = vm_region_->pageIndex(reinterpret_cast<uintptr_t>(base));
-                release_hook_(idx, num_pages, release_ctx_);
+                plain = release_hook_(idx, num_pages, release_ctx_);
             }
             // Cache instead of releasing: release decommits (madvise + TLB
             // shootdown + zero-fill refault on reuse), which made >= 1 MiB
             // churn ~4x slower than mimalloc on Graviton (__flush_tlb_range
             // 81% of cycles). A page compressed before the free may still be
-            // PROT_NONE; restore access as releasePages' drain would.
+            // PROT_NONE, and a monitored one PROT_READ (also before anything
+            // was compressed); restore access as releasePages' drain would. A
+            // block whose pages were all still ACTIVE needs neither syscall
+            // (they were ~90% of a malloc/free pair of a 64 KiB block).
             if (cacheable && !VmRegion::releaseDebugModes() && cache_.canAccept(num_pages)) {
-                if (g_any_page_compressed.load(std::memory_order_relaxed))
+                // Classic reclaim has one restore that does not check its
+                // mprotect, so there commit once anything was compressed.
+                if (!plain || (!vm::uffdActive() &&
+                               g_any_page_compressed.load(std::memory_order_relaxed)))
                     vm::commitPages(base, num_pages * kPageSize);
-                vm::uffdZeroFill(base, num_pages * kPageSize);
+                if (!plain) vm::uffdZeroFill(base, num_pages * kPageSize);
                 if (cache_.push(span, num_pages, now)) return;
             }
             vm_region_->releasePages(base, num_pages);

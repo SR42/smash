@@ -72,6 +72,13 @@ using SmashThreadFn = bool (*)();
 //             the kernel has no business there; kResettleRetry: still failing.
 inline constexpr int kResettleDone = 0, kResettleFree = 1, kResettleRetry = 2;
 using ResettleFn = int (*)(uintptr_t addr);
+//   pin_run   pin n consecutive pages from the page address page, all of them
+//             smash's own arena, in one step (CompressorThread::pinWaitRun).
+//             True: every one is pinned, indices *first.. (*settled: and
+//             settled); false: none is pinned (the guard goes page by page).
+//   unpin_run undo it (and any pins with consecutive indices)
+using PinRunFn = bool (*)(uintptr_t page, size_t n, size_t* first, bool* settled);
+using UnpinRunFn = void (*)(size_t first, size_t n);
 struct Hooks {
     IsSmashFn contains;
     PinFn pin;
@@ -82,6 +89,8 @@ struct Hooks {
     StackTopFn stack_top;
     SmashThreadFn smash_thread;
     ResettleFn resettle = nullptr;
+    PinRunFn pin_run = nullptr;
+    UnpinRunFn unpin_run = nullptr;
 };
 void install(const Hooks& h);
 
@@ -91,6 +100,10 @@ void install(const Hooks& h);
 // guarded: pinning takes the page lock they may already hold. Computed once
 // when the heap publishes its hooks; false until then.
 bool fromSmash(const void* ra);
+
+// Could any 8-byte word at p + a multiple of 4, inside [p, p + n), be a user
+// pointer? The memory must be readable. Exposed for tests/sysguard_scan_test.cpp.
+bool holdsPlausibleWord(uintptr_t p, size_t n);
 
 struct Stats {
     uint64_t calls;          // guarded calls that had a table entry
@@ -141,6 +154,8 @@ private:
     int faults_ = 0;  // 0: not asked yet this call, 1: probes are safe, 2: not
     void pinPage(uintptr_t page_addr, uintptr_t a_byte);
     bool pinnedHere(uintptr_t page) const;
+    bool pinRun(uintptr_t p, size_t n);
+    void settlePage(uintptr_t a_byte);
     // [lo, lo + n) of what pinObject(p, len) pins (before the smash-page filter).
     void extent(uintptr_t p, size_t len, uintptr_t* lo, size_t* n);
     struct Run {

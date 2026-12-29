@@ -74,6 +74,7 @@ Dev measurements of the profiles (x86-64 test host, not for results tables) are 
 | `SMASH_DEFER_MADVISE` / `SMASH_DEFER_MADVISE_TICKS` | reclaim | Deferred MADV_DONTNEED sweeper (default on, 50 ticks). Load-bearing for correctness; do not disable in production. |
 | `SMASH_PROMPT_TRIM_MB` | reclaim | Trim the store between ticks once N MB died (off; profile-covered). |
 | `SMASH_TRIM_HANDOFF` | reclaim | `0`: trim() holds each store shard lock for its whole walk (the old single-hold trim). Default: chunked walk with handoff to waiting store/release. |
+| `SMASH_LARGE_VM_KB` | reclaim | Smallest large allocation (KiB) placed in the compressible VmRegion; smaller ones are direct mappings, never compressed. Default 64. |
 | `SMASH_LARGE_CACHE_MB` | reclaim | LargeAlloc block-cache cap, fixed (0 disables). Default: scaled, see `SMASH_LARGE_CACHE_FRAC`. |
 | `SMASH_LARGE_CACHE_FRAC` | reclaim | N: the block-cache cap is max(32 MiB, live large bytes / N), default 1 (#177). |
 | `SMASH_PREFETCH` / `SMASH_PREFETCH_MAX` | faults | Fault prefetch policy: `adaptive` (default; stream-detected, forward, window up to `SMASH_PREFETCH_MAX` pages, default 8), `fixed` (the old ±`kPrefetchWindow` on every fault) or `off`. |
@@ -107,7 +108,6 @@ Dev measurements of the profiles (x86-64 test host, not for results tables) are 
 | `SMASH_STDIO_SYSTEM_ALLOC` | `0` (Linux): skip the startup probe of glibc's stream allocation sites, so FILEs and their buffers stay in smash's heap (the per-call fallback pins then cover them). |
 | `SMASH_STDIO_FALLBACK` | `0` (Linux): never pin stream buffers per call, even when the probe did not find the allocation sites (negative control; agents/syscall-guard.md). |
 | `SMASH_STDIO_PROBE_FAIL` | `1` (Linux, tests): the probe runs but matches nothing, as with a libc that allocates its streams some other way. |
-| `SMASH_ADAPTIVE_COLD`, `SMASH_ADAPTIVE_COLD_REF_MB` | Scale the cold floor down as residency grows past a reference size (experiment). |
 | `SMASH_AGE_DENSE_PCT`, `SMASH_AGE_SPARSE_PCT` | Parameters of the experimental `SMASH_AGE_ORDER` 4 / TAP sparse threshold. |
 | `SMASH_ARENA_TRACE` | Trace call-site arena routing. |
 | `SMASH_COMMIT_CHUNK_KIB` | Arena commit chunk size sweep (0 = exact). |

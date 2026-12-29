@@ -503,6 +503,70 @@ static void testStreamThroughLargeInterior() {
     unsetenv("SMASH_PREFETCH_SPECULATE");
 }
 
+// One lookup that reads two objects from two call sites faults on two
+// neighbouring spans, at a random place each time (Redis: hash entry, then
+// key). Such a pair is no stream and no evidence for speculation, however
+// often it repeats; a third fault next to it is.
+static void testCrossBucketPairs(bool speculate) {
+    setenv("SMASH_PREFETCH", "adaptive", 1);
+    setenv("SMASH_PREFETCH_SPECULATE", speculate ? "1" : "0", 1);
+    unsetenv("SMASH_PREFETCH_MAX");
+    constexpr int kPages = 512, kPer = 2;  // two-page spans, alternating between two arenas
+    VmRegion vm;
+    CHECK(vm.init(kPages * kPageSize), "VmRegion init failed");
+    PageStateTable states;
+    states.init(vm.totalPages());
+    PageLockTable locks;
+    locks.init(vm.totalPages());
+    CompressStore store;
+    store.init();
+    CompressEngine engine;
+    engine.init();
+    PageMap page_map;
+    page_map.init();
+    auto compressor_owner = std::make_unique<CompressorThread>();
+    CompressorThread& compressor = *compressor_owner;
+    compressor.init(&vm, &states, &locks, &store, &engine, &page_map);
+    void* first = nullptr;
+    for (int i = 0; i < kPages / kPer; ++i) {
+        void* p = vm.allocatePages(kPer);
+        if (!first) first = p;
+        Span* span = newSpanDescriptor();
+        span->init(p, kPer, 0);
+        span->is_large = true;
+        span->arena_id = static_cast<uint8_t>(i & 1);
+        page_map.setRange(reinterpret_cast<uintptr_t>(p), kPer, span);
+    }
+    const size_t base = vm.pageIndex(reinterpret_cast<uintptr_t>(first));
+    for (int p = 0; p < kPages; ++p) {
+        states.set(base + p, PageState::ACTIVE);
+        memset(vm.pageAddress(base + p), 0x20 + (p & 63), kPageSize);
+    }
+    int compressed = 0;
+    for (int t = 0; t < 20 && compressed < kPages; ++t) {
+        compressor.compressTick();
+        compressed = 0;
+        for (int p = 0; p < kPages; ++p) compressed += states.get(base + p) == PageState::COMPRESSED;
+    }
+    CHECK(compressed == kPages, "pairs: %d/%d pages COMPRESSED", compressed, kPages);
+    auto fault = [&](int p) { compressor.handleFault(reinterpret_cast<uintptr_t>(vm.pageAddress(base + p))); };
+    auto restored = [&] {
+        int n = 0;
+        for (int p = 0; p < kPages; ++p) n += states.get(base + p) == PageState::ACTIVE;
+        return n;
+    };
+    constexpr int kPairs = 24;
+    for (int k = 0; k < kPairs; ++k) {  // 16 pages apart: out of each other's reach
+        fault(16 * k + 1);  // last page of one arena's span ...
+        fault(16 * k + 2);  // ... first page of the other's
+    }
+    CHECK(restored() == 2 * kPairs, "pairs: %d pages restored by %d faults", restored(), 2 * kPairs);
+    fault(16 * (kPairs - 1) + 3);  // a third fault confirms a scan: window 4 ahead
+    for (int p = 4; p <= 7; ++p)
+        CHECK(states.get(base + 16 * (kPairs - 1) + p) == PageState::ACTIVE, "pairs: scan did not prefetch +%d", p);
+    unsetenv("SMASH_PREFETCH_SPECULATE");
+}
+
 static void testPrefetchOff() {
     setenv("SMASH_PREFETCH", "off", 1);
     constexpr size_t kTestPages = 64;
@@ -546,6 +610,8 @@ int main() {
     testAdaptivePermutedScan();
     testSpeculative();
     testStreamThroughLargeInterior();
+    testCrossBucketPairs(true);
+    testCrossBucketPairs(false);
     testPrefetchOff();
 
     if (failures == 0) {

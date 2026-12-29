@@ -247,7 +247,49 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "LD_PRELOAD=$<TARGET_FILE:smash>"
       $<TARGET_FILE:test_cxx_operators>
   )
+  # Each operator new passes its caller's address to arena routing.
+  add_executable(operator_new_routing_test operator_new_routing_test.cpp)
+  set_target_properties(operator_new_routing_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(operator_new_routing_test PRIVATE ${CMAKE_DL_LIBS})
+  add_test(
+    NAME test_operator_new_routing
+    COMMAND ${CMAKE_COMMAND} -E env
+      "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_CPU_ARENA=0"
+      $<TARGET_FILE:operator_new_routing_test>
+  )
+  set_tests_properties(test_operator_new_routing PROPERTIES TIMEOUT 30)
 endif()
+
+# libsmash behind another malloc replacement (src/linux_foreign_malloc.cpp):
+# strdup & co. must allocate from the malloc that frees them, and fork() must
+# not deadlock with that allocator's fork handlers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  enable_language(C)
+  add_library(foreign_malloc SHARED foreign_malloc_lib.c)
+  target_compile_options(foreign_malloc PRIVATE -O2 -fno-builtin)
+  set_target_properties(foreign_malloc PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc PRIVATE pthread)
+  add_executable(foreign_malloc_test foreign_malloc_test.c)
+  target_compile_options(foreign_malloc_test PRIVATE -fno-builtin)
+  set_target_properties(foreign_malloc_test PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc_test PRIVATE pthread dl)
+  foreach(_fm_case strings fork)
+    foreach(_fm_te 0 1)
+      add_test(NAME test_foreign_malloc_${_fm_case}_te${_fm_te}
+        COMMAND ${CMAKE_COMMAND} -E env "SMASH_TRACK_EXTERNAL=${_fm_te}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1" "LD_PRELOAD=$<TARGET_FILE:foreign_malloc> $<TARGET_FILE:smash>"
+          $<TARGET_FILE:foreign_malloc_test> ${_fm_case})
+      set_tests_properties(test_foreign_malloc_${_fm_case}_te${_fm_te} PROPERTIES TIMEOUT 120)
+    endforeach()
+  endforeach()
+endif()
+
+# The syscall guard's quick scan of write() data agrees with a word-by-word loop.
+add_executable(sysguard_scan_test sysguard_scan_test.cpp)
+set_target_properties(sysguard_scan_test PROPERTIES CXX_STANDARD 20)
+target_include_directories(sysguard_scan_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(sysguard_scan_test PRIVATE smash_sysguard)
+add_test(NAME test_sysguard_scan COMMAND sysguard_scan_test)
 
 # External-mapping test: exercises the mmap / Mach VM interposers under
 # a live compressor. Same DYLD/LD_PRELOAD pattern as test_interpose;
@@ -863,7 +905,7 @@ add_executable(mode_compression_test mode_compression_test.cpp)
 set_target_properties(mode_compression_test PROPERTIES CXX_STANDARD 20)
 
 # add_mode_compression_test(<ctest-name> <SMASH_LARGE_ONLY value>)
-function(add_mode_compression_test test_name large_only)
+function(add_mode_compression_test test_name large_only)  # extra args: VAR=value
   if(APPLE)
     add_test(
       NAME ${test_name}
@@ -874,6 +916,7 @@ function(add_mode_compression_test test_name large_only)
         "SMASH_DEFER_PHASES_MS=0"
         "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_STATS_SIGNAL=1"
+        ${ARGN}
         $<TARGET_FILE:mode_compression_test>
     )
   else()
@@ -885,6 +928,7 @@ function(add_mode_compression_test test_name large_only)
         "SMASH_DEFER_PHASES_MS=0"
         "SMASH_COLD_TIMEOUT_SEC=1"
         "SMASH_STATS_SIGNAL=1"
+        ${ARGN}
         $<TARGET_FILE:mode_compression_test>
     )
   endif()
@@ -893,6 +937,26 @@ endfunction()
 
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
+# 9999 means "no deep tier"; it used to remove the zstd-1 fast tier as well, so
+# nothing was compressed.
+add_mode_compression_test(test_very_cold_off_full 0 "SMASH_VERY_COLD_TICKS=9999")
+add_mode_compression_test(test_very_cold_off_large_only 1 "SMASH_VERY_COLD_TICKS=9999")
+
+# libsmash_noopt (no zeroing of freed slots) must still reclaim pages that have
+# freed slots; see ablation_reclaim_test.cpp.
+add_executable(ablation_reclaim_test ablation_reclaim_test.cpp)
+set_target_properties(ablation_reclaim_test PROPERTIES CXX_STANDARD 20)
+target_compile_options(ablation_reclaim_test PRIVATE -fno-builtin)
+if(APPLE)
+  set(_ablation_preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_noopt>" "MallocNanoZone=0")
+else()
+  set(_ablation_preload "LD_PRELOAD=$<TARGET_FILE:smash_noopt>")
+endif()
+add_test(NAME test_ablation_reclaim
+  COMMAND ${CMAKE_COMMAND} -E env ${_ablation_preload}
+    "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_STATS_SIGNAL=1"
+    $<TARGET_FILE:ablation_reclaim_test>)
+set_tests_properties(test_ablation_reclaim PROPERTIES TIMEOUT 90)
 
 # Firefox replace-malloc hook (src/integrations/moz_replace_malloc.inc).
 # moz_replace_host mimics mozjemalloc: the executable defines malloc & co.
@@ -1625,6 +1689,17 @@ foreach(lo 0 1)
   endif()
   set_tests_properties(${_name} PROPERTIES TIMEOUT 30)
 endforeach()
+# The same with blocks up to 1 MiB outside the VmRegion (the default limit is
+# 64 KiB), so the chain crosses more direct mappings.
+if(APPLE)
+  set(_lr_env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_lr_env "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+add_test(NAME test_large_realloc_vm1024
+  COMMAND ${CMAKE_COMMAND} -E env ${_lr_env} "SMASH_LARGE_ONLY=0" "SMASH_LARGE_VM_KB=1024"
+    $<TARGET_FILE:large_realloc_test>)
+set_tests_properties(test_large_realloc_vm1024 PROPERTIES TIMEOUT 60)
 
 # Syscall EFAULT-retry test: allocates a buffer, forces compression, then
 # issues real syscalls (read/writev/readv) directly on the compressed
@@ -2062,6 +2137,24 @@ if(NOT APPLE)
     COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_SYSGUARD_RESETTLE=0"
       "SMASH_COLD_TIMEOUT_SEC=600" $<TARGET_FILE:guard_settle_retry_test> window_write_touch)
   set_tests_properties(test_guard_settle_retry_window_write_touch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+  # A freed large block goes to the block cache readable, writable and present,
+  # whatever state its pages were in (LargeAlloc::deallocate).
+  add_executable(large_free_plain_test large_free_plain_test.cpp)
+  set_target_properties(large_free_plain_test PROPERTIES CXX_STANDARD 17)
+  target_link_libraries(large_free_plain_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_lfp_case plain readonly compressed)
+    foreach(_lfp_uffd 0 1)
+      set(_lfp_cold 600)
+      if(_lfp_case STREQUAL "compressed")
+        set(_lfp_cold 1)
+      endif()
+      add_test(NAME test_large_free_${_lfp_case}_uffd${_lfp_uffd}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>" "SMASH_UFFD=${_lfp_uffd}"
+          "SMASH_COLD_TIMEOUT_SEC=${_lfp_cold}" $<TARGET_FILE:large_free_plain_test> ${_lfp_case})
+      set_tests_properties(test_large_free_${_lfp_case}_uffd${_lfp_uffd} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
 
   # Concurrent first calls to lazily resolved wrappers (SMASH_LAZY_RESOLVE's
   # recursion guard was process-wide: ENOSYS for the other thread).

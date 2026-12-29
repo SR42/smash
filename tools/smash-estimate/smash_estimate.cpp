@@ -143,9 +143,9 @@ enum Class { kHeap, kArena, kAnon, kStack, kNumClass };
 const char* kClassName[kNumClass] = {"heap", "malloc-arena", "anon-mmap", "stack"};
 const char* kClassNote[kNumClass] = {
     "brk heap (glibc small allocations): managed in full mode; large-only mode only manages "
-    "allocations >= 1 MiB (rare here)",
+    "allocations >= 64 KiB",
     "glibc thread arena (small allocations): managed in full mode only",
-    "anonymous mmap: managed if these are malloc allocations >= 1 MiB (both modes); direct mmaps "
+    "anonymous mmap: managed if these are malloc allocations >= 64 KiB (both modes); direct mmaps "
     "need SMASH_TRACK_EXTERNAL=1",
     "stack: never managed by smash"};
 
