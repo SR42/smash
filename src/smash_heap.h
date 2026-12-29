@@ -3399,6 +3399,12 @@ public:
     // another parent thread held at the fork spun for ever. In the child
     // unlock() releases what was taken, and forkChild() re-initialises the
     // rest.
+    // The first half on its own, before any other library's prepare handler:
+    // no tick runs from here to unlock(), and no lock is taken. Not in
+    // compress-only mode, where unlock() does not resume the ticks.
+    void quiesceForFork() {
+        if (compression_inited_ && !isCompressOnlyMode()) compressor_.pauseForFork();
+    }
     void lock() SMASH_NO_TS_ANALYSIS {
         // First, before any lock: wait for the application threads that are
         // inside a page transition and keep new ones out until unlock()

@@ -252,13 +252,14 @@ GLIBC_2.14 {
   # where GLIBC_2.2.5 is the pre-NPTL function and must be left alone, and
   # the base version on aarch64. They are listed in the node that fits; a
   # .symver alias to the base node does not work, ld drops it when the plain
-  # name is given a node elsewhere (upstream #146).
+  # name is given a node elsewhere (upstream #146). __register_atfork
+  # (src/linux_foreign_malloc.cpp) is versioned the same way.
   if(SMASH_GLIBC_BASE_VERSION STREQUAL "GLIBC_2.17")
-    set(SMASH_COND_SYMS_BASE "    pthread_cond_wait;\n    pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_BASE "    pthread_cond_wait;\n    pthread_cond_timedwait;\n    __register_atfork;")
     set(SMASH_COND_SYMS_232 "")
   else()
     set(SMASH_COND_SYMS_BASE "")
-    set(SMASH_COND_SYMS_232 "    pthread_cond_wait;\n    pthread_cond_timedwait;")
+    set(SMASH_COND_SYMS_232 "    pthread_cond_wait;\n    pthread_cond_timedwait;\n    __register_atfork;")
   endif()
 
   configure_file(
@@ -433,6 +434,23 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(_SMASH_COMMON_SOURCES ${ALLOC8_COMMON_SOURCES})
 endif()
 
+# strdup and the others that allocate for the caller to free are smash's own
+# on Linux (src/linux_foreign_malloc.cpp; from upstream #214): they use the
+# process's malloc when that is not smash's. alloc8's public names for them are
+# renamed out of the way; its custom* bodies stay, unused.
+set(SMASH_FOREIGN_MALLOC_SOURCE "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(SMASH_FOREIGN_MALLOC_SOURCE src/linux_foreign_malloc.cpp)
+  foreach(_src ${ALLOC8_INTERPOSE_SOURCES})
+    if(_src MATCHES "gnu_wrapper\\.cpp$")
+      set_property(SOURCE ${_src} APPEND PROPERTY COMPILE_DEFINITIONS
+        strdup=alloc8_strdup strndup=alloc8_strndup reallocarray=alloc8_reallocarray
+        pvalloc=alloc8_pvalloc cfree=alloc8_cfree free_sized=alloc8_free_sized
+        free_aligned_sized=alloc8_free_aligned_sized)
+    endif()
+  endforeach()
+endif()
+
 # Option to disable thread hooks (workaround for walrus crash)
 option(SMASH_NO_THREAD_HOOKS "Disable alloc8 pthread interposition" OFF)
 
@@ -476,6 +494,7 @@ endif()
 add_library(smash SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  ${SMASH_FOREIGN_MALLOC_SOURCE}
   ${printf_SOURCE_DIR}/printf.cpp
   ${ALLOC8_INTERPOSE_SOURCES}
   ${_SMASH_THREAD_SOURCES}
@@ -628,6 +647,7 @@ endif()
 add_library(smash_noopt SHARED
   src/smash_heap.cpp
   src/linux_syscall_wrappers.cpp
+  ${SMASH_FOREIGN_MALLOC_SOURCE}
   ${printf_SOURCE_DIR}/printf.cpp
   ${ALLOC8_INTERPOSE_SOURCES}
   ${ALLOC8_THREAD_SOURCES}

@@ -2940,6 +2940,7 @@ SMASH_VISIBLE long syscall(long nr, ...) noexcept {
 // getcwd writes the current working directory path into a user-provided buffer.
 // Uses the standard EFAULT-retry pattern like other syscall wrappers.
 
+extern "C" void* smash_malloc_for_caller(size_t size);   // linux_foreign_malloc.cpp
 SMASH_VISIBLE char* getcwd(char* buf, size_t size) {
     using fn_t = char*(*)(char*, size_t);
     SMASH_LAZY_RESOLVE(fn_t, getcwd);
@@ -2992,7 +2993,9 @@ SMASH_VISIBLE char* getcwd(char* buf, size_t size) {
             errno = ERANGE;
             return nullptr;
         }
-        auto* out = static_cast<char*>(malloc(size));
+        // The caller frees it: the process's malloc, which is not smash's when
+        // another allocator is loaded in front of it (as strdup above).
+        auto* out = static_cast<char*>(smash_malloc_for_caller(size));
         if (out) memcpy(out, ret, len);
         return out;
     }

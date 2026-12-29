@@ -2958,3 +2958,47 @@ sub-arenas 10.7 and 10.1. A mid-size bin's pair, once the hand-out look is on
 (`SMASH_ALLOC_SETTLE=2`): 64 KiB 31 to 38 ns, 320 KiB 36 to 48 ns.
 
 Tests: `test_large_free_{watched,shadow,compressed}*` ([tests.md](tests.md)).
+
+## libsmash behind another malloc: strdup's block, and fork() (fixed 2026-12-29, from upstream #214)
+
+`LD_PRELOAD="libjemalloc.so libsmash.so"`, or a program that exports a malloc
+of its own: the other allocator serves `malloc` and `free`, smash's other
+wrappers are still the ones the process calls. Upstream found memcached
+crashing at its start and Valkey hanging in `fork()`.
+
+**Blocks for the caller to free.** `strdup`, `strndup`, `reallocarray`,
+`pvalloc`, `cfree` and the sized frees are exported by libsmash and left to
+libc by jemalloc, in part. They allocated from smash's heap and the caller
+handed the block to the other allocator's `free()`. They now ask once which
+malloc serves the process (in the main program's scope: libsmash is linked
+`-Bsymbolic` and finds itself first) and use that one
+(`src/linux_foreign_malloc.cpp`, in place of alloc8's, whose public names the
+build renames). `getcwd(NULL, n)` did the same and is this branch's to fix:
+upstream's test asks for size 0 only, which goes through `strdup`.
+
+**fork().** An allocator calls `mmap` with its own lock held, and with
+`SMASH_TRACK_EXTERNAL=1` smash's `mmap` takes smash's locks. An allocator
+that registers its fork handlers at its first `malloc` is registered before
+libsmash's constructors run; prepare handlers run in reverse, so smash took
+every lock first and the allocator then waited for its own, whose holder
+waited for smash's. libsmash exports `__register_atfork` and registers its own
+set ahead of the first registration anyone makes: prepare last, parent and
+child first. After each other registration it also adds a handler that only
+waits for the tick, so that this is not done with another allocator's locks
+held. Upstream needs it (its tick can allocate); no tick here does, and no
+test here fails without it.
+
+**Where the port differs.** The lookup is a `dlsym`, which clears a pending
+`dlerror()`. Upstream makes it at the process's first `strdup`, so a program
+that calls `dlsym` (which fails), `strdup`, `dlerror()` is told that nothing
+failed. Here a constructor makes it. The wait for the tick is not made in
+compress-only mode, whose parent handler does not resume the ticks, and does
+not spend its 2 s bound again for each registered handler.
+
+**Not covered.** A program so old that it calls the
+`pthread_atfork@GLIBC_2.2.5` inside libc itself: the order is then
+as before. Upstream's hang was not seen with a real server here: Redis behind
+jemalloc and libsmash, 24 starts each with a `BGSAVE`, came up and saved with
+the library before the fix as well as after it.
+
+Tests: `test_foreign_malloc_*` ([tests.md](tests.md)).

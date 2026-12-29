@@ -2633,6 +2633,27 @@ if(NOT APPLE)
       "SMASH_DEFERRED_RECLAIM_DELAY=3")
     add_large_free_access(compressed "compressed 1024" "SMASH_LARGE_ONLY=1")
   endif()
+  # libsmash behind another malloc replacement (src/linux_foreign_malloc.cpp;
+  # from upstream #214): strdup and the others allocate from the malloc that
+  # frees them, and fork() does not deadlock with that allocator's handlers.
+  enable_language(C)
+  add_library(foreign_malloc SHARED foreign_malloc_lib.c)
+  target_compile_options(foreign_malloc PRIVATE -O2 -fno-builtin)
+  set_target_properties(foreign_malloc PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc PRIVATE pthread)
+  add_executable(foreign_malloc_test foreign_malloc_test.c)
+  target_compile_options(foreign_malloc_test PRIVATE -fno-builtin)
+  set_target_properties(foreign_malloc_test PROPERTIES LINK_LIBRARIES "")
+  target_link_libraries(foreign_malloc_test PRIVATE pthread dl)
+  foreach(_fm_case strings fork dlerror)
+    foreach(_fm_te 0 1)
+      add_test(NAME test_foreign_malloc_${_fm_case}_te${_fm_te}
+        COMMAND ${CMAKE_COMMAND} -E env "SMASH_TRACK_EXTERNAL=${_fm_te}" "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1" "LD_PRELOAD=$<TARGET_FILE:foreign_malloc> $<TARGET_FILE:smash>"
+          $<TARGET_FILE:foreign_malloc_test> ${_fm_case})
+      set_tests_properties(test_foreign_malloc_${_fm_case}_te${_fm_te} PROPERTIES TIMEOUT 120)
+    endforeach()
+  endforeach()
   # The most locks a process can have: the fork lock set must still hold them.
   add_test(NAME test_fork_many_arenas COMMAND ${CMAKE_COMMAND} -E env
     "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=0" "SMASH_SUBARENAS=1" "SMASH_NUM_ARENAS=128"

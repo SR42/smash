@@ -2246,7 +2246,7 @@ class CompressorThread {
     // locks etc.). prepare waits for in_tick_=0 before letting fork()
     // proceed, so the child never inherits a half-done tick.
     std::atomic<bool> paused_{false};
-    bool fork_mid_tick_ = false;   // pauseForFork gave up with a tick in flight
+    std::atomic<bool> fork_mid_tick_{false};   // pauseForFork gave up with a tick in flight
     std::atomic<bool> in_tick_{false};
 
     // fork() against a page transition an application thread is in the
@@ -2316,19 +2316,26 @@ public:
         // in_tick_-then-paused_ sequence (see the comment there). Plain
         // release/acquire does NOT forbid the store-load reordering this
         // handshake relies on.
-        paused_.store(true, std::memory_order_seq_cst);
+        // Called more than once for a fork when another library has fork
+        // handlers (quiesceForFork, then lock()): a call that finds the ticks
+        // paused and the bound already spent does not spend it again.
+        const bool again = paused_.exchange(true, std::memory_order_seq_cst);
+        if (again && fork_mid_tick_.load(std::memory_order_relaxed)) {
+            fork_mid_tick_.store(in_tick_.load(std::memory_order_seq_cst), std::memory_order_relaxed);
+            return;
+        }
         // A tick in flight stops at its next chunk (forEachLivePage and the
         // reclaim loop read paused_), so this is normally milliseconds. Past
         // the bound fork() goes ahead with the tick in flight (fork_mid_tick_,
         // a diagnostic); the child re-initialises every held page lock either
         // way (SmashHeap::forkChild), since a fault handler holds one too.
         // It used to give up after 50 ms, with no trace and nothing reset.
-        fork_mid_tick_ = false;
+        fork_mid_tick_.store(false, std::memory_order_relaxed);
         for (int i = 0; i < 2000 && in_tick_.load(std::memory_order_seq_cst); ++i)
             usleep(1000);
-        fork_mid_tick_ = in_tick_.load(std::memory_order_seq_cst);
+        fork_mid_tick_.store(in_tick_.load(std::memory_order_seq_cst), std::memory_order_relaxed);
     }
-    bool forkMidTick() const { return fork_mid_tick_; }
+    bool forkMidTick() const { return fork_mid_tick_.load(std::memory_order_relaxed); }
     // Set while a fork() waits for the tick: work the tick calls out to (the
     // slab purge) stops at its next batch.
     const std::atomic<bool>& forkPauseFlag() const { return paused_; }

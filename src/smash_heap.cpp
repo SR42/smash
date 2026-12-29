@@ -1897,6 +1897,12 @@ extern "C" {
 // handlers call (prepare: xxmalloc_lock; parent and child: xxmalloc_unlock).
 static void smash_atfork_prepare() {}
 static void smash_atfork_parent() {}
+// Linux: runs before every other library's prepare handler, with no lock held
+// (src/linux_foreign_malloc.cpp). lock() above comes after all of them.
+void smash_atfork_quiesce() {
+    auto* heap = SmashRedirect::getHeap();
+    if (heap) heap->quiesceForFork();
+}
 static void smash_atfork_child() {
     // The HeapRedirect singleton is already constructed by the time anyone is
     // forking — we accessed it on the very first malloc in the parent. Calling
